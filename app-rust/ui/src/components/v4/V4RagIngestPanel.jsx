@@ -1,7 +1,7 @@
 import React from "react";
 import { FolderOpen } from "lucide-react";
 import { Button } from "../ui.jsx";
-import { Choices, Field, Group, Notice, Row } from "../settings/kit.jsx";
+import { Choices, Field, Module, Notice, Row } from "../settings/kit.jsx";
 import { pickPath } from "../settings/AddModel.jsx";
 
 export default function V4RagIngestPanel({ ingestMode, setIngestMode, folderPath, setFolderPath, syncFolder, filePath, setFilePath, ingestFile, inlinePath, setInlinePath, inlineText, setInlineText, ingestInline, archiveSessions, lastLog, busy, toast }) {
@@ -11,7 +11,7 @@ export default function V4RagIngestPanel({ ingestMode, setIngestMode, folderPath
   const add = ingestMode === "text" ? ingestInline : isFolder ? syncFolder : ingestFile;
   const empty = ingestMode === "text" ? !inlineText.trim() : !path.trim();
   return (
-    <Group title="Belge ekle" actions={<Choices label="Ne eklenecek" value={ingestMode} onChange={setIngestMode} options={[{ value: "folder", label: "Klasör" }, { value: "file", label: "Dosya" }, { value: "text", label: "Metin" }]} />}>
+    <Module id="docs-add" sub="Klasör, dosya, metin ya da eski sohbetler" actions={<Choices label="Ne eklenecek" value={ingestMode} onChange={setIngestMode} options={[{ value: "folder", label: "Klasör" }, { value: "file", label: "Dosya" }, { value: "text", label: "Metin" }]} />}>
       <div className="set-form" data-setting="rag-add">
         {ingestMode === "text" ? (
           <>
@@ -42,6 +42,6 @@ export default function V4RagIngestPanel({ ingestMode, setIngestMode, folderPath
       <Row id="rag-archive" title="Geçmiş sohbetler" desc="Son 50 sohbeti belgelerle birlikte aranabilir yapar.">
         <Button disabled={busy.archive} onClick={archiveSessions}>{busy.archive ? "Ekleniyor" : "Sohbetleri ekle"}</Button>
       </Row>
-    </Group>
+    </Module>
   );
 }

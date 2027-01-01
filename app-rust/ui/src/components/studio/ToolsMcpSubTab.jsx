@@ -3,7 +3,7 @@ import { RotateCw, Trash2 } from "lucide-react";
 import { api } from "../../api.js";
 import { Button, Mark } from "../ui.jsx";
 import { PanelButton } from "../SidePanel.jsx";
-import { Choices, Empty, Field, Group, Switch } from "../settings/kit.jsx";
+import { Choices, Empty, Field, Many, Module, Switch } from "../settings/kit.jsx";
 import { BulkBar, Checkbox } from "./StudioPrimitives.jsx";
 
 export default function ToolsMcpSubTab({
@@ -79,8 +79,36 @@ export default function ToolsMcpSubTab({
   const isOn = (m) => m.enabled !== false && m.enable !== false;
   return (
     <>
-      <Group
-        title="Sunucu ekle"
+      <Module id="mcp" sub={mcps.length ? `${mcps.length} sunucunun ${mcps.filter(isOn).length} tanesi açık` : "Asistana dışarıdan araç ekler"}>
+        <div data-setting="mcp-list">
+          <BulkBar count={selectedMcps.length} total={mcps.length} busy={isBusy("bulkMcp")} onSelectAll={() => setSelectedMcps(mcps.map((m) => m.name))} onClear={() => setSelectedMcps([])} onDelete={bulkDeleteMcps} />
+          {mcps.length === 0 && <Empty title="Henüz sunucu yok" desc="Sunucu ekle kartından bir komut ya da internet adresi ekleyebilirsin." />}
+          <Many items={mcps} noun="sunucu" text={(m) => `${m.name} ${m.command || ""} ${m.url || ""}`} render={(m) => {
+              const on = isOn(m);
+              const warm = poolMap[String(m.name || "").toLowerCase()] || null;
+              const command = m.url || `${m.command || ""} ${Array.isArray(m.args) ? m.args.join(" ") : m.args || ""}`.trim();
+              const state = !on ? "Kapalı" : m.url ? "Açık" : warm ? (warm.busy ? "Çalışıyor" : `Bağlı, ${warm.call_count || 0} çağrı`) : "Gerektiğinde açılır";
+              return (
+                <div key={m.name} className="set-item cv-row py-2.5">
+                  <Checkbox checked={selectedMcps.includes(m.name)} label={`${m.name} seç`} onChange={(val) => setSelectedMcps((prev) => (val ? [...prev, m.name] : prev.filter((x) => x !== m.name)))} />
+                  <Mark state={warm && on ? "on" : "off"} />
+                  <div className="min-w-0 flex-1">
+                    <div className="set-item-line"><span className="truncate font-medium">{m.name}</span><span className="set-item-meta">{state}</span></div>
+                    <div className="truncate font-mono text-[12px] text-[var(--text-muted)]" title={command}>{command || "Komut yazılmamış"}</div>
+                  </div>
+                  <span className="set-item-tail">
+                    {warm && <PanelButton icon={RotateCw} label="Bağlantıyı sıfırla" disabled={resetting === m.name} iconClassName={resetting === m.name ? "animate-spin" : ""} onClick={() => resetPoolItem(m.name)} />}
+                    <PanelButton icon={Trash2} label={`${m.name} sunucusunu sil`} danger onClick={() => deleteMcp(m.name)} />
+                    <Switch label={`${m.name} açık`} checked={on} disabled={isBusy(`toggleMcp:${m.name}`)} onChange={() => toggleMcpEnabled(m)} />
+                  </span>
+                </div>
+              );
+            }} />
+        </div>
+      </Module>
+      <Module
+        id="mcp-new"
+        sub="Komutla çalışan ya da internet adresi olan"
         actions={
           <Choices
             label="Bağlantı türü"
@@ -116,37 +144,7 @@ export default function ToolsMcpSubTab({
             <Button type="submit" variant="primary" className="!h-[34px]" disabled={isBusy("saveMcp") || !mcpForm.name.trim()}>Ekle</Button>
           </div>
         </form>
-      </Group>
-
-      <Group title="Sunucular" note={mcps.length ? `${mcps.filter(isOn).length} / ${mcps.length} açık` : ""}>
-        <div data-setting="mcp-list">
-          <BulkBar count={selectedMcps.length} total={mcps.length} busy={isBusy("bulkMcp")} onSelectAll={() => setSelectedMcps(mcps.map((m) => m.name))} onClear={() => setSelectedMcps([])} onDelete={bulkDeleteMcps} />
-          {mcps.length === 0 && <Empty title="Henüz sunucu yok" desc="Yukarıdan bir komut ya da internet adresi ekleyebilirsin." />}
-          <div className="set-items">
-            {mcps.map((m) => {
-              const on = isOn(m);
-              const warm = poolMap[String(m.name || "").toLowerCase()] || null;
-              const command = m.url || `${m.command || ""} ${Array.isArray(m.args) ? m.args.join(" ") : m.args || ""}`.trim();
-              const state = !on ? "Kapalı" : m.url ? "Açık" : warm ? (warm.busy ? "Çalışıyor" : `Bağlı, ${warm.call_count || 0} çağrı`) : "Gerektiğinde açılır";
-              return (
-                <div key={m.name} className="set-item py-2.5">
-                  <Checkbox checked={selectedMcps.includes(m.name)} label={`${m.name} seç`} onChange={(val) => setSelectedMcps((prev) => (val ? [...prev, m.name] : prev.filter((x) => x !== m.name)))} />
-                  <Mark state={warm && on ? "on" : "off"} />
-                  <div className="min-w-0 flex-1">
-                    <div className="set-item-line"><span className="truncate font-medium">{m.name}</span><span className="set-item-meta">{state}</span></div>
-                    <div className="truncate font-mono text-[12px] text-[var(--text-muted)]" title={command}>{command || "Komut yazılmamış"}</div>
-                  </div>
-                  <span className="set-item-tail">
-                    {warm && <PanelButton icon={RotateCw} label="Bağlantıyı sıfırla" disabled={resetting === m.name} iconClassName={resetting === m.name ? "animate-spin" : ""} onClick={() => resetPoolItem(m.name)} />}
-                    <PanelButton icon={Trash2} label={`${m.name} sunucusunu sil`} danger onClick={() => deleteMcp(m.name)} />
-                    <Switch label={`${m.name} açık`} checked={on} disabled={isBusy(`toggleMcp:${m.name}`)} onChange={() => toggleMcpEnabled(m)} />
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      </Group>
+      </Module>
     </>
   );
 }

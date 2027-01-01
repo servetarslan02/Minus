@@ -3,12 +3,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { api } from "../../api.js";
 import { Button } from "../ui.jsx";
 import { PanelMenu } from "../SidePanel.jsx";
-import { Choices, Empty, Facts, Field, Group, Page } from "../settings/kit.jsx";
+import { Empty, Facts, Field, Module, More, useModule } from "../settings/kit.jsx";
 import { BulkBar, SearchInput } from "./StudioPrimitives.jsx";
 import MemoryGraphSubTab from "./MemoryGraphSubTab.jsx";
 import MemoryRow from "./MemoryRow.jsx";
 
-const INITIAL_VISIBLE_MEMS = 40;
+const INITIAL_VISIBLE_MEMS = 12;
 const VISIBLE_MEMS_STEP = 40;
 
 export default function MemoryTab({
@@ -34,14 +34,12 @@ export default function MemoryTab({
   onReloadMemory,
   toast,
   isBusy,
-  part,
 }) {
   const [copiedId, setCopiedId] = useState(null);
   const copyTimerRef = useRef(null);
-  const [memSub, setMemSub] = useState(part || "items");
-  useEffect(() => {
-    if (part) setMemSub(part);
-  }, [part]);
+  const showRuns = useModule("memory-tasks");
+  const showLinks = useModule("memory-links");
+  const showLearn = useModule("memory-learn");
   const [wsFilter, setWsFilter] = useState("all");
   const [consolidating, setConsolidating] = useState(false);
   const [episodicRuns, setEpisodicRuns] = useState([]);
@@ -61,10 +59,8 @@ export default function MemoryTab({
   }, [toast]);
 
   useEffect(() => {
-    if (memSub === "episodic") {
-      loadEpisodicRuns();
-    }
-  }, [memSub, loadEpisodicRuns]);
+    if (showRuns) loadEpisodicRuns();
+  }, [showRuns, loadEpisodicRuns]);
 
   const handleConvertRunToSkill = async (runId) => {
     if (convertingRunId != null) return;
@@ -151,17 +147,17 @@ export default function MemoryTab({
   }, []);
 
   useEffect(() => {
-    if (memSub !== "graph" || document.hidden) return;
+    if (!showLinks || document.hidden) return;
     const t = setTimeout(() => {
       loadGraph();
     }, 150);
     return () => clearTimeout(t);
-  }, [memSub, loadGraph]);
+  }, [showLinks, loadGraph]);
 
   useEffect(() => {
-    if (memSub !== "graph" || document.hidden) return;
+    if (!showLearn || document.hidden) return;
     loadAutoExtractCfg();
-  }, [memSub, loadAutoExtractCfg]);
+  }, [showLearn, loadAutoExtractCfg]);
 
   const toggleAutoExtract = async () => {
     const next = !autoExtractEnabled;
@@ -283,53 +279,13 @@ export default function MemoryTab({
 
   const tail = (opt) => String(opt).split(/[\\/]/).filter(Boolean).pop() || opt;
   return (
-    <Page
-      title="Hafıza"
-      desc="Asistanın sohbetler arasında hatırladıkları."
-      actions={<Choices label="Bölüm" value={memSub} onChange={setMemSub} options={[{ value: "items", label: "Kayıtlar" }, { value: "episodic", label: "Görevler" }, { value: "graph", label: "İlişkiler" }]} />}
-    >
-      {memSub === "items" && (
-        <>
-          <Facts
-            items={[
-              ["Kayıt", stats.memory_items ?? memList.length],
-              ["Sohbet özeti", stats.episodes ?? 0],
-              ["Sohbet", stats.sessions ?? 0],
-              ["Boyut", `${stats.size_mb ?? 0} MB`],
-              ["Yedek", (memData?.backups || []).length],
-            ]}
-          />
-          <Group title="Bilgi ekle">
-            <div className="set-form" data-setting="memory-add">
-              <Field label="Hatırlanacak bilgi" span={12}>
-                <input
-                  value={newMem.content}
-                  onChange={(e) => setNewMem({ ...newMem, content: e.target.value })}
-                  onKeyDown={(e) => { if (e.key === "Enter" && !isBusy("addMem") && newMem.content?.trim()) addMemory(); }}
-                  placeholder="Örneğin: Oyunun ana karakterinin adı Ayça"
-                  className="ui-input"
-                />
-              </Field>
-              <Field label="Kategori" span={4}>
-                <select value={newMem.category} onChange={(e) => setNewMem({ ...newMem, category: e.target.value })} className="ui-input">
-                  {memCategories.map((c) => <option key={c}>{c}</option>)}
-                </select>
-              </Field>
-              <Field label="Etiketler" span={6}>
-                <input value={newMem.keywords} onChange={(e) => setNewMem({ ...newMem, keywords: e.target.value })} onKeyDown={(e) => { if (e.key === "Enter" && !isBusy("addMem") && newMem.content?.trim()) addMemory(); }} placeholder="virgülle ayır" className="ui-input" />
-              </Field>
-              <div data-span={2} className="flex justify-end">
-                <Button variant="primary" className="!h-[34px]" disabled={isBusy("addMem") || !newMem.content?.trim()} onClick={addMemory}>Ekle</Button>
-              </div>
-            </div>
-          </Group>
-
-          <Group
-            title={memArchived ? "Arşiv" : "Kayıtlar"}
-            note={`${filteredMemList.length} kayıt`}
+    <>
+          <Module
+            id="memory-items"
+            sub={`${stats.memory_items ?? memList.length} kayıt${memArchived ? ", arşiv gösteriliyor" : ""}`}
             actions={
               <>
-                <SearchInput value={memQ} onChange={setMemQ} placeholder="Hafızada ara" className="w-52" />
+                <SearchInput value={memQ} onChange={setMemQ} placeholder="Hafızada ara" className="w-40" />
                 <span className="inline-flex" data-setting="memory-care">
                 <PanelMenu
                   label="Hafıza işlemleri"
@@ -345,6 +301,15 @@ export default function MemoryTab({
               </>
             }
           >
+            <Facts
+            items={[
+              ["Kayıt", stats.memory_items ?? memList.length],
+              ["Sohbet özeti", stats.episodes ?? 0],
+              ["Sohbet", stats.sessions ?? 0],
+              ["Boyut", `${stats.size_mb ?? 0} MB`],
+              ["Yedek", (memData?.backups || []).length],
+            ]}
+          />
             <div className="flex flex-wrap items-center gap-2 py-3" data-setting="memory-list">
               <select aria-label="Kategori" value={memCat} onChange={(e) => setMemCat(e.target.value)} className="ui-input !h-8 !w-auto !py-0">
                 <option value="">Bütün kategoriler</option>
@@ -372,15 +337,37 @@ export default function MemoryTab({
                 <Button onClick={() => setVisibleCount((n) => n + VISIBLE_MEMS_STEP)}>{filteredMemList.length - visibleCount} kayıt daha</Button>
               </div>
             )}
-          </Group>
-        </>
-      )}
+          </Module>
+          <Module id="memory-new" sub="Asistanın hep hatırlayacağı bir şey yaz">
+            <div className="set-form" data-setting="memory-add">
+              <Field label="Hatırlanacak bilgi" span={12}>
+                <input
+                  value={newMem.content}
+                  onChange={(e) => setNewMem({ ...newMem, content: e.target.value })}
+                  onKeyDown={(e) => { if (e.key === "Enter" && !isBusy("addMem") && newMem.content?.trim()) addMemory(); }}
+                  placeholder="Örneğin: Oyunun ana karakterinin adı Ayça"
+                  className="ui-input"
+                />
+              </Field>
+              <Field label="Kategori" span={4}>
+                <select value={newMem.category} onChange={(e) => setNewMem({ ...newMem, category: e.target.value })} className="ui-input">
+                  {memCategories.map((c) => <option key={c}>{c}</option>)}
+                </select>
+              </Field>
+              <Field label="Etiketler" span={6}>
+                <input value={newMem.keywords} onChange={(e) => setNewMem({ ...newMem, keywords: e.target.value })} onKeyDown={(e) => { if (e.key === "Enter" && !isBusy("addMem") && newMem.content?.trim()) addMemory(); }} placeholder="virgülle ayır" className="ui-input" />
+              </Field>
+              <div data-span={2} className="flex justify-end">
+                <Button variant="primary" className="!h-[34px]" disabled={isBusy("addMem") || !newMem.content?.trim()} onClick={addMemory}>Ekle</Button>
+              </div>
+            </div>
+          </Module>
 
-      {memSub === "episodic" && (
-        <Group title="Biten görevler" note="İki ya da daha çok araç kullanılan işler burada birikir" actions={<Button onClick={loadEpisodicRuns}>Yenile</Button>}>
+        <MemoryGraphSubTab edges={edges} newEdge={newEdge} setNewEdge={setNewEdge} addEdge={addEdge} deleteEdge={deleteEdge} graphQ={graphQ} setGraphQ={setGraphQ} lastExtract={lastExtract} graphMsg={graphMsg} autoExtract={autoExtractEnabled} onToggleAutoExtract={toggleAutoExtract} showHistory={showHistory} onToggleHistory={() => setShowHistory((v) => !v)} onReload={loadGraph} />
+        <Module id="memory-tasks" sub="İki ya da daha çok araç kullanılan işler" actions={<Button onClick={loadEpisodicRuns}>Yenile</Button>}>
           <div data-testid="memory-episodic-panel" data-setting="memory-runs">
             {episodicLoading && episodicRuns.length === 0 && <p className="set-note py-4">Yükleniyor</p>}
-            {episodicRuns.map((run) => (
+            <More items={episodicRuns} first={6} step={20} noun="görev" render={(run) => (
               <div key={run.id} className="set-row">
                 <div className="set-row-text !max-w-[60ch]">
                   <div className="set-row-title break-words">{run.goal}</div>
@@ -393,22 +380,18 @@ export default function MemoryTab({
                   {convertingRunId === run.id ? "Kaydediliyor" : "Beceri yap"}
                 </Button>
               </div>
-            ))}
+            )} />
             {!episodicLoading && episodicRuns.length === 0 && <Empty title="Henüz biten görev yok" />}
           </div>
           {(memData?.episodes || []).length > 0 && <h3 className="pt-7 pb-2 text-[13.5px] font-semibold">Sohbet özetleri</h3>}
-          {(memData?.episodes || []).map((ep) => (
+          <More items={memData?.episodes || []} first={6} step={20} noun="özet" render={(ep) => (
             <details key={`ozet-${ep.id}`} data-testid="memory-episode" className="border-t border-[var(--border-subtle)] py-2.5">
               <summary className="cursor-pointer break-words">{ep.title} <span className="set-note">{String(ep.created_at).slice(0, 10)}</span></summary>
               <p className="mt-2 max-w-[75ch] whitespace-pre-wrap break-words text-[12.5px] leading-5 text-[var(--text-secondary)]">{ep.summary}</p>
             </details>
-          ))}
-        </Group>
-      )}
+          )} />
+        </Module>
 
-      {memSub === "graph" && (
-        <MemoryGraphSubTab edges={edges} newEdge={newEdge} setNewEdge={setNewEdge} addEdge={addEdge} deleteEdge={deleteEdge} graphQ={graphQ} setGraphQ={setGraphQ} lastExtract={lastExtract} graphMsg={graphMsg} autoExtract={autoExtractEnabled} onToggleAutoExtract={toggleAutoExtract} showHistory={showHistory} onToggleHistory={() => setShowHistory((v) => !v)} onReload={loadGraph} />
-      )}
-    </Page>
+    </>
   );
 }

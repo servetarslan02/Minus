@@ -1,8 +1,7 @@
 import React, { useEffect, useEffectEvent, useState } from "react";
-import { FolderOpen, X } from "lucide-react";
+import { FolderOpen } from "lucide-react";
 import { api } from "../../api.js";
 import { Button } from "../ui.jsx";
-import { PanelButton } from "../SidePanel.jsx";
 import { Choices, Field, Notice, Row } from "./kit.jsx";
 
 const FAMILIES = [["", "Otomatik"], ["qwen4-35b-a3b", "Qwen4-35B-A3B"], ["glimmer", "Glimmer 1.5 30B"], ["qwen", "Qwen3.8-Flash-Next"], ["swift", "Swift 1.5"], ["nemochonk", "Nemochonk 95B"], ["ling-3.2-air", "Ling-3.2-Air"], ["inkling-2-mini", "Inkling-2-Mini"], ["hy4-flash", "HY4-Flash"]];
@@ -41,7 +40,7 @@ export function PathField({ label, value, onChange, placeholder, from, span = 6,
   );
 }
 
-export default function AddModel({ startPath = "", port, toast, onClose, onAdded }) {
+export default function AddModel({ startPath = "", port, toast, onAdded }) {
   const [path, setPath] = useState(startPath);
   const [form, setForm] = useState({ family: "", model: "", custom_label: "", vision: "", shard1: "", shard2: "", mmproj: "", mtp: "" });
   const [scan, setScan] = useState(null);
@@ -96,7 +95,7 @@ export default function AddModel({ startPath = "", port, toast, onClose, onAdded
 
   const builds = scan?.builds || [];
   return (
-    <div className="flex flex-col gap-3 border-b border-[var(--border-subtle)] py-4">
+    <div className="set-card flex flex-col gap-3" data-setting="model-add">
       <div className="flex items-end gap-2">
         <div className="flex-1 min-w-0">
           <Field label="Model klasörü ya da dosyası">
@@ -107,7 +106,6 @@ export default function AddModel({ startPath = "", port, toast, onClose, onAdded
           <FolderOpen className="w-3.5 h-3.5" /> Klasör seç
         </Button>
         <Button className="!h-[34px]" disabled={Boolean(busy) || !path.trim()} onClick={() => runScan()}>{busy === "scan" ? "Taranıyor" : "Tara"}</Button>
-        <PanelButton icon={X} label="Model eklemeyi kapat" onClick={onClose} className="!h-[34px]" />
       </div>
       {error && <Notice tone="danger">{error}</Notice>}
       {builds.map((b) => (

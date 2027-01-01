@@ -4,7 +4,7 @@ import { Trash2 } from "lucide-react";
 import { api } from "../../api.js";
 import { Button } from "../ui.jsx";
 import { PanelButton } from "../SidePanel.jsx";
-import { Empty, Field, Group, Output, Page, Row, Switch } from "../settings/kit.jsx";
+import { Empty, Field, Many, Module, More, Output, Row, Switch } from "../settings/kit.jsx";
 import { WEEKDAYS, cronOf, cronText } from "../../utils/cron.js";
 
 const GIT_OPS = [["status", "Durum"], ["diff", "Farklar"], ["log", "Geçmiş"], ["branch", "Dallar"]];
@@ -256,17 +256,18 @@ export default function V4AutomationTab({ part = "schedule", toast, onStatusChan
 
   if (part === "git") {
     return (
-      <Group title="Proje git durumu" note="Yalnız okur" actions={GIT_OPS.map(([op, label]) => <Button key={op} variant="ghost" disabled={busy.git} onClick={() => runGit(op)}>{label}</Button>)}>
+      <Module id="project" sub="Yalnız okur, bir şey değiştirmez">
         <div data-setting="git" className="flex flex-col gap-3 pt-3">
           <input value={gitPath} aria-label="Proje klasörü" onChange={(e) => setGitPath(e.target.value)} placeholder="Proje klasörü, boşsa Minus'un kendisi" className="ui-input !h-[34px] font-mono !text-[12.5px]" />
+          <div className="set-actions">{GIT_OPS.map(([op, label]) => <Button key={op} disabled={busy.git} onClick={() => runGit(op)}>{label}</Button>)}</div>
           {gitOut && <Output text={gitOut} className="max-h-64" />}
         </div>
-      </Group>
+      </Module>
     );
   }
   if (part === "import") {
     return (
-      <Group title="Başka programdan al" note="Claude Desktop ya da Cursor ayarı, veya claude mcp add komutu">
+      <Module id="mcp-from" sub="Claude Desktop ya da Cursor ayarı, veya claude mcp add komutu">
         <div className="set-form" data-setting="mcp-import">
           <Field label="Ayar ya da komut">
             <textarea rows={4} spellCheck={false} value={mcpRaw} onChange={(e) => setMcpRaw(e.target.value)} placeholder="claude mcp add github npx -y @modelcontextprotocol/server-github" className="ui-input font-mono !text-[12.5px]" />
@@ -275,13 +276,46 @@ export default function V4AutomationTab({ part = "schedule", toast, onStatusChan
             <Button variant="primary" disabled={busy.mcp || !mcpRaw.trim()} onClick={importMcp}>İçe aktar</Button>
           </div>
         </div>
-      </Group>
+      </Module>
     );
   }
   const setPlan = (patch) => setTaskForm((f) => ({ ...f, ...patch }));
   return (
-    <Page title="Zamanlanmış görevler" desc="Minus açıkken belirlediğin saatte kendiliğinden çalışır." actions={<Button onClick={loadAll}>Yenile</Button>}>
-      <Group title="Görev ekle">
+    <div className="set-cols">
+      <div className="set-col">
+      <Module id="tasks" sub={tasks.length ? `${tasks.length} görevin ${tasks.filter((t) => t.enabled).length} tanesi açık` : "Henüz görev yok"} actions={<Button variant="ghost" onClick={loadAll}>Yenile</Button>}>
+        <div data-setting="schedule-list">
+        {tasks.length === 0 && <Empty title="Henüz görev yok" desc="Görev ekle kartından ilkini kurabilirsin." />}
+        <Many items={tasks} noun="görev" text={(t) => t.name} render={(t) => {
+          let detail = "";
+          try {
+            const p = JSON.parse(t.payload_json || "{}");
+            detail = p.root || p.prompt || "";
+          } catch {}
+          const failed = t.last_status && !["idle", "ok"].includes(t.last_status);
+          return (
+            <Row key={t.id} title={t.name} desc={[cronText(t.schedule), KINDS[t.action_kind]?.label || t.action_kind, detail].filter(Boolean).join(". ")}>
+              {t.last_status && t.last_status !== "idle" && <span className="set-tag" data-tone={failed ? "bad" : "good"}>{failed ? "Son çalışma başarısız" : "Son çalışma başarılı"}</span>}
+              <PanelButton icon={Trash2} label={`${t.name} görevini sil`} danger onClick={() => deleteTask(t.id)} />
+              <Switch label={`${t.name} açık`} checked={t.enabled} disabled={busy[`toggle_task_${t.id}`]} onChange={() => toggleTask(t)} />
+            </Row>
+          );
+        }} />
+        </div>
+      </Module>
+      <Module id="running" sub={toolTasks.some((t) => t.status === "running") ? `${toolTasks.filter((t) => t.status === "running").length} araç çalışıyor` : "Şu an çalışan yok"}>
+        <div data-setting="background">
+          {toolTasks.length === 0 && <p className="set-note py-3">Şu an çalışan yok.</p>}
+          <More items={toolTasks} first={8} noun="araç" render={(tt, i) => (
+            <Row key={tt.id || i} title={tt.tool_name || tt.name || tt.id} desc={{ running: "Çalışıyor", completed: "Bitti", failed: "Başarısız", cancelled: "Durduruldu" }[tt.status] || tt.status}>
+              {tt.status === "running" && <Button variant="danger" onClick={() => cancelToolTask(tt.id)}>Durdur</Button>}
+            </Row>
+          )} />
+        </div>
+      </Module>
+      </div>
+      <div className="set-col">
+      <Module id="task-new" sub="Minus açıkken belirlediğin saatte çalışır">
         <form className="set-form" data-setting="schedule" onSubmit={(e) => { e.preventDefault(); createTask(); }}>
           <Field label="Adı" span={4}>
             <input value={taskForm.name} onChange={(e) => setPlan({ name: e.target.value })} placeholder="Sabah özeti" className="ui-input" />
@@ -325,50 +359,20 @@ export default function V4AutomationTab({ part = "schedule", toast, onStatusChan
             <Button type="submit" variant="primary" disabled={busy.task || !taskForm.name.trim()}>Görevi ekle</Button>
           </div>
         </form>
-      </Group>
-
-      <Group title="Görevler" note={tasks.length ? `${tasks.filter((t) => t.enabled).length} / ${tasks.length} açık` : ""}>
-        {tasks.length === 0 && <Empty title="Henüz görev yok" />}
-        {tasks.map((t) => {
-          let detail = "";
-          try {
-            const p = JSON.parse(t.payload_json || "{}");
-            detail = p.root || p.prompt || "";
-          } catch {}
-          const failed = t.last_status && !["idle", "ok"].includes(t.last_status);
-          return (
-            <Row key={t.id} title={t.name} desc={[cronText(t.schedule), KINDS[t.action_kind]?.label || t.action_kind, detail].filter(Boolean).join(". ")}>
-              {t.last_status && t.last_status !== "idle" && <span className="set-tag" data-tone={failed ? "bad" : "good"}>{failed ? "Son çalışma başarısız" : "Son çalışma başarılı"}</span>}
-              <PanelButton icon={Trash2} label={`${t.name} görevini sil`} danger onClick={() => deleteTask(t.id)} />
-              <Switch label={`${t.name} açık`} checked={t.enabled} disabled={busy[`toggle_task_${t.id}`]} onChange={() => toggleTask(t)} />
-            </Row>
-          );
-        })}
-      </Group>
-
-      <Group title="Mesaj kuyruğu" note={queue.length ? `${queue.length} mesaj` : ""} actions={queue.length > 0 && <Button disabled={busy.queue} onClick={popQueueItem}>Sıradakini al</Button>}>
+      </Module>
+      <Module id="messages" sub={queue.length ? `${queue.length} mesaj sırada` : "Sırada mesaj yok"} actions={queue.length > 0 && <Button disabled={busy.queue} onClick={popQueueItem}>Sıradakini al</Button>}>
         <form data-setting="queue" className="flex gap-2 border-b border-[var(--border-subtle)] py-3" onSubmit={(e) => { e.preventDefault(); if (!busy.queue) enqueuePrompt(); }}>
           <input value={qText} aria-label="Kuyruğa mesaj ekle" onChange={(e) => setQText(e.target.value)} placeholder="Sıraya mesaj ekle" className="ui-input !h-[34px] min-w-0 flex-1" />
           <Button type="submit" className="!h-[34px]" disabled={busy.queue || !qText.trim()}>Ekle</Button>
         </form>
-        {queue.map((it) => (
+        <More items={queue} first={8} noun="mesaj" render={(it) => (
           <div key={it.id} className="set-item py-1.5">
             <span className="min-w-0 flex-1 break-words leading-5">{it.content}</span>
             <PanelButton icon={Trash2} label="Kuyruktan sil" danger onClick={() => deleteQueueItem(it.id)} />
           </div>
-        ))}
-      </Group>
-
-      <Group title="Arka planda çalışan araçlar">
-        <div data-setting="background">
-          {toolTasks.length === 0 && <p className="set-note py-3">Şu an çalışan yok.</p>}
-          {toolTasks.map((tt, i) => (
-            <Row key={tt.id || i} title={tt.tool_name || tt.name || tt.id} desc={{ running: "Çalışıyor", completed: "Bitti", failed: "Başarısız", cancelled: "Durduruldu" }[tt.status] || tt.status}>
-              {tt.status === "running" && <Button variant="danger" onClick={() => cancelToolTask(tt.id)}>Durdur</Button>}
-            </Row>
-          ))}
-        </div>
-      </Group>
-    </Page>
+        )} />
+      </Module>
+      </div>
+    </div>
   );
 }

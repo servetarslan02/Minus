@@ -2,8 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { FIELDS as ALL_FIELDS, SAMPLING_PRESETS, applyEdits, fieldsFor, presetOf, sameValue, savedForm } from "./modelSettings.js";
-import { OTHER_ITEMS, PAGE, PAGES, findSettings, pageOf } from "../components/settings/sections.js";
+import { MODULE, MODULES, OTHER_ITEMS, SECTION, SECTIONS, findSettings, placeOf } from "../components/settings/sections.js";
 import { ENGINE, engineList, engineOf } from "./engines.js";
+import { OLD_PAGES } from "./eski-ayar-sayfalari.js";
 import { cronOf, cronText } from "./cron.js";
 
 const FIELDS = fieldsFor("strata");
@@ -18,7 +19,8 @@ test("aramada çıkan her satır sayfada gerçekten var", () => {
   assert.deepEqual(missing, []);
   const ids = [...OTHER_ITEMS.map((x) => x.id), ...FIELDS.map((f) => f.key)];
   assert.equal(new Set(ids).size, ids.length);
-  for (const x of [...OTHER_ITEMS, ...FIELDS]) assert.ok(PAGE[x.page], x.page);
+  for (const f of FIELDS) assert.equal(MODULE[f.page]?.sheet, "model", f.key);
+  for (const x of OTHER_ITEMS) assert.ok(!x.module || MODULE[x.module], x.module);
 });
 
 test("her ayar kendi adıyla aranınca ilk sıralarda gelir", () => {
@@ -37,12 +39,27 @@ test("arama Türkçe harfe ve teknik ada takılmaz", () => {
   assert.deepEqual(ids("   "), []);
 });
 
-test("eski sekme adları yeni sayfasını bulur", () => {
-  for (const old of ["models", "v4hub", "agent", "memory", "skills", "notes", "tools", "system", "logs"]) assert.ok(PAGE[pageOf(old)], old);
-  assert.equal(pageOf("v4hub"), "apps");
-  assert.equal(pageOf("agent"), "rules");
-  assert.equal(pageOf("yok"), "models");
-  assert.equal(new Set(PAGES.map((p) => p.id)).size, PAGES.length);
+test("eski sekme adları yeni yerini bulur", () => {
+  const at = (tab) => Object.values(placeOf(tab)).filter(Boolean).join("/");
+  const want = { models: "models", v4hub: "links/programs", agent: "assistant/rules", memory: "memory", skills: "assistant/skills", notes: "memory/notes", tools: "links/tools", system: "system", logs: "system/logs", yok: "models" };
+  for (const [tab, place] of Object.entries(want)) assert.equal(at(tab), place, tab);
+  for (const m of MODULES) assert.equal(at(m.id), `${m.section}/${m.id}`);
+});
+
+test("yedi başlık var, kart adları tek ve her kart ekranda", () => {
+  assert.equal(SECTIONS.length, 7);
+  assert.equal(new Set([...SECTIONS, ...MODULES].map((x) => x.id)).size, SECTIONS.length + MODULES.length);
+  for (const m of MODULES) assert.ok(SECTION[m.section], m.id);
+  const model = ["answers", "engine", "sampling", "server"];
+  const missing = MODULES.filter((m) => !model.includes(m.id) && m.sheet !== "add" && !new RegExp(`<Module(Link)?\\s+id="${m.id}"`).test(sources)).map((m) => m.id);
+  assert.deepEqual(missing, []);
+});
+
+test("önceki 22 sayfanın hiçbir satırı kaybolmadı", () => {
+  assert.equal(OLD_PAGES.length, 22);
+  const now = new Set(OTHER_ITEMS.map((x) => x.id));
+  const lost = OLD_PAGES.flatMap(([, , ids]) => ids).filter((id) => !now.has(id));
+  assert.deepEqual(lost, []);
 });
 
 test("kaydedilmemiş değişiklik: eski haline dönen ayar listeden düşer", () => {

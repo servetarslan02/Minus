@@ -1,10 +1,50 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Plus, Trash2 } from "lucide-react";
+import { ChevronRight, Plus, Trash2 } from "lucide-react";
 import { foldTr } from "../../utils/chatHelpers.js";
 import { Button, Mark } from "../ui.jsx";
 import { PanelButton } from "../SidePanel.jsx";
-import { Editor, Empty, Field, ListItem, Page, Split } from "../settings/kit.jsx";
+import { Editor, Empty, Field, ListItem, Module, More, Page, Split } from "../settings/kit.jsx";
 import { BulkBar, Checkbox, SearchInput } from "./StudioPrimitives.jsx";
+
+/** Beceriler kartı: aranabilir kısa liste. Bir beceriye dokununca düzenleme penceresi açılır. */
+export function SkillsCard({ skills, loading, selectedSkill, skillContent, creatingSkill, setCreatingSkill, setSelectedSkill, setSkillContent, openSheet }) {
+  const [q, setQ] = useState("");
+  const words = foldTr(q.trim());
+  const shown = useMemo(() => skills.filter((s) => foldTr(`${s.name} ${s.description || ""}`).includes(words)), [skills, words]);
+  const unsaved = Boolean(selectedSkill && !creatingSkill && skillContent !== (selectedSkill.content || ""));
+  const open = (s) => {
+    // Kaydedilmemiş yönerge varsa üstüne yazılmaz; pencere onunla açılır, geçiş orada sorulur.
+    if (!unsaved) {
+      setCreatingSkill(false);
+      setSelectedSkill(s);
+      setSkillContent(s.content || "");
+    }
+    openSheet("skills");
+  };
+  return (
+    <Module
+      id="skills"
+      sub={skills.length ? `${skills.length} beceri` : loading ? "Okunuyor" : "Henüz beceri yok"}
+      badge={unsaved && <span className="set-tag" data-tone="warn">Kaydedilmedi</span>}
+      actions={<Button data-open-sheet="skills" onClick={() => openSheet("skills")}>Düzenle</Button>}
+    >
+      {skills.length > 6 && <SearchInput value={q} onChange={setQ} placeholder="Becerilerde ara" className="mb-1" />}
+      <More
+        items={shown}
+        first={7}
+        noun="beceri"
+        reset={words}
+        render={(s) => (
+          <button key={s.name} type="button" className="set-list-row cv-row" title={s.name} onClick={() => open(s)}>
+            <span className="set-list-text"><span className="truncate">{s.name}</span>{s.description && <small>{s.description}</small>}</span>
+            <ChevronRight className="w-4 h-4 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
+          </button>
+        )}
+      />
+      {shown.length === 0 && !loading && <Empty title={skills.length ? "Eşleşen beceri yok" : "Henüz beceri yok"} desc={skills.length ? "" : "Modelin izleyeceği adımları bir beceri olarak yazabilirsin."} />}
+    </Module>
+  );
+}
 
 export default function SkillsTab({
   skills,
@@ -75,8 +115,6 @@ export default function SkillsTab({
 
   return (
     <Page
-      wide
-      title="Beceriler"
       desc="Sohbette @beceri-adı yazınca bu yönergeler modele eklenir."
       actions={
         <Button
@@ -99,7 +137,7 @@ export default function SkillsTab({
             filteredSkills.length === 0 ? (
               <Empty title={skills.length ? "Eşleşen beceri yok" : "Henüz beceri yok"} />
             ) : (
-              filteredSkills.map((s) => (
+              <More items={filteredSkills} first={60} step={100} noun="beceri" reset={skillQ} render={(s) => (
                 <ListItem
                   key={s.name}
                   active={selectedSkill?.name === s.name}
@@ -114,7 +152,7 @@ export default function SkillsTab({
                     setSkillContent(s.content || "");
                   }}
                 />
-              ))
+              )} />
             )
           }
         >

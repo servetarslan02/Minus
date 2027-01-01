@@ -1,6 +1,6 @@
 import React from "react";
 import { Button } from "../ui.jsx";
-import { Field, Group, Notice } from "../settings/kit.jsx";
+import { Field, Module, Notice } from "../settings/kit.jsx";
 
 const PROVIDERS = [
   ["auto", "Otomatik: Gemini, olmazsa Cloudflare"],
@@ -26,7 +26,7 @@ function TestResult({ test }) {
   ));
 }
 
-export default function V4RagEmbedConfigCard({ embedCfg, setEmbedCfg, embedTest, busy, testEmbedCfg, saveEmbedCfg, changed }) {
+export default function V4RagEmbedConfigCard({ embedCfg, setEmbedCfg, embedTest, busy, testEmbedCfg, saveEmbedCfg, changed, source, children }) {
   const { provider } = embedCfg;
   const input = (key, label, span, more) => (
     <Field label={label} span={span}>
@@ -35,9 +35,10 @@ export default function V4RagEmbedConfigCard({ embedCfg, setEmbedCfg, embedTest,
   );
   const keys = provider === "auto" || provider === "gemini" || provider === "cloudflare";
   return (
-    <Group
-      title="Anlam araması"
-      note={changed ? "Kaydedilmedi" : ""}
+    <Module
+      id="docs-source"
+      sub={source}
+      badge={changed && <span className="set-tag" data-tone="warn">Kaydedilmedi</span>}
       actions={
         <>
           <Button disabled={busy.embedTest || changed} title={changed ? "Önce kaydet" : undefined} onClick={testEmbedCfg}>{busy.embedTest ? "Deneniyor" : "Dene"}</Button>
@@ -65,6 +66,7 @@ export default function V4RagEmbedConfigCard({ embedCfg, setEmbedCfg, embedTest,
         )}
       </div>
       {embedTest && <div className="flex flex-col gap-2 pt-3"><TestResult test={embedTest} /></div>}
-    </Group>
+      {children}
+    </Module>
   );
 }

@@ -1,130 +1,170 @@
-import { Blocks, BookOpen, Bot, Brain, Cable, Clock3, Cloud, Cpu, Dices, FileCog, FileText, Gauge, MessageSquareText, MicVocal, NotebookPen, Palette, ScrollText, Server, Terminal, Users, Wrench, DatabaseBackup } from "lucide-react";
+import { Archive, Blocks, BookOpen, Bot, Brain, Cable, Clock3, Cloud, CloudCog, Cpu, DatabaseBackup, Dices, Download, FileCog, FilePlus2, FileSearch, FolderCog, FolderPlus, Gauge, GitBranch, Globe, HardDrive, History, Import, Lightbulb, Link2, ListChecks, ListOrdered, MessageSquareText, MicVocal, NotebookPen, Palette, Plus, Radio, ScrollText, Server, Share2, Sparkles, Stethoscope, Terminal, TextQuote, Users, Volume2, Waypoints, Wrench, Zap } from "lucide-react";
 import { fieldsFor } from "../../utils/modelSettings.js";
 import { ENGINES } from "../../utils/engines.js";
 import { foldTr } from "../../utils/chatHelpers.js";
 
-/** Ayarlar'ın bölümleri. `data` sayfa açılınca okunacak veriyi, `sub` ileri düzey sayfayı söyler. */
+/** Ayarlar'ın ana başlıkları. `data` sayfa açılınca okunacak verileri söyler. */
 export const SECTIONS = [
-  {
-    title: "Model",
-    pages: [
-      { id: "models", label: "Modeller", icon: Cpu, data: "models" },
-      { id: "answers", label: "Yanıtlar", icon: MessageSquareText, data: "models" },
-      { id: "engine", label: "Bellek ve hız", icon: Gauge, data: "models", sub: true },
-      { id: "sampling", label: "Örnekleme", icon: Dices, data: "models", sub: true },
-      { id: "server", label: "Sunucu ve dosyalar", icon: Server, data: "models", sub: true },
-      { id: "cloud", label: "Bulut modelleri", icon: Cloud },
-    ],
-  },
-  {
-    title: "Asistan",
-    pages: [
-      { id: "rules", label: "Kurallar", icon: Bot, data: "config" },
-      { id: "memory", label: "Hafıza", icon: Brain, data: "memory" },
-      { id: "skills", label: "Beceriler", icon: BookOpen, data: "skills" },
-      { id: "notes", label: "Notlar ve görevler", icon: NotebookPen, data: "notes" },
-      { id: "characters", label: "Karakterler ve şablonlar", icon: Users },
-    ],
-  },
-  {
-    title: "Bağlantılar",
-    pages: [
-      { id: "tools", label: "Araçlar", icon: Wrench, data: "tools" },
-      { id: "mcp", label: "MCP sunucuları", icon: Blocks, data: "tools" },
-      { id: "documents", label: "Belge arama", icon: FileText },
-      { id: "apps", label: "Dış programlar", icon: Cable },
-      { id: "voice", label: "Ses", icon: MicVocal },
-      { id: "schedule", label: "Zamanlanmış görevler", icon: Clock3 },
-    ],
-  },
-  {
-    title: "Sistem",
-    pages: [
-      { id: "appearance", label: "Görünüm", icon: Palette },
-      { id: "maintenance", label: "Bakım ve yedek", icon: DatabaseBackup },
-      { id: "console", label: "Konsol", icon: Terminal },
-      { id: "logs", label: "Kayıtlar", icon: ScrollText, data: "logs" },
-      { id: "files", label: "Ayar dosyaları", icon: FileCog, data: "config" },
-    ],
-  },
+  { id: "models", label: "Modeller", icon: Cpu, tone: "green", hint: "Modeller, motor ve bulut", data: ["models"] },
+  { id: "assistant", label: "Asistan", icon: Bot, tone: "blue", hint: "Kurallar ve beceriler", data: ["config", "skills"] },
+  { id: "memory", label: "Hafıza", icon: Brain, tone: "violet", hint: "Kayıtlar, notlar, belgeler", data: ["memory", "notes"] },
+  { id: "links", label: "Bağlantılar", icon: Cable, tone: "cyan", hint: "Araçlar ve programlar", data: ["tools"] },
+  { id: "automation", label: "Otomasyon", icon: Clock3, tone: "amber", hint: "Görevler ve mesaj kuyruğu", data: [] },
+  { id: "look", label: "Ses ve görünüm", icon: Palette, tone: "pink", hint: "Tema ve konuşma", data: [] },
+  { id: "system", label: "Sistem", icon: DatabaseBackup, tone: "gray", hint: "Yedek, bakım, kayıtlar", data: ["logs", "config"] },
 ];
-export const PAGES = SECTIONS.flatMap((s) => s.pages);
-export const PAGE = Object.fromEntries(PAGES.map((p) => [p.id, p]));
+export const SECTION = Object.fromEntries(SECTIONS.map((s) => [s.id, s]));
 
-/** Eski sekme adları sohbet komutlarında ve kısayollarda yaşıyor; her biri yeni yerini bulur. */
-const OLD_TABS = { v4hub: "apps", agent: "rules", system: "maintenance" };
-export const pageOf = (tab) => (PAGE[tab] ? tab : OLD_TABS[tab] || "models");
+const card = (section, id, label, icon, tone, more = {}) => ({ id, section, label, icon, tone, ...more });
+/** Açılıp kapanan kartlar. `sheet` kartın hangi pencerede durduğunu, `open` ilk açılışta açık geldiğini söyler. */
+export const MODULES = [
+  card("models", "answers", "Yanıtlar", MessageSquareText, "blue", { sheet: "model", open: true }),
+  card("models", "engine", "Bellek ve hız", Gauge, "green", { sheet: "model" }),
+  card("models", "sampling", "Yaratıcılık", Dices, "amber", { sheet: "model" }),
+  card("models", "server", "Sunucu", Server, "cyan", { sheet: "model" }),
+  card("models", "files", "Dosyalar", FolderCog, "violet", { sheet: "model" }),
+  card("models", "ssd", "SSD koruması", HardDrive, "blue", { sheet: "engine", open: true }),
+  card("models", "engine-version", "Sürüm", Download, "green", { sheet: "engine", open: true }),
+  card("models", "command", "Başlatma komutu", Terminal, "gray", { sheet: "engine" }),
+  card("models", "cloud", "Sağlayıcılar", Cloud, "blue", { sheet: "cloud", open: true }),
+  card("models", "cloud-other", "Başka bir API", CloudCog, "gray", { sheet: "cloud" }),
+  card("models", "model-new", "Model ekle", FolderPlus, "green", { sheet: "add" }),
 
-const item = (page, id, label, words = "") => ({ page, id, label, words });
-/** Model ayarları dışındaki satırlar. Kimlik, sayfadaki satırın `data-setting` değeridir. */
+  card("assistant", "rules", "Kurallar", ScrollText, "blue", { sheet: "rules" }),
+  card("assistant", "skills", "Beceriler", BookOpen, "violet", { open: true }),
+  card("assistant", "characters", "Karakterler", Users, "pink", { open: true }),
+  card("assistant", "templates", "Komut şablonları", TextQuote, "amber"),
+
+  card("memory", "memory-items", "Kayıtlar", Archive, "violet", { open: true }),
+  card("memory", "memory-new", "Bilgi ekle", Plus, "green"),
+  card("memory", "memory-learn", "Kendiliğinden öğrenme", Lightbulb, "amber"),
+  card("memory", "memory-links", "İlişkiler", Share2, "pink"),
+  card("memory", "memory-tasks", "Biten görevler", ListChecks, "gray"),
+  card("memory", "notes", "Notlar", NotebookPen, "blue", { sheet: "notes" }),
+  card("memory", "todos", "Yapılacaklar", ListOrdered, "green", { open: true }),
+  card("memory", "docs", "Belgelerde ara", FileSearch, "cyan", { open: true }),
+  card("memory", "docs-add", "Belge ekle", FilePlus2, "green"),
+  card("memory", "docs-source", "Anlam araması", Sparkles, "violet"),
+
+  card("links", "mcp", "MCP sunucuları", Blocks, "violet", { open: true }),
+  card("links", "mcp-new", "Sunucu ekle", Plus, "green"),
+  card("links", "mcp-from", "Başka programdan al", Import, "gray"),
+  card("links", "tools", "Araçlar", Wrench, "amber", { sheet: "tools" }),
+  card("links", "programs", "Kodlama programını bağla", Terminal, "blue", { open: true }),
+  card("links", "addresses", "API adresleri", Link2, "cyan"),
+  card("links", "remote", "Uzaktan erişim", Globe, "green"),
+  card("links", "requests", "Gelen istekler", Radio, "gray"),
+
+  card("automation", "tasks", "Görevler", Clock3, "amber", { open: true }),
+  card("automation", "task-new", "Görev ekle", Plus, "green", { open: true }),
+  card("automation", "messages", "Mesaj kuyruğu", ListOrdered, "blue", { open: true }),
+  card("automation", "running", "Arka planda çalışan araçlar", Waypoints, "gray"),
+
+  card("look", "colors", "Görünüm", Palette, "pink", { open: true }),
+  card("look", "voice", "Ses motorları", MicVocal, "violet", { open: true }),
+  card("look", "voice-try", "Sesi dene", Volume2, "blue"),
+
+  card("system", "backups", "Yedek", DatabaseBackup, "green", { open: true }),
+  card("system", "care", "Bakım", Stethoscope, "blue", { open: true }),
+  card("system", "history", "Dosya geçmişi", History, "violet"),
+  card("system", "cache", "Araç önbelleği", Zap, "amber"),
+  card("system", "logs", "Kayıt dosyaları", ScrollText, "gray", { sheet: "logs" }),
+  card("system", "console", "Konsol", Terminal, "gray", { sheet: "console" }),
+  card("system", "files-raw", "Ayar dosyaları", FileCog, "gray", { sheet: "files-raw" }),
+  card("system", "project", "Proje git durumu", GitBranch, "gray"),
+];
+export const MODULE = Object.fromEntries(MODULES.map((m) => [m.id, m]));
+
+/** Eski sekme ve sayfa adları sohbet komutlarında ve kısayollarda yaşıyor; her biri yeni yerini bulur. */
+const OLD = { agent: "rules", v4hub: "programs", apps: "programs", documents: "docs", schedule: "automation", appearance: "look", maintenance: "system" };
+/** Bir sekme, bölüm ya da kart adının yeri: `{ section, module }`. Bilinmeyen ad Modeller'i açar. */
+export function placeOf(tab) {
+  const id = OLD[tab] || tab;
+  if (SECTION[id]) return { section: id, module: "" };
+  return MODULE[id] ? { section: MODULE[id].section, module: id } : { section: "models", module: "" };
+}
+
+const item = (module, id, label, words = "") => ({ module, id, label, words });
+/** Model ayarları dışındaki satırlar. Kimlik, ekrandaki satırın `data-setting` değeridir; `module` boşsa satır sayfanın kendisindedir. */
 export const OTHER_ITEMS = [
-  item("models", "engine-status", "Modeli başlat, durdur, yeniden başlat", "motor strata vram gpu cpu ram disk ekran kartı kullanım"),
-  item("models", "model-list", "Model seç", "değiştir geç quant"),
-  item("models", "model-add", "Model ekle", "gguf strata klasör tara profil oluştur içe aktar"),
-  item("models", "compare", "İki modeli karşılaştır", "arena yan yana"),
+  item("", "engine-status", "Modeli başlat, durdur, yeniden başlat", "motor strata vram gpu cpu ram disk ekran kartı kullanım"),
+  item("", "model-list", "Model seç", "değiştir geç quant"),
+  item("", "engines", "Motor seç", "strata llama.cpp motor ayarları"),
+  item("model-new", "model-add", "Model ekle", "gguf strata klasör tara profil oluştur içe aktar"),
+  item("", "compare", "İki modeli karşılaştır", "arena yan yana"),
   item("answers", "compaction", "Sohbeti özetleme", "compaction bağlam dolunca"),
-  item("engine", "ssd-guard", "SSD koruması", "io guard disk ısınma hız limiti"),
-  item("engine", "ssd-limit", "SSD hız sınırı", "mb/s io guard"),
-  item("engine", "ssd-priority", "Motoru düşük öncelikte çalıştır", "cpu disk önceliği kasma"),
+  item("ssd", "ssd-guard", "SSD koruması", "io guard disk ısınma hız limiti"),
+  item("ssd", "ssd-limit", "SSD hız sınırı", "mb/s io guard"),
+  item("ssd", "ssd-priority", "Motoru düşük öncelikte çalıştır", "cpu disk önceliği kasma"),
+  item("engine-version", "engine-update", "Strata güncellemesi", "sürüm yeni versiyon indir"),
   item("sampling", "preset", "Hazır örnekleme ayarı", "kod dengeli yaratıcı profil"),
-  item("server", "model-files", "Model dosyaları", "shard mmproj mtp loop ple yol düzenle profil sil"),
-  item("server", "engine-command", "Motorun başlatma komutu", "bayrak flag önizleme"),
+  item("files", "model-files", "Model dosyaları", "shard mmproj mtp loop ple yol düzenle profil sil"),
+  item("command", "engine-command", "Motorun başlatma komutu", "bayrak flag önizleme"),
   item("cloud", "cloud-providers", "Bulut sağlayıcı ve API anahtarı", "gemini openai anthropic claude cloudflare openrouter api key"),
-  item("cloud", "cloud-custom", "Başka bir API ekle", "özel openai uyumlu"),
+  item("cloud-other", "cloud-custom", "Başka bir API ekle", "özel openai uyumlu"),
   item("rules", "rules", "Davranış kuralları", "kurallar.md sistem yönergesi"),
-  item("memory", "memory-add", "Hafızaya bilgi ekle", "hatırla kalıcı"),
-  item("memory", "memory-list", "Hafıza kayıtları", "arşiv kategori kapsam ara sil"),
-  item("memory", "memory-care", "Hafızayı birleştir, yedekle, eskileri arşivle", "consolidate prune backup"),
-  item("memory", "memory-runs", "Görevden beceri yap", "epizodik görev geçmişi özet"),
-  item("memory", "memory-graph", "Bilgi ilişkileri", "graf özne nesne"),
-  item("memory", "memory-auto", "Sohbetten kendiliğinden öğren", "otomatik çıkarım auto extract"),
+  item("memory-new", "memory-add", "Hafızaya bilgi ekle", "hatırla kalıcı"),
+  item("memory-items", "memory-list", "Hafıza kayıtları", "arşiv kategori kapsam ara sil"),
+  item("memory-items", "memory-care", "Hafızayı birleştir, yedekle, eskileri arşivle", "consolidate prune backup"),
+  item("memory-tasks", "memory-runs", "Görevden beceri yap", "epizodik görev geçmişi özet"),
+  item("memory-links", "memory-graph", "Bilgi ilişkileri", "graf özne nesne"),
+  item("memory-learn", "memory-auto", "Sohbetten kendiliğinden öğren", "otomatik çıkarım auto extract"),
   item("skills", "skills", "Beceriler", "skill.md yönerge yeni beceri"),
   item("notes", "notes", "Notlar", "markdown defter"),
-  item("notes", "todos", "Yapılacaklar", "görev panosu todo"),
+  item("todos", "todos", "Yapılacaklar", "görev panosu todo"),
   item("characters", "characters", "Karakterler", "rol kişilik sistem talimatı"),
-  item("characters", "templates", "Komut şablonları", "hazır prompt"),
+  item("templates", "templates", "Komut şablonları", "hazır prompt"),
   item("tools", "tools", "Araçları dene", "katalog şema json çalıştır"),
-  item("mcp", "mcp-add", "MCP sunucusu ekle", "stdio http npx"),
-  item("mcp", "mcp-import", "MCP ayarı içe aktar", "claude desktop cursor json mcpservers"),
+  item("mcp-new", "mcp-add", "MCP sunucusu ekle", "stdio http npx"),
+  item("mcp-from", "mcp-import", "MCP ayarı içe aktar", "claude desktop cursor json mcpservers"),
   item("mcp", "mcp-list", "Bağlı MCP sunucuları", "aç kapat sıfırla sil havuz"),
-  item("documents", "embed", "Anlam araması kaynağı", "embedding gemini cloudflare yerel api anahtarı"),
-  item("documents", "embed-server", "Yerel arama sunucusu", "embedding 18084 başlat durdur"),
-  item("documents", "rag-search", "Belgelerde ara", "rag karma arama"),
-  item("documents", "rag-add", "Belge ekle", "klasör dosya metin pdf docx indeksle senkronize"),
-  item("documents", "rag-archive", "Sohbetleri aranabilir yap", "arşivle"),
-  item("apps", "agents", "Claude Code, Codex, OpenCode, Aider", "dış ajan başlatma komutu lean powershell proxy"),
-  item("apps", "endpoints", "API adresleri", "v1 chat completions messages responses mcp"),
-  item("apps", "remote-key", "Uzaktan erişim anahtarı", "api key doğrulama"),
-  item("apps", "remote-lan", "Yerel ağdan erişim", "lan 0.0.0.0 telefon"),
-  item("apps", "remote-tunnel", "İnternetten erişim tüneli", "cloudflare tunnel cloudflared"),
-  item("apps", "monitor", "Gelen istekler", "izleyici önbellek hız istatistik"),
+  item("docs-source", "embed", "Anlam araması kaynağı", "embedding gemini cloudflare yerel api anahtarı"),
+  item("docs-source", "embed-server", "Yerel arama sunucusu", "embedding 18084 başlat durdur"),
+  item("docs", "rag-search", "Belgelerde ara", "rag karma arama"),
+  item("docs-add", "rag-add", "Belge ekle", "klasör dosya metin pdf docx indeksle senkronize"),
+  item("docs-add", "rag-archive", "Sohbetleri aranabilir yap", "arşivle"),
+  item("programs", "agents", "Claude Code, Codex, OpenCode, Aider", "dış ajan başlatma komutu lean powershell proxy"),
+  item("addresses", "endpoints", "API adresleri", "v1 chat completions messages responses mcp"),
+  item("remote", "remote-key", "Uzaktan erişim anahtarı", "api key doğrulama"),
+  item("remote", "remote-lan", "Yerel ağdan erişim", "lan 0.0.0.0 telefon"),
+  item("remote", "remote-tunnel", "İnternetten erişim tüneli", "cloudflare tunnel cloudflared"),
+  item("requests", "monitor", "Gelen istekler", "izleyici önbellek hız istatistik"),
   item("voice", "voice-services", "Konuşma tanıma ve seslendirme", "whisper stt tts audio.cpp 18082 18083"),
-  item("voice", "voice-test", "Sesi dene", "tts cümle akışı oku"),
+  item("voice-try", "voice-test", "Sesi dene", "tts cümle akışı oku"),
   item("voice", "auto-speak", "Yanıtları sesli oku", "otomatik okuma tts"),
-  item("schedule", "schedule", "Zamanlanmış görev ekle", "cron saat her gün"),
-  item("schedule", "queue", "Mesaj kuyruğu", "prompt sıradaki"),
-  item("schedule", "background", "Arka plan araçları", "iptal çalışan"),
-  item("appearance", "theme", "Tema", "koyu açık karanlık renk"),
-  item("maintenance", "health", "Sağlık kontrolü", "denetle rapor"),
-  item("maintenance", "backup", "Tam yedek al", "yedekle backup geri yükle"),
-  item("maintenance", "clean", "Geçici dosyaları temizle", "oto bakım önbellek"),
-  item("maintenance", "clean-images", "Eski görselleri temizle", "sohbet resim"),
-  item("maintenance", "rotate-logs", "Kayıtları arşivle", "log rotasyonu"),
-  item("maintenance", "retention", "Eski sohbetleri tara", "15 gün retention"),
-  item("maintenance", "tool-cache", "Araç önbelleği", "cache isabet temizle"),
-  item("maintenance", "file-history", "Dosyaları geri al", "dosya geçmişi sürüm undo"),
+  item("task-new", "schedule", "Zamanlanmış görev ekle", "cron saat her gün"),
+  item("tasks", "schedule-list", "Zamanlanmış görevler", "duraklat sil aç kapat"),
+  item("messages", "queue", "Mesaj kuyruğu", "prompt sıradaki"),
+  item("running", "background", "Arka plan araçları", "iptal çalışan"),
+  item("colors", "theme", "Tema", "koyu açık karanlık renk"),
+  item("care", "health", "Sağlık kontrolü", "denetle rapor"),
+  item("backups", "backup", "Tam yedek al", "yedekle backup geri yükle"),
+  item("care", "clean", "Geçici dosyaları temizle", "oto bakım önbellek"),
+  item("care", "clean-images", "Eski görselleri temizle", "sohbet resim"),
+  item("care", "rotate-logs", "Kayıtları arşivle", "log rotasyonu"),
+  item("care", "retention", "Eski sohbetleri tara", "15 gün retention"),
+  item("cache", "tool-cache", "Araç önbelleği", "cache isabet temizle"),
+  item("history", "file-history", "Dosyaları geri al", "dosya geçmişi sürüm undo"),
   item("console", "console", "PowerShell komutu çalıştır", "terminal shell port ram disk"),
   item("logs", "logs", "Kayıt dosyaları", "log hata"),
-  item("files", "config-files", "qwen4.yaml ve tarayıcı ayarları", "yaml json tarayici-ayar"),
-  item("files", "git", "Proje git durumu", "status diff log branch"),
+  item("files-raw", "config-files", "qwen4.yaml ve tarayıcı ayarları", "yaml json tarayici-ayar"),
+  item("project", "git", "Proje git durumu", "status diff log branch"),
 ];
 
+const whereOf = (module) => (module ? MODULE[module].label : SECTION.models.label);
 const INDEX = [
-  ...PAGES.map((p) => ({ page: p.id, id: "", label: p.label, words: "" })),
+  ...SECTIONS.map((s) => ({ section: s.id, module: "", id: "", label: s.label, words: s.hint })),
+  ...MODULES.map((m) => ({ module: m.id, id: "", label: m.label, words: "" })),
   // Hazır olmayan motorun ayarı aramada çıkmaz.
-  ...[...new Set(ENGINES.filter((e) => e.ready).flatMap((e) => fieldsFor(e.id)))].map((f) => ({ page: f.page, id: f.key, label: f.label, words: `${f.key} ${f.words} ${typeof f.desc === "string" ? f.desc : ""}` })),
+  ...[...new Set(ENGINES.filter((e) => e.ready).flatMap((e) => fieldsFor(e.id)))].map((f) => ({ module: f.page, id: f.key, label: f.label, words: `${f.key} ${f.words} ${typeof f.desc === "string" ? f.desc : ""}` })),
   ...OTHER_ITEMS,
-].map((x) => ({ ...x, name: foldTr(x.label), all: foldTr(`${x.label} ${x.words} ${PAGE[x.page].label}`).replaceAll("_", " ") }));
+]
+  // Kartla aynı adı taşıyan satır varsa kart ayrıca listelenmez.
+  .filter((x, _, all) => x.id || !x.module || !all.some((y) => y.id && y.module === x.module && y.label === x.label))
+  .map((x) => {
+    const section = x.section || (x.module ? MODULE[x.module].section : "models");
+    return { ...x, section, where: !x.module && !x.id ? "Bölüm" : x.id && x.module ? `${SECTION[section].label}, ${whereOf(x.module)}` : SECTION[section].label, name: foldTr(x.label), all: foldTr(`${x.label} ${x.words} ${whereOf(x.module)}`).replaceAll("_", " ") };
+  });
 
 /** Her kelimesi geçen ayarlar; adı eşleşenler önce gelir. */
 export function findSettings(query, limit = 24) {

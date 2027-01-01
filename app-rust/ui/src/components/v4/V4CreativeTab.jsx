@@ -4,7 +4,7 @@ import { Trash2 } from "lucide-react";
 import { api } from "../../api.js";
 import { Button } from "../ui.jsx";
 import { PanelButton } from "../SidePanel.jsx";
-import { CopyButton, Field, Group, Page } from "../settings/kit.jsx";
+import { CopyButton, Field, Many, Module } from "../settings/kit.jsx";
 import V4AudioPipelineCard from "./V4AudioPipelineCard.jsx";
 
 /** `part`: "voice" ses sayfası, "characters" karakterler ve şablonlar. */
@@ -14,6 +14,7 @@ export default function V4CreativeTab({ part, toast, onStatusChange, autoSpeak, 
   const [streamSentences, setStreamSentences] = useState([]);
 
   const [characters, setCharacters] = useState([]);
+  const [adding, setAdding] = useState("");
   const [charForm, setCharForm] = useState({ name: "", system_prompt: "", first_message: "", tags: "" });
 
   const [templates, setTemplates] = useState([]);
@@ -153,6 +154,7 @@ export default function V4CreativeTab({ part, toast, onStatusChange, autoSpeak, 
       });
       if (r.ok) {
         setCharForm({ name: "", system_prompt: "", first_message: "", tags: "" });
+        setAdding("");
         toast?.("Karakter kaydedildi.");
         loadAll();
       } else {
@@ -177,6 +179,7 @@ export default function V4CreativeTab({ part, toast, onStatusChange, autoSpeak, 
       });
       if (r.ok) {
         setTplForm({ title: "", category: "genel", content: "" });
+        setAdding("");
         toast?.("Şablon eklendi.");
         loadAll();
       } else {
@@ -237,19 +240,17 @@ export default function V4CreativeTab({ part, toast, onStatusChange, autoSpeak, 
 
   if (part === "voice") {
     return (
-      <Page title="Ses" actions={<Button onClick={loadAll}>Yenile</Button>}>
-        <V4AudioPipelineCard
+      <V4AudioPipelineCard onRefresh={loadAll}
           audioStatus={audioStatus} audioCtrl={audioCtrl}
           ttsText={ttsText} setTtsText={setTtsText}
           speakBrowser={speakBrowser} testTtsServer={testTtsServer}
           runSentenceStream={runSentenceStream} streamSentences={streamSentences}
           busy={busy} autoSpeak={autoSpeak} onToggleAutoSpeak={onToggleAutoSpeak}
-        />
-      </Page>
+      />
     );
   }
   const itemRow = (item, title, text, note, remove) => (
-    <div key={item.id || title} className="set-item !items-start py-2.5">
+    <div key={item.id || title} className="set-item cv-row !items-start py-2.5">
       <div className="min-w-0 flex-1">
         <div className="set-item-line"><span className="truncate font-medium">{title}</span>{note && <span className="set-item-meta">{note}</span>}</div>
         <div className="set-item-desc">{text}</div>
@@ -257,14 +258,14 @@ export default function V4CreativeTab({ part, toast, onStatusChange, autoSpeak, 
       </div>
       <span className="set-item-tail">
         <CopyButton text={text} label={`${title}: metni kopyala`} />
-        {item.id && <PanelButton icon={Trash2} label={`${title}: sil`} danger iconClassName="!w-3.5 !h-3.5" onClick={() => remove(item.id)} />}
+        {item.id != null && <PanelButton icon={Trash2} label={`${title}: sil`} danger iconClassName="!w-3.5 !h-3.5" onClick={() => remove(item.id)} />}
       </span>
     </div>
   );
   return (
-    <Page title="Karakterler ve şablonlar" desc="Asistanın bürüneceği roller ve sık kullandığın komutlar.">
-      <Group title="Karakterler" note={characters.length ? String(characters.length) : ""}>
-        <form className="set-form" data-setting="characters" onSubmit={(e) => { e.preventDefault(); saveCharacter(); }}>
+    <>
+      <Module id="characters" sub={characters.length ? `${characters.length} karakter` : "Asistanın bürüneceği roller"} actions={<Button aria-expanded={adding === "char"} onClick={() => setAdding((a) => (a === "char" ? "" : "char"))}>{adding === "char" ? "Vazgeç" : "Karakter ekle"}</Button>}>
+        <form hidden={adding !== "char"} className="set-form" data-setting="characters" onSubmit={(e) => { e.preventDefault(); saveCharacter(); }}>
           <Field label="Adı" span={6}>
             <input value={charForm.name} onChange={(e) => setCharForm({ ...charForm, name: e.target.value })} className="ui-input" />
           </Field>
@@ -281,10 +282,10 @@ export default function V4CreativeTab({ part, toast, onStatusChange, autoSpeak, 
             <Button type="submit" variant="primary" className="!h-[34px]" disabled={busy.char || !charForm.name.trim()}>Karakteri kaydet</Button>
           </div>
         </form>
-        {characters.map((c) => itemRow(c, c.name, c.system_prompt, c.tags, deleteCharacter))}
-      </Group>
-      <Group title="Komut şablonları" note={templates.length ? String(templates.length) : ""}>
-        <form className="set-form" data-setting="templates" onSubmit={(e) => { e.preventDefault(); saveTemplate(); }}>
+        <Many items={characters} noun="karakter" text={(c) => `${c.name} ${c.tags || ""}`} render={(c) => itemRow(c, c.name, c.system_prompt, c.tags, deleteCharacter)} empty={adding !== "char" && "Henüz karakter yok"} />
+      </Module>
+      <Module id="templates" sub={templates.length ? `${templates.length} şablon` : "Sık kullandığın komutlar"} actions={<Button aria-expanded={adding === "tpl"} onClick={() => setAdding((a) => (a === "tpl" ? "" : "tpl"))}>{adding === "tpl" ? "Vazgeç" : "Şablon ekle"}</Button>}>
+        <form hidden={adding !== "tpl"} className="set-form" data-setting="templates" onSubmit={(e) => { e.preventDefault(); saveTemplate(); }}>
           <Field label="Başlık" span={8}>
             <input value={tplForm.title} onChange={(e) => setTplForm({ ...tplForm, title: e.target.value })} className="ui-input" />
           </Field>
@@ -298,8 +299,8 @@ export default function V4CreativeTab({ part, toast, onStatusChange, autoSpeak, 
             <Button type="submit" variant="primary" disabled={busy.tpl || !tplForm.title.trim() || !tplForm.content.trim()}>Şablonu kaydet</Button>
           </div>
         </form>
-        {templates.map((t) => itemRow(t, t.title, t.content, t.category, deleteTemplate))}
-      </Group>
-    </Page>
+        <Many items={templates} noun="şablon" text={(t) => `${t.title} ${t.category || ""}`} render={(t) => itemRow(t, t.title, t.content, t.category, deleteTemplate)} empty={adding !== "tpl" && "Henüz şablon yok"} />
+      </Module>
+    </>
   );
 }

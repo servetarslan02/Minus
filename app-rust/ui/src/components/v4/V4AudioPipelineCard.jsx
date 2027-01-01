@@ -1,15 +1,15 @@
 import React from "react";
 import { Button, Mark } from "../ui.jsx";
-import { Group, Row, Switch } from "../settings/kit.jsx";
+import { Module, Row, Switch } from "../settings/kit.jsx";
 
-export default function V4AudioPipelineCard({ audioStatus, audioCtrl, ttsText, setTtsText, speakBrowser, testTtsServer, runSentenceStream, streamSentences, busy, autoSpeak, onToggleAutoSpeak }) {
+export default function V4AudioPipelineCard({ audioStatus, audioCtrl, ttsText, setTtsText, speakBrowser, testTtsServer, runSentenceStream, streamSentences, busy, autoSpeak, onToggleAutoSpeak, onRefresh }) {
   const services = [
     { id: "whisper", title: "Konuşmanı yazıya çevir", name: "Whisper", port: audioStatus.whisper_port || 18082, up: audioStatus.whisper_running },
     { id: "tts", title: "Yanıtı seslendir", name: "Audio.cpp", port: audioStatus.tts_port || 18083, up: audioStatus.tts_running },
   ];
   return (
     <>
-      <Group title="Ses motorları">
+      <Module id="voice" sub={services.map((x) => `${x.name} ${x.up ? "açık" : "kapalı"}`).join(", ")} actions={<Button variant="ghost" onClick={onRefresh}>Yenile</Button>}>
         <div data-setting="voice-services">
           {services.map((svc) => (
             <Row key={svc.id} title={svc.title} desc={`${svc.name}, port ${svc.port}. ${svc.up ? "Çalışıyor." : "Kapalı."}`}>
@@ -21,8 +21,8 @@ export default function V4AudioPipelineCard({ audioStatus, audioCtrl, ttsText, s
         <Row id="auto-speak" title="Yanıtları sesli oku" desc="Her yanıt bitince kendiliğinden okunur.">
           <Switch label="Yanıtları sesli oku" checked={autoSpeak} onChange={onToggleAutoSpeak} />
         </Row>
-      </Group>
-      <Group title="Sesi dene">
+      </Module>
+      <Module id="voice-try" sub="Yazdığını sesli okutur">
         <div data-setting="voice-test" className="flex flex-col gap-3 pt-3">
           <input value={ttsText} aria-label="Okunacak metin" onChange={(e) => setTtsText(e.target.value)} className="ui-input !h-[34px]" />
           <div className="set-actions">
@@ -36,7 +36,7 @@ export default function V4AudioPipelineCard({ audioStatus, audioCtrl, ttsText, s
             </ol>
           )}
         </div>
-      </Group>
+      </Module>
     </>
   );
 }

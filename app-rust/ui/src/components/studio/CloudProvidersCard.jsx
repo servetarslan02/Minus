@@ -2,7 +2,8 @@ import { confirmAction } from "../../utils/confirmDialog.js";
 import React, { useCallback, useEffect, useState } from "react";
 import { api } from "../../api.js";
 import { Button, Mark } from "../ui.jsx";
-import { Field, Group, Notice, Page } from "../settings/kit.jsx";
+import ModelBrandIcon from "../ModelBrandIcon.jsx";
+import { Many, Field, Module, Notice, Page } from "../settings/kit.jsx";
 
 function isSafeHttpUrl(raw) {
   try {
@@ -13,7 +14,8 @@ function isSafeHttpUrl(raw) {
   }
 }
 
-export default function CloudProvidersCard({ onActivated, toast }) {
+/** Bulut sağlayıcılarının listesi ve işlemleri; Modeller sayfası ile bulut penceresi aynı hâli paylaşır. */
+export function useCloudProviders({ open, onActivated, toast }) {
   const [providers, setProviders] = useState([]);
   const [activeId, setActiveId] = useState("local");
   const [edits, setEdits] = useState({});
@@ -39,8 +41,8 @@ export default function CloudProvidersCard({ onActivated, toast }) {
   }, []);
 
   useEffect(() => {
-    loadProviders();
-  }, [loadProviders]);
+    if (open) loadProviders();
+  }, [open, loadProviders]);
 
   const getField = (p, key, fallback = "") =>
     edits[p.id]?.[key] !== undefined ? edits[p.id][key] : fallback;
@@ -205,24 +207,30 @@ export default function CloudProvidersCard({ onActivated, toast }) {
     }
   };
 
-  const BUILT_IN = ["gemini", "openai", "anthropic", "cloudflare"];
+  return { providers, activeId, edits, getField, setField, saveProvider, testProvider, activateProvider, deleteProvider, addCustom, customForm, setCustomForm, busyMap, testResult };
+}
+
+const BUILT_IN = ["gemini", "openai", "anthropic", "cloudflare"];
+
+export default function CloudProvidersCard({ cloud }) {
+  const { providers, activeId, edits, getField, setField, saveProvider, testProvider, activateProvider, deleteProvider, addCustom, customForm, setCustomForm, busyMap, testResult } = cloud;
   return (
     <Page
-      title="Bulut modelleri"
       desc="Kendi API anahtarınla internetteki bir modeli kullan. Açıkken mesajların o sağlayıcıya gider."
       actions={activeId !== "local" && <Button variant="primary" disabled={Boolean(busyMap["act:local"])} onClick={() => activateProvider("local")}>Yerel modele dön</Button>}
     >
-      <Group title="Sağlayıcılar">
+      <Module id="cloud" sub={`${providers.length} sağlayıcı, ${providers.filter((p) => p.has_key).length} anahtar kayıtlı`}>
         <div data-setting="cloud-providers">
-          {providers.map((p) => {
+          <Many items={providers} noun="sağlayıcı" text={(p) => `${p.name} ${p.model || ""}`} render={(p) => {
             const active = activeId === p.id;
             const tr = testResult[p.id];
             const edited = Object.keys(edits[p.id] || {}).length > 0;
             return (
               <details key={p.id} className="set-fold" open={active || undefined}>
                 <summary>
-                  <Mark state={active ? "on" : "off"} />
-                  <span className="flex-1 font-medium">{p.name}</span>
+                  <ModelBrandIcon name={`${p.provider} ${p.name}`} size={20} />
+                  <span className="min-w-0 flex-1 truncate font-medium">{p.name}</span>
+                  {active && <Mark state="on" />}
                   {edited && <span className="set-tag" data-tone="warn">Kaydedilmedi</span>}
                   <span className="set-item-meta">{active ? `Kullanılıyor: ${p.model}` : p.has_key ? `Anahtar var ${p.api_key_masked || ""}` : "Anahtar yok"}</span>
                 </summary>
@@ -248,10 +256,10 @@ export default function CloudProvidersCard({ onActivated, toast }) {
                 </div>
               </details>
             );
-          })}
+          }} />
         </div>
-      </Group>
-      <Group title="Başka bir API" note="OpenAI ile uyumlu olmalı">
+      </Module>
+      <Module id="cloud-other" sub="OpenAI ile uyumlu herhangi bir adres">
         <form className="set-form" data-setting="cloud-custom" onSubmit={(e) => { e.preventDefault(); addCustom(); }}>
           {[["id", "Kısa adı", "openrouter", 4], ["base_url", "Adresi", "https://openrouter.ai/api/v1", 8], ["model", "Model", "gpt-4o-mini", 4], ["api_key", "API anahtarı", "", 6]].map(([key, label, ph, span]) => (
             <Field key={key} label={label} span={span}>
@@ -262,7 +270,7 @@ export default function CloudProvidersCard({ onActivated, toast }) {
             <Button type="submit" variant="primary" className="!h-[34px]" disabled={Boolean(busyMap.custom) || !customForm.id.trim() || !customForm.base_url.trim()}>Ekle</Button>
           </div>
         </form>
-      </Group>
+      </Module>
     </Page>
   );
 }

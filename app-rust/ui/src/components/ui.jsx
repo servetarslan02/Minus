@@ -13,8 +13,11 @@ const subscribeTheme = (notify) => {
   return () => obs.disconnect();
 };
 
+/** Açık temada mıyız? CSS'in yetmediği yerler (resim dosyaları) için. */
+export const useLightTheme = () => useSyncExternalStore(subscribeTheme, () => root().getAttribute("data-theme") === "light", () => false);
+
 export function MinusLogo({ size = 28, className = "" }) {
-  const light = useSyncExternalStore(subscribeTheme, () => root().getAttribute("data-theme") === "light", () => false);
+  const light = useLightTheme();
   return <img src={light ? "/assets/minus-logo-light.png?v=6" : "/assets/minus-logo.png?v=6"} alt="Minus" draggable={false} style={{ width: size, height: size }} className={`block shrink-0 select-none object-contain ${className}`} />;
 }
 

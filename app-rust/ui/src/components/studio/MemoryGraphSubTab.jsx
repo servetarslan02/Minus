@@ -2,29 +2,30 @@ import React from "react";
 import { Trash2 } from "lucide-react";
 import { Button } from "../ui.jsx";
 import { PanelButton } from "../SidePanel.jsx";
-import { Empty, Field, Group, Notice, Row, Switch } from "../settings/kit.jsx";
+import { Empty, Field, Module, More, Notice, Row, Switch } from "../settings/kit.jsx";
 import { SearchInput } from "./StudioPrimitives.jsx";
 
 export default function MemoryGraphSubTab({ edges, newEdge, setNewEdge, addEdge, deleteEdge, graphQ, setGraphQ, lastExtract, graphMsg, autoExtract, onToggleAutoExtract, showHistory, onToggleHistory, onReload }) {
   const last = lastExtract?.status === "error" ? `Son deneme yapılamadı: ${lastExtract.reason}` : lastExtract?.status === "ok" ? `Son sohbetten ${lastExtract.memories_added} bilgi, ${lastExtract.edges_added} ilişki çıktı.` : "";
   return (
     <>
-      <Group title="Öğrenme" note="Anında uygulanır">
+      <Module id="memory-learn" sub={autoExtract ? "Açık" : "Kapalı"}>
         <Row id="memory-auto" title="Sohbetten kendiliğinden öğren" desc={`Kişisel bilgileri gizleyerek önemli bilgileri çıkarır. ${last}`}>
           <Switch label="Sohbetten kendiliğinden öğren" checked={autoExtract} onChange={onToggleAutoExtract} />
         </Row>
-      </Group>
-      {graphMsg && <Notice>{graphMsg}</Notice>}
-      <Group
-        title="İlişkiler"
-        note={`${edges.length} ilişki`}
+        {graphMsg && <Notice>{graphMsg}</Notice>}
+      </Module>
+      <Module
+        id="memory-links"
+        sub={edges.length ? `${edges.length} ilişki` : "Kim neye bağlı"}
         actions={
           <>
-            <SearchInput value={graphQ} onChange={setGraphQ} placeholder="İlişkilerde ara" className="w-52" />
+            <SearchInput value={graphQ} onChange={setGraphQ} placeholder="İlişkilerde ara" className="w-40" />
             <Button onClick={onReload}>Yenile</Button>
           </>
         }
       >
+        {graphMsg && <Notice>{graphMsg}</Notice>}
         <form onSubmit={addEdge} className="set-form" data-setting="memory-graph">
           {[["subject", "Kim ya da ne", "Proje"], ["predicate", "İlişki", "motoru"], ["object", "Neye bağlı", "Unity"]].map(([key, label, ph]) => (
             <Field key={key} label={label} span={key === "predicate" ? 3 : key === "subject" ? 3 : 4}>
@@ -41,8 +42,7 @@ export default function MemoryGraphSubTab({ edges, newEdge, setNewEdge, addEdge,
         {edges.length === 0 ? (
           <Empty title="Henüz ilişki yok" desc="Yukarıdan ekleyebilir ya da asistanın sohbetten öğrenmesini bekleyebilirsin." />
         ) : (
-          <div className="set-items">
-            {edges.map((ed) => {
+          <More items={edges} first={10} noun="ilişki" reset={graphQ} render={(ed) => {
               const current = ed.status === "active";
               return (
                 <div key={ed.id} className="set-item py-2">
@@ -55,10 +55,9 @@ export default function MemoryGraphSubTab({ edges, newEdge, setNewEdge, addEdge,
                   <PanelButton icon={Trash2} label="İlişkiyi sil" danger iconClassName="!w-3.5 !h-3.5" onClick={() => deleteEdge(ed.id)} />
                 </div>
               );
-            })}
-          </div>
+            }} />
         )}
-      </Group>
+      </Module>
     </>
   );
 }

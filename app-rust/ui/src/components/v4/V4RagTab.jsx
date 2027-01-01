@@ -1,7 +1,7 @@
 import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import { api } from "../../api.js";
 import { Button, Mark } from "../ui.jsx";
-import { Empty, Facts, Group, Page, Row } from "../settings/kit.jsx";
+import { Empty, Facts, Module, Row } from "../settings/kit.jsx";
 import V4RagEmbedConfigCard from "./V4RagEmbedConfigCard.jsx";
 import V4RagIngestPanel from "./V4RagIngestPanel.jsx";
 
@@ -304,9 +304,9 @@ export default function V4RagTab({ toast, onStatusChange }) {
   const cloud = { auto: gemini || stats?.cloudflare_env_ready, gemini, cloudflare: stats?.cloudflare_env_ready, cloud: stats?.embed_has_key }[savedEmbed?.provider];
   const changed = Boolean(savedEmbed) && (Boolean(embedCfg.api_key) || ["provider", "api_url", "model", "cf_model"].some((k) => embedCfg[k] !== savedEmbed[k]));
   return (
-    <Page title="Belge arama" desc="Eklediğin belgeler ve eski sohbetler, soruna göre bulunup modele verilir." actions={<Button onClick={loadStats}>Yenile</Button>}>
-      <Facts items={[["Belge", stats?.stats?.documents ?? 0], ["Parça", stats?.stats?.chunks ?? 0], ["Arama", stats?.embed_server_running ? "bu bilgisayarda" : cloud ? "bulutta" : "yalnız kelimeyle"]]} />
-      <Group title="Belgelerde ara">
+    <>
+      <Module id="docs" sub={`${stats?.stats?.documents ?? 0} belge, arama ${stats?.embed_server_running ? "bu bilgisayarda" : cloud ? "bulutta" : "yalnız kelimeyle"}`} actions={<Button variant="ghost" onClick={loadStats}>Yenile</Button>}>
+        <Facts items={[["Belge", stats?.stats?.documents ?? 0], ["Parça", stats?.stats?.chunks ?? 0], ["Arama", stats?.embed_server_running ? "bu bilgisayarda" : cloud ? "bulutta" : "yalnız kelimeyle"]]} />
         <form className="flex gap-2 py-3" data-setting="rag-search" onSubmit={(e) => { e.preventDefault(); if (!busy.search) runSearch(); }}>
           <input value={query} aria-label="Aranacak" onChange={(e) => setQuery(e.target.value)} placeholder="Ne arıyorsun?" className="ui-input !h-[34px] min-w-0 flex-1" />
           <Button type="submit" className="!h-[34px]" disabled={busy.search || !query.trim()}>{busy.search ? "Aranıyor" : "Ara"}</Button>
@@ -321,7 +321,7 @@ export default function V4RagTab({ toast, onStatusChange }) {
             <p className="mt-1 max-w-[80ch] whitespace-pre-wrap break-words text-[12.5px] leading-5 text-[var(--text-secondary)] line-clamp-4">{h.content || h.text || "Metin yok"}</p>
           </div>
         ))}
-      </Group>
+      </Module>
       <V4RagIngestPanel
         ingestMode={ingestMode} setIngestMode={setIngestMode}
         folderPath={folderPath} setFolderPath={setFolderPath} syncFolder={syncFolder}
@@ -330,13 +330,12 @@ export default function V4RagTab({ toast, onStatusChange }) {
         inlineText={inlineText} setInlineText={setInlineText} ingestInline={ingestInline}
         archiveSessions={archiveSessions} lastLog={lastLog} busy={busy} toast={toast}
       />
-      <V4RagEmbedConfigCard embedCfg={embedCfg} setEmbedCfg={setEmbedCfg} embedTest={embedTest} busy={busy} testEmbedCfg={testEmbedCfg} saveEmbedCfg={saveEmbedCfg} changed={changed} />
-      <Group title="Yerel arama sunucusu">
-        <Row id="embed-server" title={stats?.embed_model ? stats.embed_model.split(/[\\/]/).pop() : "Yerel model bulunamadı"} desc={stats?.embed_server_running ? `Çalışıyor, port ${stats.embed_port || 18084}` : "Kaynak \"Bu bilgisayarda\" seçiliyken gerekir."}>
+      <V4RagEmbedConfigCard embedCfg={embedCfg} setEmbedCfg={setEmbedCfg} embedTest={embedTest} busy={busy} testEmbedCfg={testEmbedCfg} saveEmbedCfg={saveEmbedCfg} changed={changed} source={stats?.embed_server_running ? "Bu bilgisayarda" : cloud ? "Bulutta" : "Kapalı, yalnız kelimeyle aranır"}>
+        <Row id="embed-server" title={stats?.embed_model ? `Yerel sunucu: ${stats.embed_model.split(/[\\/]/).pop()}` : "Yerel sunucu: model bulunamadı"} desc={stats?.embed_server_running ? `Çalışıyor, port ${stats.embed_port || 18084}` : "Kaynak \"Bu bilgisayarda\" seçiliyken gerekir."}>
           <Mark state={stats?.embed_server_running ? "on" : "off"} />
           <Button variant={stats?.embed_server_running ? "danger" : "secondary"} disabled={busy.embed || (!stats?.embed_server_running && !stats?.embed_model)} onClick={toggleEmbedServer}>{stats?.embed_server_running ? "Durdur" : "Başlat"}</Button>
         </Row>
-      </Group>
-    </Page>
+      </V4RagEmbedConfigCard>
+    </>
   );
 }

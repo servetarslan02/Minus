@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { api } from "../../api.js";
 import { Button, Mark } from "../ui.jsx";
-import { Empty, Field, ListItem, Output, Page, Split } from "../settings/kit.jsx";
+import { Empty, Field, ListItem, More, Output, Page, Split } from "../settings/kit.jsx";
 import V4AutomationTab from "../v4/V4AutomationTab.jsx";
 import { SearchInput } from "./StudioPrimitives.jsx";
 import ToolsMcpSubTab from "./ToolsMcpSubTab.jsx";
@@ -81,7 +81,7 @@ export default function ToolsTab({
 
   if (page === "mcp") {
     return (
-      <Page title="MCP sunucuları" desc="Asistana dışarıdan araç ekleyen programlar.">
+      <>
         <ToolsMcpSubTab
           mcps={mcps} selectedMcps={selectedMcps} setSelectedMcps={setSelectedMcps}
           mcpForm={mcpForm} setMcpForm={setMcpForm}
@@ -91,12 +91,12 @@ export default function ToolsTab({
           toast={toast}
         />
         <V4AutomationTab part="import" toast={toast} onStatusChange={onReload} />
-      </Page>
+      </>
     );
   }
   const same = (a, b) => toolName(a) === toolName(b) && toolNs(a) === toolNs(b);
   return (
-    <Page wide title="Araçlar" desc="MCP sunucularından gelen araçlar. Birini seçip burada deneyebilirsin.">
+    <Page desc="MCP sunucularından gelen araçlar. Birini seçip burada deneyebilirsin.">
       <div className="contents" data-setting="tools">
         <Split
           listHead={
@@ -112,7 +112,7 @@ export default function ToolsTab({
             toolsList.length === 0 ? (
               <Empty title={!toolsData ? "Araçlar okunuyor" : toolsQ || toolsNs ? "Eşleşen araç yok" : "Henüz araç yok"} desc={toolsData && !toolsQ && !toolsNs && "Bir MCP sunucusu bağlanınca araçları burada listelenir."} />
             ) : (
-              toolsList.map((t, idx) => {
+              <More items={toolsList} first={60} step={100} noun="araç" reset={`${toolsNs}|${toolsQ}`} render={(t, idx) => {
                 const health = healthByName[toolName(t).toLowerCase()];
                 const pct = Math.round((Number(health?.success_rate) || 0) * 100);
                 return (
@@ -129,7 +129,7 @@ export default function ToolsTab({
                     tail={health && <span data-testid="tool-health-pill"><Mark state={health.status === "degraded" ? "bad" : health.status === "warning" ? "wait" : "on"} label={`${health.total_calls} çağrının %${pct} kadarı başarılı, ortalama ${Math.round(health.avg_ms || 0)} ms${health.last_error ? `. Son hata: ${health.last_error}` : ""}`} /></span>}
                   />
                 );
-              })
+              }} />
             )
           }
         >

@@ -1,12 +1,12 @@
 import React from "react";
 import { Check, Copy } from "lucide-react";
 import { PanelButton } from "../SidePanel.jsx";
-import { Choices, Group, Output, Row, Switch } from "../settings/kit.jsx";
+import { Choices, Module, Output, Row, Switch } from "../settings/kit.jsx";
 
 export default function V4ProxyGatewayRow({ endpoints, agents, origin, agent, setAgent, lean, setLean, profile, copiedId, copyText }) {
   return (
     <>
-      <Group title="Kodlama programını bağla">
+      <Module id="programs" sub={agents.map((a) => a.label).join(", ")}>
         <Row id="agents" title="Program" desc="Aşağıdaki komutu PowerShell'de çalıştır; program Minus'taki modelle açılır.">
           <Choices label="Program" value={agent} onChange={setAgent} options={agents.map((a) => ({ value: a.id, label: a.label }))} />
         </Row>
@@ -14,8 +14,8 @@ export default function V4ProxyGatewayRow({ endpoints, agents, origin, agent, se
           <Switch label="Az bellek kullan" checked={lean} onChange={setLean} />
         </Row>
         <Output className="pt-3" text={profile?.powershell_command || profile?.powershell_snippet || ""} placeholder="Komut hazırlanıyor" label="Başlatma komutu" />
-      </Group>
-      <Group title="API adresleri" note="Başka programlara yazman gereken adresler">
+      </Module>
+      <Module id="addresses" sub="Başka programlara yazacağın adresler">
         <div data-setting="endpoints">
           {endpoints.map((ep) => (
             <div key={ep.path} className="set-endpoint">
@@ -25,7 +25,7 @@ export default function V4ProxyGatewayRow({ endpoints, agents, origin, agent, se
             </div>
           ))}
         </div>
-      </Group>
+      </Module>
     </>
   );
 }

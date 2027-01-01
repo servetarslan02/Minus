@@ -2,7 +2,7 @@ import { confirmAction } from "../../utils/confirmDialog.js";
 import React, { useEffect, useMemo, useState } from "react";
 import { api } from "../../api.js";
 import { Button } from "../ui.jsx";
-import { Empty, ListItem, Output, Page, Split } from "../settings/kit.jsx";
+import { Empty, ListItem, More, Output, Page, Split } from "../settings/kit.jsx";
 import { SearchInput } from "./StudioPrimitives.jsx";
 import SystemHistorySubTab from "./SystemHistorySubTab.jsx";
 
@@ -44,7 +44,9 @@ export default function SystemTab({
 }) {
   const [fileHist, setFileHist] = useState([]);
   const [snapshotCount, setSnapshotCount] = useState(0);
-  const [histMsg, setHistMsg] = useState("");
+  // Her kart kendi iletisini gösterir; biri ötekini silmez.
+  const [said, setSaid] = useState({});
+  const setHistMsg = (at, text) => setSaid((p) => ({ ...p, [at]: text }));
   const [cacheStats, setCacheStats] = useState(null);
 
   const loadCacheStats = async () => {
@@ -52,7 +54,7 @@ export default function SystemTab({
       const r = await api("/api/tools/cache/stats");
       setCacheStats(r);
     } catch (e) {
-      setHistMsg(`Önbellek istatistikleri yüklenemedi: ${e?.message || "Ağ hatası"}`);
+      setHistMsg("cache", `Önbellek istatistikleri yüklenemedi: ${e?.message || "Ağ hatası"}`);
     }
   };
 
@@ -66,10 +68,10 @@ export default function SystemTab({
     if (!ok) return;
     try {
       const r = await api("/api/tools/cache/clear", { method: "POST", body: "{}" });
-      setHistMsg(r.ok ? `Araç önbelleği temizlendi (${r.removed ?? 0} kayıt silindi).` : r.error || "Hata");
+      setHistMsg("cache", r.ok ? `Araç önbelleği temizlendi (${r.removed ?? 0} kayıt silindi).` : r.error || "Hata");
       loadCacheStats();
     } catch (e) {
-      setHistMsg(`Hata: ${e.message}`);
+      setHistMsg("cache", `Hata: ${e.message}`);
     }
   };
 
@@ -79,7 +81,7 @@ export default function SystemTab({
       setFileHist(r.items || []);
       setSnapshotCount(r.snapshot_count ?? 0);
     } catch (e) {
-      setHistMsg(`Dosya geçmişi yüklenemedi: ${e?.message || "Ağ hatası"}`);
+      setHistMsg("history", `Dosya geçmişi yüklenemedi: ${e?.message || "Ağ hatası"}`);
     }
   };
 
@@ -102,52 +104,52 @@ export default function SystemTab({
         method: "POST",
         body: JSON.stringify({ path }),
       });
-      setHistMsg(r.ok ? `Geri alındı: ${path}` : r.error || "Hata");
+      setHistMsg("history", r.ok ? `Geri alındı: ${path}` : r.error || "Hata");
       loadFileHist();
     } catch (e) {
-      setHistMsg(`Hata: ${e.message}`);
+      setHistMsg("history", `Hata: ${e.message}`);
     }
   };
 
   const backupAll = async () => {
-    setHistMsg("Yedek alınıyor");
+    setHistMsg("backups", "Yedek alınıyor");
     try {
       const r = await api("/api/maintenance/backup-all", { method: "POST", timeoutMs: 0, body: "{}" });
-      setHistMsg(
+      setHistMsg("backups", 
         r.ok
           ? `Yedek alındı: ${r.files_copied} dosya, ${formatSize(r.total_bytes)}. Yeri: ${r.backup_dir}${r.old_backups_removed ? `. ${r.old_backups_removed} eski yedek silindi.` : ""}`
           : r.error || "Hata"
       );
     } catch (e) {
-      setHistMsg(`Hata: ${e.message}`);
+      setHistMsg("backups", `Hata: ${e.message}`);
     }
   };
 
   const runAutoClean = async () => {
-    setHistMsg("Temizleniyor");
+    setHistMsg("care", "Temizleniyor");
     try {
       const r = await api("/api/maintenance/auto-clean", { method: "POST", timeoutMs: 0, body: "{}" });
-      setHistMsg(
+      setHistMsg("care", 
         r.ok
           ? `Temizlendi: ${r.temp_files_removed} geçici dosya, ${r.cdp_cache_mb_freed} MB tarayıcı önbelleği, ${r.logs_archived} kayıt arşivi, ${r.wal_checkpointed} veritabanı`
           : r.error || "Hata"
       );
     } catch (e) {
-      setHistMsg(`Hata: ${e.message}`);
+      setHistMsg("care", `Hata: ${e.message}`);
     }
   };
 
   const scanRetention = async () => {
-    setHistMsg("15 günden eski sohbetler aranıyor");
+    setHistMsg("care", "15 günden eski sohbetler aranıyor");
     try {
       const r = await api("/api/sessions/retention", {
         method: "POST",
         body: JSON.stringify({ max_age_days: 15, dry_run: true }),
       });
       const names = (r.targets || []).slice(0, 5).map((t) => t.title || "Adsız sohbet").join(", ");
-      setHistMsg(!r.ok ? r.error || "Sohbetler taranamadı." : r.sessions ? `15 günden eski ${r.sessions} sohbet var${names ? `: ${names}${r.sessions > 5 ? " ve ötekiler" : ""}` : ""}. Hiçbiri silinmedi.` : "15 günden eski sohbet yok.");
+      setHistMsg("care", !r.ok ? r.error || "Sohbetler taranamadı." : r.sessions ? `15 günden eski ${r.sessions} sohbet var${names ? `: ${names}${r.sessions > 5 ? " ve ötekiler" : ""}` : ""}. Hiçbiri silinmedi.` : "15 günden eski sohbet yok.");
     } catch (e) {
-      setHistMsg(`Hata: ${e.message}`);
+      setHistMsg("care", `Hata: ${e.message}`);
     }
   };
 
@@ -159,8 +161,6 @@ export default function SystemTab({
   if (page === "console") {
     return (
       <Page
-        wide
-        title="Konsol"
         desc="PowerShell komutları bu bilgisayarda çalışır. Tehlikeli komutlar durdurulur."
       >
         <div className="flex gap-2" data-setting="console">
@@ -184,10 +184,10 @@ export default function SystemTab({
   }
   if (page === "logs") {
     return (
-      <Page wide title="Kayıtlar" desc="Minus'un kendi kayıt dosyaları. Bir sorun olduğunda önce buraya bak.">
+      <Page desc="Minus'un kendi kayıt dosyaları. Bir sorun olduğunda önce buraya bak.">
         <div className="contents" data-setting="logs">
           <Split
-            list={logs.length === 0 ? <Empty title="Kayıt dosyası yok" /> : sortedLogs.map((l) => <ListItem key={l.name} active={logName === l.name} title={l.name} meta={formatSize(l.size)} onClick={() => openLog(l.name)} />)}
+            list={logs.length === 0 ? <Empty title="Kayıt dosyası yok" /> : <More items={sortedLogs} first={60} step={100} noun="dosya" render={(l) => <ListItem key={l.name} active={logName === l.name} title={l.name} meta={formatSize(l.size)} onClick={() => openLog(l.name)} />} />}
           >
             {logName ? (
               <>
@@ -208,8 +208,6 @@ export default function SystemTab({
     );
   }
   return (
-    <Page title="Bakım ve yedek">
-      <SystemHistorySubTab fileHist={fileHist} snapshotCount={snapshotCount} histMsg={histMsg} cacheStats={cacheStats} scanRetention={scanRetention} loadFileHist={loadFileHist} runAutoClean={runAutoClean} backupAll={backupAll} loadCacheStats={loadCacheStats} clearToolCache={clearToolCache} undoFile={undoFile} runQuickAction={runQuickAction} quickOut={psOut} isBusy={isBusy} />
-    </Page>
+    <SystemHistorySubTab fileHist={fileHist} snapshotCount={snapshotCount} said={said} cacheStats={cacheStats} scanRetention={scanRetention} loadFileHist={loadFileHist} runAutoClean={runAutoClean} backupAll={backupAll} loadCacheStats={loadCacheStats} clearToolCache={clearToolCache} undoFile={undoFile} runQuickAction={runQuickAction} quickOut={psOut} isBusy={isBusy} />
   );
 }

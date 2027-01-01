@@ -24,17 +24,23 @@ export function useStrataUpdate({ toast, onChanged }) {
   const [job, setJob] = useState(null);
   const [later, setLater] = useState(readLater);
   const [opened, setOpened] = useState(false);
+  const [checking, setChecking] = useState(false);
   const checkedAt = useRef(0);
 
-  const check = useCallback(async () => {
+  const check = useCallback(async (asked = false) => {
     checkedAt.current = Date.now();
+    setChecking(true);
     try {
       const res = await api("/api/strata/updates", { timeoutMs: 75000 });
       if (res?.ok) setInfo(res);
-    } catch {
+      else if (asked) toast(res?.error || "Güncelleme denetlenemedi.", "err");
+    } catch (e) {
+      if (asked) toast(e?.message || "Güncelleme denetlenemedi.", "err");
       // Denetim kendiliğinden çalışır; ulaşılamazsa bir sonrakinde yeniden denenir.
+    } finally {
+      setChecking(false);
     }
-  }, []);
+  }, [toast]);
 
   const update = useCallback(async () => {
     try {
@@ -105,6 +111,8 @@ export function useStrataUpdate({ toast, onChanged }) {
     info,
     job,
     active,
+    checking,
+    check,
     hasUpdate,
     /** Kart sohbette kendiliğinden, Ayarlar'da yalnızca düğmeye basılınca görünür. */
     opened: opened && (hasUpdate || Boolean(job)),

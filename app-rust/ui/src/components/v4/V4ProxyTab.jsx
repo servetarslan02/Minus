@@ -4,7 +4,7 @@ import { Eye, EyeOff } from "lucide-react";
 import { api } from "../../api.js";
 import { Button, Mark } from "../ui.jsx";
 import { PanelButton } from "../SidePanel.jsx";
-import { CopyButton, Empty, Facts, Group, ListItem, Notice, Output, Page, Row, Switch } from "../settings/kit.jsx";
+import { More, CopyButton, Empty, Facts, ListItem, Module, Notice, Output, Row, Switch } from "../settings/kit.jsx";
 import V4ProxyGatewayRow from "./V4ProxyGatewayRow.jsx";
 
 const INSTALL = "winget install Cloudflare.cloudflared";
@@ -190,10 +190,10 @@ export default function V4ProxyTab({ toast, onStatusChange }) {
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const lanText = remote?.restart_required ? "Minus yeniden başlayınca geçerli olur." : remote?.bind_lan ? "Aynı ağdaki cihazlar bağlanabilir." : "Şu an yalnız bu bilgisayar bağlanabiliyor.";
   return (
-    <Page title="Dış programlar" desc="Başka programlar Minus'taki modeli kullanabilir; telefonundan da bağlanabilirsin." actions={<Button disabled={busy.load} onClick={loadAll}>Yenile</Button>}>
+    <>
       <V4ProxyGatewayRow endpoints={ENDPOINTS} agents={AGENTS} origin={origin} agent={agent} setAgent={setAgent} lean={lean} setLean={setLean} profile={profile} copiedId={copiedId} copyText={copyText} />
 
-      <Group title="Uzaktan erişim" note="Anında uygulanır">
+      <Module id="remote" sub={!remote ? "Okunuyor" : [remote.bind_lan ? "Yerel ağa açık" : "Yalnız bu bilgisayar", remote.enabled ? "anahtar soruluyor" : "anahtar sorulmuyor"].join(", ")}>
         <Row id="remote-key" title="Dışarıdan gelene anahtar sor" desc="Bu bilgisayar dışından bağlananlar erişim anahtarını yazmalı.">
           <Switch label="Dışarıdan gelene anahtar sor" checked={remote?.enabled} disabled={busy.remote || !remote} onChange={(v) => updateRemote({ enabled: v })} />
         </Row>
@@ -226,16 +226,16 @@ export default function V4ProxyTab({ toast, onStatusChange }) {
             {cloudflaredMissing ? <>Önce cloudflared kurulmalı. PowerShell'de çalıştır: <code>{INSTALL}</code></> : tunnelOut}
           </Notice>
         )}
-      </Group>
+      </Module>
 
-      <Group title="Gelen istekler">
+      <Module id="requests" sub={monitor.length ? `Son ${monitor.length} istek` : "Henüz istek gelmedi"} actions={<Button variant="ghost" disabled={busy.load} onClick={loadAll}>Yenile</Button>}>
         <div data-setting="monitor">
           <div className="py-3">
             <Facts items={[["Yanıt", stats.total_turns ?? 0], ["Önbellekten", `%${Math.round(stats.avg_cache_hit_pct || 0)}`], ["Ortalama hız", stats.avg_decode_tps > 0 ? `${stats.avg_decode_tps.toFixed(1)} token/sn` : "ölçülmedi"]]} />
           </div>
           {monitor.length === 0 && <Empty title="Henüz istek gelmedi" />}
           <div className="set-items">
-            {monitor.map((e, i) => {
+            <More items={monitor} first={10} noun="istek" render={(e, i) => {
               const tokens = e.total_tokens ?? (e.prompt_tokens || 0) + (e.completion_tokens || 0);
               return (
                 <ListItem
@@ -248,7 +248,7 @@ export default function V4ProxyTab({ toast, onStatusChange }) {
                   tail={<span className="set-item-meta">{((e.duration_ms ?? e.latency_ms ?? 0) / 1000).toFixed(1)} sn, {tokens.toLocaleString("tr-TR")} token</span>}
                 />
               );
-            })}
+            }} />
           </div>
           {replayView && (
             <div className="pt-3">
@@ -260,7 +260,7 @@ export default function V4ProxyTab({ toast, onStatusChange }) {
             </div>
           )}
         </div>
-      </Group>
-    </Page>
+      </Module>
+    </>
   );
 }
