@@ -41,7 +41,9 @@ export default function V4ProxyTab({ toast, onStatusChange }) {
   });
 
   const [remote, setRemote] = useState(null);
-  const [tunnelOut, setTunnelOut] = useState("");
+  const [tunnelError, setTunnelError] = useState("");
+  // `null`: bu sunucu tüneli kapatamıyor ya da durumunu söyleyemiyor; o zaman açılmasına da izin verilmez.
+  const [tunnel, setTunnel] = useState(null);
   const [busy, setBusy] = useState({});
   const copyTimerRef = useRef(null);
   useEffect(() => () => clearTimeout(copyTimerRef.current), []);
@@ -111,6 +113,21 @@ export default function V4ProxyTab({ toast, onStatusChange }) {
     }
   };
 
+  const loadTunnel = async () => {
+    const r = await api("/api/remote/tunnel").catch(() => null);
+    setTunnel(typeof r?.running === "boolean" ? r : null);
+  };
+  const readTunnel = useEffectEvent(loadTunnel);
+  useEffect(() => {
+    readTunnel();
+  }, []);
+  // Açık tünel izlenir: adresi sonradan gelebilir, cloudflared kendiliğinden kapanabilir.
+  useEffect(() => {
+    if (!tunnel?.running) return undefined;
+    const t = setInterval(() => !document.hidden && readTunnel(), tunnel.url ? 15000 : 2500);
+    return () => clearInterval(t);
+  }, [tunnel?.running, tunnel?.url]);
+
   const loadLaunchProfile = async (targetAgent = agent, isLean = lean) => {
     try {
       const r = await api("/api/agents/launch-profile", {
@@ -163,50 +180,75 @@ export default function V4ProxyTab({ toast, onStatusChange }) {
         api_key: cfg.new_api_key || cfg.api_key || prev?.api_key || "",
       }));
       onStatusChange?.();
+      if (!cfg.ok && cfg.error) throw new Error(cfg.error);
       toast?.(patch.generate_key ? "Yeni erişim anahtarı hazır." : "Uzaktan erişim güncellendi.");
+      return true;
     } catch (e) {
       toast?.(e.message, "err");
+      return false;
     } finally {
       setBusy((b) => ({ ...b, remote: false }));
     }
   };
 
-  const startTunnel = async () => {
+  // Eski sunucu, anahtar sorma açılınca bu bilgisayarın kendi ekranını da dışarıda bırakır ve sahte yerel isteği
+  // ayırt edemez. Anahtarları adıyla listeleyen sunucu ikisini de düzeltmiştir; erişim yalnız onda açılabilir.
+  const safe = Array.isArray(remote?.keys);
+  const withKey = { enabled: true, generate_key: !remote?.key_count };
+  const openTunnel = async () => {
+    const sure = await confirmAction({ title: "İnternete aç", description: "Cloudflare geçici bir adres açar; adresi bilen herkes giriş ekranına ulaşır ama erişim anahtarı olmadan giremez. Anahtar sorma kapalıysa açılır, anahtar yoksa üretilir. Adres sen kapatınca ya da Minus kapanınca kapanır.", confirmText: "Adres aç", tone: "danger" });
+    if (!sure) return;
+    setTunnelError("");
+    // Anahtar hazır olmadan internete çıkılmaz.
+    if ((!remote?.enabled || !remote.key_count) && !(await updateRemote(withKey))) return;
     setBusy((b) => ({ ...b, tunnel: true }));
-    setTunnelOut("");
     try {
-      const r = await api("/api/remote/tunnel/start", {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
-      setTunnelOut(r.url || r.message || r.error || JSON.stringify(r));
-      toast?.(r.ok ? "Tünel başlatıldı." : r.error || "Tünel başlatılamadı.", r.ok ? "ok" : "err");
+      const r = await api("/api/remote/tunnel/start", { method: "POST", timeoutMs: 40000, body: "{}" });
+      if (!r?.ok) setTunnelError(r?.error || "Adres açılamadı.");
     } catch (e) {
-      setTunnelOut(`Hata: ${e.message}`);
-      toast?.(e.message, "err");
+      setTunnelError(e.message);
     } finally {
+      await loadTunnel();
       setBusy((b) => ({ ...b, tunnel: false }));
     }
   };
+  const closeTunnel = async () => {
+    setBusy((b) => ({ ...b, tunnel: true }));
+    try {
+      const r = await api("/api/remote/tunnel/stop", { method: "POST", body: "{}" });
+      if (!r?.ok) throw new Error(r?.error || "");
+      toast?.("İnternet adresi kapandı.");
+      return true;
+    } catch (e) {
+      toast?.(`İnternet adresi kapatılamadı. Minus'u kapatırsan o da kapanır. ${e.message}`, "err");
+      return false;
+    } finally {
+      await loadTunnel();
+      setBusy((b) => ({ ...b, tunnel: false }));
+    }
+  };
+  const stopAskingKey = async () => {
+    const open = [remote.bind_lan && "yerel ağ", tunnel?.running && "internet adresi"].filter(Boolean);
+    const sure = !open.length || (await confirmAction({ title: "Dışarıdan erişim kapanacak", description: `Anahtar sorulmadan dışarıdan erişim açık kalamaz. Anahtar sormayı kapatırsan ${open.join(" ve ")} da kapanır, öteki cihazlar bağlanamaz.`, confirmText: "Hepsini kapat" }));
+    // İnternet adresi kapanmadan anahtar sorma kapatılmaz.
+    if (!sure || (tunnel?.running && !(await closeTunnel()))) return;
+    updateRemote({ enabled: false, bind_lan: false, disable_tools_remote: true });
+  };
 
-  const cloudflaredMissing = tunnelOut.includes("cloudflared") && tunnelOut.includes("bulunamadı");
+  const cloudflaredMissing = /cloudflared/.test(tunnelError) && /bulunamadı/.test(tunnelError);
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const lanText = remote?.restart_required ? "Minus yeniden başlayınca geçerli olur." : remote?.bind_lan ? "Aynı ağdaki cihazlar bağlanabilir." : "Şu an yalnız bu bilgisayar bağlanabiliyor.";
   return (
     <>
       <V4ProxyGatewayRow endpoints={ENDPOINTS} agents={AGENTS} origin={origin} agent={agent} setAgent={setAgent} lean={lean} setLean={setLean} profile={profile} copiedId={copiedId} copyText={copyText} />
 
-      <Module id="remote" sub={!remote ? "Okunuyor" : [remote.bind_lan ? "Yerel ağa açık" : "Yalnız bu bilgisayar", remote.enabled ? "anahtar soruluyor" : "anahtar sorulmuyor", remote.disable_tools_remote === false && "yazma izni açık"].filter(Boolean).join(", ")}>
+      <Module id="remote" sub={!remote ? "Okunuyor" : [remote.bind_lan ? "Yerel ağa açık" : "Yalnız bu bilgisayar", remote.enabled ? "anahtar soruluyor" : "anahtar sorulmuyor", tunnel?.running && "internete açık", remote.disable_tools_remote === false && "yazma izni açık"].filter(Boolean).join(", ")}>
+        {remote && !safe && <Notice>Uzaktan erişim bu sürümde açılamıyor: giriş denetimi henüz yeterince güvenli değil. Güvenli sürüm gelince buradan açılacak.</Notice>}
         {remote?.bind_lan && !remote.enabled && (
-          <Notice tone="warn" action={<Button variant="primary" disabled={busy.remote} onClick={() => updateRemote({ enabled: true, generate_key: !remote.key_count })}>Anahtar sor</Button>}>Yerel ağ şu an anahtarsız açık. Aynı ağdaki biri bu bilgisayara ulaşabilir.</Notice>
+          <Notice tone="warn" action={safe ? <Button variant="primary" disabled={busy.remote} onClick={() => updateRemote(withKey)}>Anahtar sor</Button> : <Button variant="primary" disabled={busy.remote} onClick={() => updateRemote({ bind_lan: false })}>Yerel ağı kapat</Button>}>Yerel ağ şu an anahtarsız açık. Aynı ağdaki biri bu bilgisayara ulaşabilir.</Notice>
         )}
         <Row id="remote-key" title="Dışarıdan gelene anahtar sor" desc="Bu bilgisayar dışından bağlananlar erişim anahtarını yazmalı.">
-          <Switch label="Dışarıdan gelene anahtar sor" checked={remote?.enabled} disabled={busy.remote || !remote} onChange={async (next) => {
-              if (next) return updateRemote({ enabled: true });
-              // Anahtarsız açık ağ bırakılmaz: anahtar sorma kapanınca ağ erişimi de kapanır.
-              const ok = !remote.bind_lan || (await confirmAction({ title: "Yerel ağ da kapanacak", description: "Anahtar sorulmadan yerel ağdan erişim açık kalamaz. Kapatırsan öteki cihazlar artık bağlanamaz.", confirmText: "İkisini de kapat" }));
-              if (ok) updateRemote({ enabled: false, bind_lan: false, disable_tools_remote: true });
-            }} />
+          <Switch label="Dışarıdan gelene anahtar sor" checked={remote?.enabled} disabled={busy.remote || !remote || (!safe && !remote.enabled)} onChange={(next) => (next ? updateRemote(withKey) : stopAskingKey())} />
         </Row>
         <Row title="Erişim anahtarı" desc={remote?.api_key ? "Anahtar yalnız şimdi görünür, bir yere kaydet." : remote?.key_count ? `${remote.key_count} anahtar geçerli. Gizli tutuldukları için gösterilmez.` : "Henüz anahtar yok."}>
           {remote?.api_key && (
@@ -216,13 +258,13 @@ export default function V4ProxyTab({ toast, onStatusChange }) {
               <CopyButton text={remote.api_key} label="Anahtarı kopyala" />
             </>
           )}
-          <Button disabled={busy.remote} onClick={() => updateRemote({ generate_key: true })}>Yeni anahtar</Button>
+          <Button disabled={busy.remote || !safe} onClick={() => updateRemote({ generate_key: true })}>Yeni anahtar</Button>
         </Row>
         <Row id="remote-lan" title="Yerel ağdan erişim" desc={lanText}>
           <Switch
             label="Yerel ağdan erişim"
             checked={remote?.bind_lan}
-            disabled={busy.remote || !remote}
+            disabled={busy.remote || !remote || (!safe && !remote.bind_lan)}
             onChange={async (next) => {
               const ok = !next || (await confirmAction({ title: "Yerel ağa aç", description: "Aynı ağdaki cihazlar erişim anahtarıyla Minus'a bağlanabilecek. Anahtar sorma kapalıysa o da açılır.", confirmText: "Aç", tone: "danger" }));
               if (ok) updateRemote(next ? { bind_lan: true, enabled: true, generate_key: !remote.key_count } : { bind_lan: false });
@@ -234,12 +276,24 @@ export default function V4ProxyTab({ toast, onStatusChange }) {
             <Button variant="danger" disabled={busy.remote} onClick={() => updateRemote({ disable_tools_remote: true })}>Kapat</Button>
           </Row>
         )}
-        <Row id="remote-tunnel" title="İnternetten erişim" desc="Cloudflare üzerinden geçici bir adres açar.">
-          <Button disabled={busy.tunnel} onClick={startTunnel}>{busy.tunnel ? "Açılıyor" : "Adres aç"}</Button>
+        <Row id="remote-tunnel" title="İnternetten erişim" desc={!tunnel ? "Bu sürümde açılan adres kapatılamıyor, bu yüzden açılmıyor." : tunnel.running ? "Açık. Minus kapanınca o da kapanır." : "Cloudflare üzerinden geçici bir adres açar."}>
+          {tunnel?.running ? (
+            <>
+              <Mark state="wait" label="İnternete açık" />
+              <Button variant="danger" disabled={busy.tunnel} onClick={closeTunnel}>{busy.tunnel ? "Kapanıyor" : "Kapat"}</Button>
+            </>
+          ) : (
+            <Button disabled={busy.tunnel || busy.remote || !tunnel || !safe} onClick={openTunnel}>{busy.tunnel ? "Açılıyor" : "Adres aç"}</Button>
+          )}
         </Row>
-        {tunnelOut && (
-          <Notice action={<CopyButton text={cloudflaredMissing ? INSTALL : tunnelOut} />}>
-            {cloudflaredMissing ? <>Önce cloudflared kurulmalı. PowerShell'de çalıştır: <code>{INSTALL}</code></> : tunnelOut}
+        {tunnel?.running && (
+          <Notice action={tunnel.url && <CopyButton text={tunnel.url} label="Adresi kopyala" />}>
+            {tunnel.url ? <code>{tunnel.url}</code> : "Adres bekleniyor."}
+          </Notice>
+        )}
+        {tunnelError && !tunnel?.running && (
+          <Notice tone="warn" action={cloudflaredMissing && <CopyButton text={INSTALL} />}>
+            {cloudflaredMissing ? <>Önce cloudflared kurulmalı. PowerShell'de çalıştır: <code>{INSTALL}</code></> : tunnelError}
           </Notice>
         )}
       </Module>
