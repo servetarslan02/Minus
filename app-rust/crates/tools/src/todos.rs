@@ -12,19 +12,29 @@
             Err(e) => return Err(format!("todos dosyası okunamadı ({}): {e}", path.display())),
         };
         let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
-        let parsed = serde_json::from_str::<Value>(clean).map_err(|e| {
+        let problem = match serde_json::from_str::<Value>(clean) {
+            Ok(Value::Array(items)) => return Ok(items),
+            Ok(_) => "JSON dizisi değil".to_string(),
+            Err(e) => e.to_string(),
+        };
+        Err(format!("todos dosyası bozuk (yedek: {}): {problem}", back_up_corrupt(path, &raw).display()))
+    }
+
+    /// Bozuk dosyayı bir kez yedekler. Liste her turda birkaç kez okunur; her okumada yeni kopya birikmesin.
+    fn back_up_corrupt(path: &Path, raw: &str) -> std::path::PathBuf {
+        let prefix = format!("{}.json.corrupt.", path.file_stem().unwrap_or_default().to_string_lossy());
+        let earlier = path.parent().and_then(|dir| fs::read_dir(dir).ok()).and_then(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+                .map(|e| e.path())
+                .find(|p| fs::read_to_string(p).is_ok_and(|old| old == raw))
+        });
+        earlier.unwrap_or_else(|| {
             let bak = path.with_extension(format!("json.corrupt.{}", minus_core::now_ms()));
             let _ = fs::copy(path, &bak);
-            format!("todos dosyası bozuk (yedek: {}): {e}", bak.display())
-        })?;
-        match parsed.as_array() {
-            Some(arr) => Ok(arr.clone()),
-            None => {
-                let bak = path.with_extension(format!("json.corrupt.{}", minus_core::now_ms()));
-                let _ = fs::copy(path, &bak);
-                Err(format!("todos dosyası JSON dizisi değil (yedek: {})", bak.display()))
-            }
-        }
+            bak
+        })
     }
 
     pub fn load_todos(path: &Path) -> Vec<Value> {
@@ -178,7 +188,9 @@
             return;
         }
         let done: Vec<Value> = items.iter().filter(|it| it["durum"] == "bitti").map(|it| it["id"].clone()).collect();
-        let unlocked = |it: &Value| it["depends_on"].as_array().is_none_or(|deps| deps.iter().all(|d| done.contains(d)));
+        // Silinen adım artık beklenemez.
+        let known: Vec<Value> = items.iter().map(|it| it["id"].clone()).collect();
+        let unlocked = |it: &Value| it["depends_on"].as_array().is_none_or(|deps| deps.iter().all(|d| done.contains(d) || !known.contains(d)));
         if let Some(next) = items.iter_mut().find(|it| it["durum"] == "bekliyor" && unlocked(it)) {
             next["durum"] = json!("devam");
         }
@@ -302,6 +314,7 @@
             .filter(|it| it.get("durum").and_then(|v| v.as_str()) == Some("bitti"))
             .filter_map(|it| it.get("id").and_then(|v| v.as_str()))
             .collect();
+        let known_ids: std::collections::HashSet<&str> = items.iter().filter_map(|it| it.get("id").and_then(|v| v.as_str())).collect();
         let has_open = items
             .iter()
             .any(|it| it.get("durum").and_then(|v| v.as_str()).unwrap_or("") != "bitti");
@@ -309,9 +322,15 @@
             return String::new();
         }
         let mut has_failed = false;
-        let lines: Vec<String> = items
+        // Uzun planda ilk 20 değil, sıradaki 20 adım gösterilir; yoksa model yalnız bitenleri görürdü.
+        const SHOWN: usize = 20;
+        let first_open = items.iter().position(|it| it["durum"] != "bitti").unwrap_or(0);
+        let start = first_open.saturating_sub(2).min(items.len().saturating_sub(SHOWN));
+        let hidden_after = items.len().saturating_sub(start + SHOWN);
+        let mut lines: Vec<String> = items
             .iter()
-            .take(20)
+            .skip(start)
+            .take(SHOWN)
             .map(|it| {
                 let id = it.get("id").and_then(|v| v.as_str()).unwrap_or("?");
                 let st = it.get("durum").and_then(|v| v.as_str()).unwrap_or("bekliyor");
@@ -325,7 +344,7 @@
                     .map(|arr| {
                         arr.iter()
                             .filter_map(|x| x.as_str())
-                            .filter(|dep| !done_ids.contains(dep))
+                            .filter(|dep| known_ids.contains(dep) && !done_ids.contains(dep))
                             .collect()
                     })
                     .unwrap_or_default();
@@ -339,6 +358,12 @@
                 format!("- [{id}] ({}) {desc}{suffix}", model_status(st))
             })
             .collect();
+        if start > 0 {
+            lines.insert(0, format!("- (önceki {start} adım bitti)"));
+        }
+        if hidden_after > 0 {
+            lines.push(format!("- (sonra {hidden_after} adım daha var)"));
+        }
         let replan_note = if has_failed {
             "\n[YENİDEN PLANLA]: Başarısız (`failed`) adım tespit edildi. Kök nedeni analiz edip alternatif alt adımlar ekle veya hatalı adımı bölerek planı güncelle."
         } else {
@@ -366,6 +391,51 @@
             assert!(just_finished(&p, &plan));
             assert!(!just_finished(&p, &plan[..1]));
             let _ = fs::remove_file(&p);
+        }
+
+        fn step(n: usize, status: &str) -> Value {
+            json!({ "id": format!("todo_{n}"), "aciklama": format!("Adım {n}"), "durum": status })
+        }
+
+        #[test]
+        fn a_long_plan_shows_the_steps_that_are_left() {
+            let plan: Vec<Value> = (1..=50).map(|n| step(n, if n < 25 { "bitti" } else if n == 25 { "devam" } else { "bekliyor" })).collect();
+            let ctx = format_plan_context(&plan);
+            assert!(ctx.contains("[todo_25] (in_progress)") && ctx.contains("[todo_26]"), "{ctx}");
+            assert!(ctx.contains("önceki 22 adım bitti") && ctx.contains("sonra 8 adım daha"), "{ctx}");
+            let short = format_plan_context(&plan[20..30]);
+            assert!(short.contains("[todo_21]") && !short.contains("önceki"), "{short}");
+        }
+
+        #[test]
+        fn deleting_a_step_unlocks_the_ones_waiting_for_it() {
+            let p = std::env::temp_dir().join(format!("minus_todos_silinen_{}.json", std::process::id()));
+            let mut waiting = step(3, "bekliyor");
+            waiting["depends_on"] = json!(["todo_2"]);
+            save_todos(&p, &[step(1, "devam"), step(2, "bekliyor"), waiting]).unwrap();
+            delete_todo(&p, "todo_2").unwrap();
+            assert!(!format_plan_context(&load_todos(&p)).contains("kilitli"));
+            update_todo_status(&p, "todo_1", "done").unwrap();
+            assert_eq!(load_todos(&p)[1]["durum"], "devam");
+            let _ = fs::remove_file(&p);
+        }
+
+        #[test]
+        fn a_broken_file_is_backed_up_once() {
+            let dir = std::env::temp_dir().join(format!("minus_todos_bozuk_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("todos.json");
+            let copies = || fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("corrupt")).count();
+            for (round, broken) in ["[{\"id\": \"todo_1\"", "{}"].into_iter().enumerate() {
+                fs::write(&p, broken).unwrap();
+                for _ in 0..3 {
+                    assert!(load_todos_checked(&p).is_err());
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                }
+                assert_eq!(copies(), round + 1);
+            }
+            let _ = fs::remove_dir_all(&dir);
         }
 
         #[test]
