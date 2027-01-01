@@ -430,10 +430,13 @@ impl CompactionInput<'_> {
 
 async fn collect_text(mut stream: ChatByteStream) -> Result<String, String> {
     let (mut buffer, mut text, mut event) = (Vec::<u8>::new(), String::new(), None::<String>);
+    let mut finished = false;
     loop {
         let chunk = match tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next()).await {
             Err(_) => return Err("motor yanıt vermiyor".into()),
-            Ok(None) => return Ok(text),
+            Ok(None) if finished => return Ok(text),
+            // Yarım özet, yerini aldığı konuşmayı modelden kalıcı olarak saklardı.
+            Ok(None) => return Err("özet bitiş işareti gelmeden kesildi".into()),
             Ok(Some(chunk)) => chunk.map_err(|e| e.to_string())?,
         };
         buffer.extend_from_slice(&chunk);
@@ -450,10 +453,9 @@ async fn collect_text(mut stream: ChatByteStream) -> Result<String, String> {
                 if data == "[DONE]" {
                     return Ok(text);
                 }
-                if let Ok(value) = serde_json::from_str::<Value>(data)
-                    && let Some(part) = value.pointer("/choices/0/delta/content").and_then(Value::as_str)
-                {
-                    text.push_str(part);
+                if let Ok(value) = serde_json::from_str::<Value>(data) {
+                    text.push_str(value.pointer("/choices/0/delta/content").and_then(Value::as_str).unwrap_or(""));
+                    finished |= value.pointer("/choices/0/finish_reason").is_some_and(Value::is_string);
                 }
             }
         }

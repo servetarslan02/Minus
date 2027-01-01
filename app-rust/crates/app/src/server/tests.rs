@@ -6747,3 +6747,6 @@ async fn live_http_checkpoint_resume_lifecycle() {
 
     server.abort();
 }
+
+#[path = "chat/kayip_testleri.rs"]
+mod kayip_testleri;

@@ -86,6 +86,17 @@ fn validate_image_data_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Gönderilen görseli sohbetin klasörüne yazar. Veritabanına yalnızca yolu girer: görsel uygulama yeniden açılınca da
+/// bulunur, sohbet kaydı şişmez ve görsel göremeyen bir modele geçince eski mesajlar hata vermez.
+fn save_user_image(state: &AppState, sid: &str, data_url: &str) -> Option<PathBuf> {
+    use base64::Engine as _;
+    let (kind, data) = data_url.trim().strip_prefix("data:image/")?.split_once(";base64,")?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+    let path = session_sandbox_dir(&state.paths.root, sid)?.join("gorseller").join(format!("{}.{}", now_ms(), if kind == "jpeg" { "jpg" } else { kind }));
+    minus_core::write_atomic(&path, &bytes).map_err(|e| eprintln!("[minus-chat] görsel saklanamadı ({}): {e}", path.display())).ok()?;
+    Some(path)
+}
+
 /// `pipe_job_response` indeks tabanlı okuduğu için `events` uzunluğunu değiştirmeden
 /// toplam tampon boyutunu `MAX_STREAM_JOB_EVENT_BYTES` altında tutar (eski olayları boşaltır).
 pub(super) fn cap_stream_events_memory_with_total(
@@ -344,6 +355,11 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
         let turn_start = std::time::Instant::now();
         // Yerel model portu henüz açılmadıysa SSE akışı açıkken periyodik keepalive göndererek bekle (iptal edilebilir).
         if booting_local_model {
+            // Model yüklenirken durdurulan ya da kapanan uygulama yazılan mesajı götürmesin.
+            let (db, sid_w, text) = (state_bg.paths.session_db.clone(), sid_bg.clone(), content_bg.clone());
+            let image = save_user_image(&state_bg, &sid_bg, &image_data_url_bg);
+            let kept = image.clone();
+            let _ = tokio::task::spawn_blocking(move || persist_turn_user_message(&db, &sid_w, &text, "", kept.as_deref())).await;
             let boot_start = std::time::Instant::now();
             let mut last_ka = std::time::Instant::now();
             push(Bytes::from_static(b": keepalive\n\n"));
@@ -368,6 +384,12 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
+            let (db, sid_w, text) = (state_bg.paths.session_db.clone(), sid_bg.clone(), content_bg.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                take_back_user_message(&db, &sid_w, &text);
+                image.map(fs::remove_file)
+            })
+            .await;
         }
         let session_goal = {
             let db_p = state_bg.paths.session_db.clone();
@@ -436,8 +458,9 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
             let sid_u = sid_bg.clone();
             let content_u = content_bg.clone();
             let llm_user_u = llm_user_text_bg.clone();
+            let image = save_user_image(&state_bg, &sid_bg, &image_data_url_bg);
             tokio::task::spawn_blocking(move || {
-                persist_turn_user_message(&db_path, &sid_u, &content_u, &llm_user_u)
+                persist_turn_user_message(&db_path, &sid_u, &content_u, &llm_user_u, image.as_deref())
             })
             .await
             .unwrap_or(false)
@@ -532,6 +555,19 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
         let max_agent_rounds = read_max_iterations_from_yaml(&state_bg.paths.qwen_yaml);
         // Doluysa araçlar kapatılır ve model bu gerekçeyle son özetini yazar.
         let mut forced_finish: Option<String> = None;
+        // Araç çalışmış bir turda yalnızca son bölümün metni ayrıca kaydedilir; ondan önce yazılıp kullanıcının gördüğü
+        // metinler araç geçmişiyle birlikte saklanır.
+        let keep_text = async |history: &mut Vec<Value>, text: &str| {
+            if history.is_empty() || text.trim().is_empty() {
+                return;
+            }
+            let item = json!({ "role": "assistant", "content": text });
+            history.push(item.clone());
+            if user_msg_persisted_in_db {
+                let (db, sid, agent, model) = (state_bg.paths.session_db.clone(), sid_bg.clone(), agent_name.clone(), active_model.clone());
+                let _ = tokio::task::spawn_blocking(move || append_turn_tool_items(&db, &sid, &agent, &model, &[item])).await;
+            }
+        };
         for round in 0usize..max_agent_rounds {
             if cancelled_while_queued {
                 break;
@@ -697,6 +733,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
             if let Some(loop_warn) = outcome.text_loop_warning {
                 text_loop_nudges = text_loop_nudges.saturating_add(1);
                 if text_loop_nudges <= 3 {
+                    keep_text(&mut db_tool_history, &outcome.round_text).await;
                     if !outcome.round_text.trim().is_empty() {
                         messages.push(json!({ "role": "assistant", "content": outcome.round_text }));
                     }
@@ -706,6 +743,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                     let msg = json!({ "type": "error", "error": loop_warn });
                     push(Bytes::from(format!("data: {msg}\n\n")));
                     sent_stopped = true;
+                    final_round_text = outcome.round_text;
                     break;
                 }
             }
@@ -774,6 +812,10 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
             if calls_to_run.is_empty() {
                 let pending_recalls = crate::server::bg_jobs::take_pending_bg_recalls(&sid_bg);
                 if !pending_recalls.is_empty() {
+                    keep_text(&mut db_tool_history, &round_text).await;
+                    if !round_text.trim().is_empty() {
+                        messages.push(json!({ "role": "assistant", "content": round_text }));
+                    }
                     for recall_txt in pending_recalls {
                         append_user_message_merged(&mut messages, &recall_txt);
                     }
@@ -802,6 +844,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                             if is_adaptive_effort {
                                 effective_effort = escalate_effort(&effective_effort);
                             }
+                            keep_text(&mut db_tool_history, &round_text).await;
                             if !round_text.trim().is_empty() {
                                 messages.push(json!({ "role": "assistant", "content": round_text }));
                             }
@@ -848,6 +891,10 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                 &mut db_tool_history,
             )
             .await;
+            if db_tool_history.len() == prev_hist_len {
+                // Araç başlamadan durduruldu: bu bölümün metni başka hiçbir yerde kalmaz.
+                final_round_text = round_text.clone();
+            }
             let verdict = {
                 let observed: Vec<ToolObservation<'_>> = db_tool_history[prev_hist_len..]
                     .iter()
@@ -1098,7 +1145,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
         push(Bytes::from_static(b"data: [DONE]\n\n"));
         let final_cp_status = if job_bg.inner.lock().map(|g| g.cancelled).unwrap_or(false) {
             "interrupted"
-        } else if sent_stopped && full_text.is_empty() {
+        } else if had_stream_error || (sent_stopped && full_text.is_empty()) {
             "error"
         } else {
             "completed"

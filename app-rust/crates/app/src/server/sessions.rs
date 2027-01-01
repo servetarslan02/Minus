@@ -1,6 +1,8 @@
 use super::*;
 
 pub(super) fn ensure_session_goal_columns(conn: &rusqlite::Connection) {
+    // Her listeleme, yükleme ve kayıt sohbetin satırlarını arar; dizinsiz her biri bütün tabloyu okurdu.
+    let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_session_items_session ON session_items(session_id, position)", []);
     let _ = conn.execute("ALTER TABLE sessions ADD COLUMN goal_summary TEXT DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE sessions ADD COLUMN constraints_json TEXT DEFAULT '[]'", []);
 }
@@ -121,6 +123,37 @@ fn estimate_loaded_items_context_len(items: &[Value]) -> i64 {
     total
 }
 
+/// Bütün sohbetler içinden aranan metne uyanların son kullanılanları (yıldızlılar önce). Ayrıntılar yalnızca bunlar
+/// için okunur.
+fn newest_sessions(conn: &rusqlite::Connection, metrics: &serde_json::Map<String, Value>, needle: &str, limit: usize) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, COALESCE(s.title, ''), COALESCE(s.working_dir, ''), COALESCE(s.starred, 0),
+                COALESCE(CAST(strftime('%s', s.created_at) AS INTEGER) * 1000, 0),
+                (SELECT i.usage_json FROM session_items i WHERE i.session_id = s.id AND i.usage_json IS NOT NULL AND i.usage_json != '' ORDER BY i.position DESC LIMIT 1)
+         FROM sessions s",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut found: Vec<(i64, i64, String)> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if !needle.is_empty() {
+            let (title, dir): (String, String) = (row.get(1)?, row.get(2)?);
+            if ![&title, &dir, &id].iter().any(|s| minus_core::fold_tr_lower(s).contains(needle)) {
+                continue;
+            }
+        }
+        let used = metrics.get(&id).and_then(|m| m.get("updated_at_ms")).and_then(Value::as_i64).unwrap_or(0);
+        let answered = row
+            .get::<_, Option<String>>(5)?
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok()?.get("updated_at_ms")?.as_i64())
+            .unwrap_or(0);
+        found.push((row.get(3)?, used.max(answered).max(row.get(4)?), id));
+    }
+    found.sort_by(|a, b| b.cmp(a));
+    found.truncate(limit);
+    Ok(found.into_iter().map(|(_, _, id)| id).collect())
+}
+
 pub(super) async fn api_list_sessions(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
@@ -152,8 +185,12 @@ pub(super) async fn api_list_sessions(
             load_web_metrics(&state.paths.web_metrics_json)
         };
         if let Ok(conn) = open_sqlite_ro(&state.paths.session_db) {
-            let fetch_limit = (limit.saturating_mul(4)).max(250);
-            let sql = "SELECT s.id, s.title, s.created_at, s.input_tokens, s.output_tokens, s.cost, s.working_dir, s.starred, s.safety_policy, s.origin, (SELECT COUNT(*) FROM session_items i WHERE i.session_id = s.id) AS item_count, (SELECT i.usage_json FROM session_items i WHERE i.session_id = s.id AND i.usage_json IS NOT NULL AND i.usage_json != '' ORDER BY i.position DESC LIMIT 1) AS last_usage_json, COALESCE(CAST(strftime('%s', s.created_at) AS INTEGER) * 1000, 0) AS created_at_ms FROM sessions s ORDER BY s.starred DESC, s.created_at DESC LIMIT ?1";
+            let wanted = newest_sessions(&conn, &metrics_map, &minus_core::fold_tr_lower(&query), limit.max(0) as usize).unwrap_or_else(|e| {
+                eprintln!("[minus] sohbet listesi okunamadı: {e}");
+                Vec::new()
+            });
+            let wanted = json!(wanted).to_string();
+            let sql = "SELECT s.id, s.title, s.created_at, s.input_tokens, s.output_tokens, s.cost, s.working_dir, s.starred, s.safety_policy, s.origin, (SELECT COUNT(*) FROM session_items i WHERE i.session_id = s.id) AS item_count, (SELECT i.usage_json FROM session_items i WHERE i.session_id = s.id AND i.usage_json IS NOT NULL AND i.usage_json != '' ORDER BY i.position DESC LIMIT 1) AS last_usage_json, COALESCE(CAST(strftime('%s', s.created_at) AS INTEGER) * 1000, 0) AS created_at_ms FROM sessions s WHERE s.id IN (SELECT value FROM json_each(?1))";
             if let Ok(mut stmt) = conn.prepare(sql) {
                 let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
                     let id: String = r.get(0)?;
@@ -228,26 +265,8 @@ pub(super) async fn api_list_sessions(
                         "constraints": goal_lock.as_ref().map(|g| g.constraints.clone()).unwrap_or_default()
                     }))
                 };
-                if query.is_empty() {
-                    if let Ok(rows) = stmt.query_map(params![fetch_limit], mapper) {
-                        for row in rows.flatten() {
-                            out.push(row);
-                        }
-                    }
-                } else {
-                    let q_fold = minus_core::fold_tr_lower(&query);
-                    if let Ok(rows) = stmt.query_map(params![fetch_limit], mapper) {
-                        for row in rows.flatten() {
-                            let hit = ["title", "working_dir", "id"].iter().any(|k| {
-                                row.get(*k)
-                                    .and_then(|v| v.as_str())
-                                    .is_some_and(|s| minus_core::fold_tr_lower(s).contains(&q_fold))
-                            });
-                            if hit {
-                                out.push(row);
-                            }
-                        }
-                    }
+                if let Ok(rows) = stmt.query_map(params![wanted], mapper) {
+                    out.extend(rows.flatten());
                 }
             }
         }
@@ -353,9 +372,12 @@ pub(super) async fn api_create_session(
     }
 }
 
+/// Arayüze giden kopyada gömülü görsel ve dosya verisini `[Görsel]` ile değiştirir. Kullanıcının kendi metnine
+/// dokunulmaz: "yeniden üret" ve "geri al" bu metni geri gönderir, kısalan metin asıl mesajın üstüne yazılırdı.
 pub(super) fn strip_heavy_base64_for_ui(val: &mut Value) {
     match val {
         Value::Object(map) => {
+            let from_user = map.get("role").and_then(|v| v.as_str()) == Some("user");
             if let Some(Value::Array(parts)) = map.get_mut("multi_content") {
                 for part in parts.iter_mut() {
                     if let Some(obj) = part.as_object_mut() {
@@ -374,7 +396,7 @@ pub(super) fn strip_heavy_base64_for_ui(val: &mut Value) {
                 }
             }
             for (k, v) in map.iter_mut() {
-                if k == "multi_content" {
+                if k == "multi_content" || (from_user && v.is_string()) {
                     continue;
                 }
                 strip_heavy_base64_for_ui(v);
@@ -385,12 +407,31 @@ pub(super) fn strip_heavy_base64_for_ui(val: &mut Value) {
                 strip_heavy_base64_for_ui(item);
             }
         }
-        Value::String(s)
-            if s.len() > 16_384 && (s.starts_with("data:image/") || s.contains(";base64,")) => {
-                *s = "[Görsel]".to_string();
-            }
+        Value::String(s) if s.len() > 16_384 && s.contains(";base64,") => *s = without_base64_runs(s),
         _ => {}
     }
+}
+
+/// `data:<tür>;base64,<veri>` parçalarını çıkarır, çevresindeki metin kalır.
+fn without_base64_runs(text: &str) -> String {
+    const MARK: &str = ";base64,";
+    const KEPT: usize = 256;
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(MARK) {
+        let data = &rest[at + MARK.len()..];
+        let end = data.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))).unwrap_or(data.len());
+        if end <= KEPT {
+            out.push_str(&rest[..at + MARK.len() + end]);
+        } else {
+            let start = rest[..at].rfind("data:").filter(|i| at - i < 100).unwrap_or(at);
+            out.push_str(&rest[..start]);
+            out.push_str("[Görsel]");
+        }
+        rest = &data[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 pub(super) async fn api_get_session(

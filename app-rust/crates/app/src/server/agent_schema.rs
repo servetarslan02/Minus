@@ -131,6 +131,7 @@ pub(super) fn persist_turn_user_message(
     sid: &str,
     user_text: &str,
     llm_user_text: &str,
+    image: Option<&Path>,
 ) -> bool {
     match with_db_write(session_db, |conn| {
         let tx = conn.transaction()?;
@@ -158,11 +159,18 @@ pub(super) fn persist_turn_user_message(
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        let user_msg = if !llm_user_text.is_empty() && llm_user_text != user_text {
+        let mut user_msg = if !llm_user_text.is_empty() && llm_user_text != user_text {
             json!({ "role": "user", "content": user_text, "llm_content": llm_user_text })
         } else {
             json!({ "role": "user", "content": user_text })
         };
+        if let Some(image) = image {
+            let mut parts = vec![json!({ "type": "image", "path": image.to_string_lossy() })];
+            if !user_text.is_empty() {
+                parts.insert(0, json!({ "type": "text", "text": user_text }));
+            }
+            user_msg["multi_content"] = json!(parts);
+        }
         tx.execute(
             "INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, summary_text, model, usage_json) VALUES (?1, ?2, 'message', '', ?3, '', '', '')",
             params![sid, next_pos, user_msg.to_string()],
@@ -174,6 +182,21 @@ pub(super) fn persist_turn_user_message(
             eprintln!("[minus] persist_turn_user_message hatası (sid={sid}): {e}");
             false
         }
+    }
+}
+
+/// Sohbetin son satırı yanıtlanmamış bu kullanıcı mesajıysa siler: model beklenirken güvenceye alınan mesaj, bağlamı
+/// hazır olunca yeniden yazılır.
+pub(super) fn take_back_user_message(session_db: &Path, sid: &str, user_text: &str) {
+    let removed = with_db_write(session_db, |conn| {
+        conn.execute(
+            "DELETE FROM session_items WHERE id = (SELECT id FROM session_items WHERE session_id = ?1 ORDER BY position DESC LIMIT 1)
+             AND json_extract(message_json, '$.role') = 'user' AND json_extract(message_json, '$.content') = ?2",
+            params![sid, user_text],
+        )
+    });
+    if let Err(e) = removed {
+        eprintln!("[minus] bekleyen mesaj geri alınamadı (sid={sid}): {e}");
     }
 }
 
@@ -382,8 +405,10 @@ pub(super) fn load_session_messages(session_db: &Path, sid: &str, summary: Optio
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| extract_message_content_text(&v));
+                let images = v.get("multi_content").and_then(|x| x.as_array()).into_iter().flatten().filter_map(|p| p["path"].as_str());
+                let content = images.fold(content, |text, path| format!("{text}\n\n[Attached image: `{path}`. Open it with read_file if you need to see it again.]"));
                 if !content.is_empty() {
-                    out.push(json!({ "role": "user", "content": content }));
+                    out.push(json!({ "role": "user", "content": content.trim_start() }));
                 }
             }
             "assistant" => {
@@ -465,6 +490,14 @@ pub(super) fn load_session_messages(session_db: &Path, sid: &str, summary: Optio
                 .unwrap_or(false);
         if is_summary_asst {
             msg["role"] = json!("user");
+        }
+        // Araç çağrısından önce ayrı satıra yazılmış metin, çağrıyı yapan mesajın metnidir.
+        if msg["role"] == "assistant"
+            && msg.get("tool_calls").is_some()
+            && let Some(prev) = normalized.pop_if(|m| m["role"] == "assistant" && m.get("tool_calls").is_none() && m["content"].is_string())
+        {
+            let before = prev["content"].as_str().unwrap_or("");
+            msg["content"] = json!(msg["content"].as_str().filter(|t| !t.is_empty()).map_or_else(|| before.to_string(), |own| format!("{before}\n\n{own}")));
         }
         let cur_role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
         if cur_role == "user"
