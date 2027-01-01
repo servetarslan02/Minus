@@ -354,6 +354,7 @@ async fn stream_once(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> S
                 match stream_outcome {
                     Ok(mut stream) => {
                         let mut raw_buf: Vec<u8> = Vec::new();
+                        let mut ended = false;
                         loop {
                             if job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
                                 push(Bytes::from_static(
@@ -367,7 +368,7 @@ async fn stream_once(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> S
                                 _ = wait_job_cancelled(job_bg) => None,
                                 item = tokio::time::timeout(
                                     Duration::from_secs(STREAM_CHUNK_IDLE_TIMEOUT_SECS),
-                                    stream.next(),
+                                    async { if ended { None } else { stream.next().await } },
                                 ) => Some(item),
                             };
                             let Some(timed) = next_item else {
@@ -381,27 +382,12 @@ async fn stream_once(request: RoundRequest<'_>, progress: TurnProgress<'_>) -> S
                             };
                             let item = match timed {
                                 Ok(Some(it)) => it,
+                                // Son satırın sonunda satır sonu olmayabilir; o da ötekiler gibi işlenir.
+                                Ok(None) if !raw_buf.is_empty() => {
+                                    ended = true;
+                                    Ok(Bytes::from_static(b"\n"))
+                                }
                                 Ok(None) => {
-                                    if !raw_buf.is_empty() {
-                                        let tail_line = String::from_utf8_lossy(&raw_buf).trim().to_string();
-                                        raw_buf.clear();
-                                        if let Some(data_str) = tail_line.strip_prefix("data:") {
-                                            let trimmed = data_str.trim();
-                                            if trimmed == "[DONE]" {
-                                                saw_done_or_finish = true;
-                                            } else if let Some(message) = sse_error(current_sse_event.as_deref(), trimmed) {
-                                                stream_error = Some(StreamError::from_engine(message));
-                                            } else if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                                                turn_telem.ingest_chunk(&v);
-                                                if v.pointer("/choices/0/finish_reason")
-                                                    .and_then(|x| x.as_str())
-                                                    .is_some_and(|s| !s.is_empty())
-                                                {
-                                                    saw_done_or_finish = true;
-                                                }
-                                            }
-                                        }
-                                    }
                                     if !saw_done_or_finish
                                         && stream_error.is_none()
                                         && !job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled
