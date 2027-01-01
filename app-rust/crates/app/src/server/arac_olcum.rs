@@ -26,6 +26,8 @@ impl Olcum {
 fn olc() {
     let out = PathBuf::from(env::var("OLCUM_OUT").unwrap_or_else(|_| r"Z:\tmp\olcum".into()));
     fs::create_dir_all(&out).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let _enter = rt.enter();
     let (state, dir) = make_test_state("olcum");
     let sid = "olcum";
     let repo = r"Z:\tmp\korpus";
@@ -80,6 +82,10 @@ fn olc() {
     o.one("tree_derinlik1", "directory_tree", 5, |_| run("directory_tree", json!({"path": repo, "max_depth": 1})));
     o.one("analyze", "analyze_project", 5, |_| run("analyze_project", json!({"path": repo})));
     o.one("ast", "ast_search", 3, |_| run("ast_search", json!({"path": repo, "pattern": "fn $N() { $$$ }", "lang": "rust"})));
+    // Kabuk komutuna eklenen dosya izlemesi: ilk ve sonraki komutların ek süresi
+    for (name, n) in [("izleme_ilk", 1), ("izleme_sonra", 9)] {
+        o.one(name, "powershell", n, |_| tools_fs::with_shell_history(&state, Some(sid), Path::new(repo), || ToolExecResult::success(String::new(), 0)).combined);
+    }
     // Beceriler
     let skills = PathBuf::from(r"Z:\tmp\beceriler");
     fn copy(a: &Path, b: &Path) { fs::create_dir_all(b).unwrap(); for e in fs::read_dir(a).unwrap().flatten() { let t = b.join(e.file_name()); if e.path().is_dir() { copy(&e.path(), &t) } else { fs::copy(e.path(), t).unwrap(); } } }
@@ -131,7 +137,6 @@ fn olc() {
     o.one("todos_update", "manage_todos", 1, |_| todo(json!({"action": "update", "id": "todo_1", "status": "done"})));
     o.one("todos_list", "manage_todos", 5, |_| todo(json!({"action": "list"})));
     // Belge arama
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     for e in fs::read_dir(r"Z:\tmp\korpus\crates\app\src\server").unwrap().flatten().filter(|e| e.path().is_file()).take(40) {
         let t = fs::read_to_string(e.path()).unwrap_or_default();
         let _ = RagStore::new(&state.paths.data_dir).ingest_text(&e.file_name().to_string_lossy(), "agent", &t, 1);
@@ -157,5 +162,5 @@ fn olc() {
     let _ = fs::remove_dir_all(dir);
 }
 
-fn rag_cikti(hits: &[minus_rag::RagHit]) -> String { truncate_utf8_chars(&serde_json::to_string_pretty(hits).unwrap_or_default(), 10000) }
-fn sayfa_cikti(bytes: &[u8]) -> String { truncate_utf8_chars(&format!("HTTP 200 OK\n{}", strip_html_to_text(&String::from_utf8_lossy(bytes))), 14000) }
+fn rag_cikti(hits: &[minus_rag::RagHit]) -> String { short_results::documents(hits) }
+fn sayfa_cikti(bytes: &[u8]) -> String { minus_tools::web_page::page_text(bytes, "text/html", "https://ornek.test/sayfa") }
