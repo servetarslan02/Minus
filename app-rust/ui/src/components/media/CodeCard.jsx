@@ -10,6 +10,7 @@ import { detectPrismLang } from "../../utils/codeTheme.js";
 import { readDiff, readImageList } from "../../utils/codeBlocks.js";
 
 const MermaidBlock = lazy(() => import("../MermaidBlock.jsx"));
+const ChartBlock = lazy(() => import("./ChartBlock.jsx"));
 const JsonTree = lazy(() => import("./JsonTree.jsx"));
 
 const NAMES = {
@@ -141,7 +142,7 @@ function Csv({ text, lang, theme }) {
   return <Code text={text} lang={lang} theme={theme} extra={<PanelButton icon={Eye} label="Tabloyu göster" iconClassName="!w-3.5 !h-3.5" onClick={() => setCode(false)} />} />;
 }
 
-const DRAWN = { mermaid: "Diyagram", svg: "Çizim", csv: "Tablo", tsv: "Tablo" };
+const DRAWN = { mermaid: "Diyagram", chart: "Grafik", svg: "Çizim", csv: "Tablo", tsv: "Tablo" };
 
 /**
  * ``` ile yazılan her blok. `open`: blok henüz yazılıyor; çizilen türler bitmeden çizilmez, yazılan metin akar.
@@ -158,6 +159,7 @@ const CodeCard = React.memo(function CodeCard({ text, lang, theme, onPreview, op
   }
   const wait = <div className="media-block"><MediaCard name={DRAWN[lang]}><MediaState busy title="Çiziliyor" style={{ height: 200 }} /></MediaCard></div>;
   if (lang === "mermaid") return <Suspense fallback={wait}><MermaidBlock code={text} theme={theme} onPreview={onPreview} /></Suspense>;
+  if (lang === "chart") return <Suspense fallback={wait}><ChartBlock code={text} /></Suspense>;
   if (lang === "compare" || lang === "gallery") {
     const items = readImageList(text);
     if (items.length >= 2) return <div className="media-block">{lang === "compare" && items.length === 2 ? <CompareView items={items} /> : <Gallery items={items} />}</div>;
