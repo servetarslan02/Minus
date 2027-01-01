@@ -78,21 +78,8 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                         );
                       })}
 
-                      {m.live && (!m.blocks || m.blocks.length === 0) && (
-                        <div className="glass-metrics-bar inline-flex items-center gap-2.5 self-start px-3.5 py-2 rounded-2xl">
-                          <span className="flex items-center gap-1">
-                            <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-bounce" />
-                            <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-bounce [animation-delay:0.14s]" />
-                            <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-bounce [animation-delay:0.28s]" />
-                          </span>
-                          <span className="text-[12px] font-medium text-[var(--text-secondary)]">
-                            Yanıt hazırlanıyor…
-                          </span>
-                        </div>
-                      )}
-
                       {/* Canlı metrik satırı — tek kaynak Strata /metrics; okuma ve yazma kesinlikle ayrı */}
-                      {m.live && m.meta?.startTs && (() => {
+                      {m.live && (() => {
                         const fromStrata = Boolean(liveMetrics.fromStrata);
                         const strataState = fromStrata ? String(liveMetrics.state || "idle") : null;
                         const liveIn = fromStrata
@@ -136,8 +123,9 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                           <div className="inline-flex flex-wrap items-center self-start gap-x-3 gap-y-1 text-[12px] font-mono tabular text-[var(--text-muted)]">
                             <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
                               <Mark state={isReadingPhase ? "info" : "on"} busy />
-                              <LiveElapsed startTs={m.meta?.startTs} />
+                              {m.meta?.startTs && <LiveElapsed startTs={m.meta.startTs} />}
                             </span>
+                            {!isReadingPhase && !isWritingPhase && !m.blocks?.length && <span className="font-sans text-[var(--text-secondary)]">Yanıt hazırlanıyor</span>}
 
                             {isReadingPhase && (
                               <>
@@ -201,8 +189,8 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                           }
                           className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[12px] font-medium mt-1 ${
                             m.meta.verification.passed
-                              ? "border-[#3fb950]/25 bg-[#3fb950]/[0.08] text-[#3fb950]"
-                              : "border-[#f0b44c]/30 bg-[#f0b44c]/[0.1] text-[#f0b44c]"
+                              ? "border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success-text)]"
+                              : "border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning-text)]"
                           }`}
                         >
                           {m.meta.verification.passed ? (

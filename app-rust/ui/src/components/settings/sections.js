@@ -1,5 +1,6 @@
 import { Blocks, BookOpen, Bot, Brain, Cable, Clock3, Cloud, Cpu, Dices, FileCog, FileText, Gauge, MessageSquareText, MicVocal, NotebookPen, Palette, ScrollText, Server, Terminal, Users, Wrench, DatabaseBackup } from "lucide-react";
-import { FIELDS } from "../../utils/modelSettings.js";
+import { fieldsFor } from "../../utils/modelSettings.js";
+import { ENGINES } from "../../utils/engines.js";
 import { foldTr } from "../../utils/chatHelpers.js";
 
 /** Ayarlar'ın bölümleri. `data` sayfa açılınca okunacak veriyi, `sub` ileri düzey sayfayı söyler. */
@@ -120,7 +121,8 @@ export const OTHER_ITEMS = [
 
 const INDEX = [
   ...PAGES.map((p) => ({ page: p.id, id: "", label: p.label, words: "" })),
-  ...FIELDS.map((f) => ({ page: f.page, id: f.key, label: f.label, words: `${f.key} ${f.words} ${typeof f.desc === "string" ? f.desc : ""}` })),
+  // Hazır olmayan motorun ayarı aramada çıkmaz.
+  ...[...new Set(ENGINES.filter((e) => e.ready).flatMap((e) => fieldsFor(e.id)))].map((f) => ({ page: f.page, id: f.key, label: f.label, words: `${f.key} ${f.words} ${typeof f.desc === "string" ? f.desc : ""}` })),
   ...OTHER_ITEMS,
 ].map((x) => ({ ...x, name: foldTr(x.label), all: foldTr(`${x.label} ${x.words} ${PAGE[x.page].label}`).replaceAll("_", " ") }));
 

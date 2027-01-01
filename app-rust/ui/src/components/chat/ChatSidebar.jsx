@@ -291,25 +291,25 @@ export default function ChatSidebar({ ctx }) {
           </div>
         ) : (
           <>
-            <span className="truncate flex-1 min-w-0 flex items-center gap-1.5">
+            <button type="button" aria-current={active ? "page" : undefined} className="truncate flex-1 min-w-0 flex items-center gap-1.5 text-left cursor-pointer after:absolute after:inset-0 after:rounded-[10px] focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:outline-[var(--accent)]">
               {Boolean(s.starred) && (
                 <Star className="w-3 h-3 fill-[#f0b44c] text-[#f0b44c] shrink-0" />
               )}
               <span className="truncate">{s.title || "Yeni görüşme"}</span>
-            </span>
+            </button>
 
             {isRunning ? (
-              <span className="shrink-0 group-hover:hidden">
+              <span className="shrink-0 group-hover:hidden group-focus-within:hidden">
                 <WorkingDotsIcon />
               </span>
             ) : isCompletedUnread ? (
               <span
-                className="w-2 h-2 rounded-full bg-[#3fb950] shrink-0 group-hover:hidden"
+                className="w-2 h-2 rounded-full bg-[#3fb950] shrink-0 group-hover:hidden group-focus-within:hidden"
                 title="Yanıt hazır"
               />
             ) : rel.short ? (
               <span
-                className="text-[12px] font-mono tabular text-[var(--text-muted)] shrink-0 group-hover:hidden"
+                className="text-[12px] font-mono tabular text-[var(--text-muted)] shrink-0 group-hover:hidden group-focus-within:hidden"
                 title={`Son çalışma: ${rel.full}`}
               >
                 {rel.short}
@@ -318,8 +318,8 @@ export default function ChatSidebar({ ctx }) {
 
             <div
               className={`${
-                delPop?.id === s.id ? "flex" : "hidden group-hover:flex"
-              } items-center gap-0.5 shrink-0`}
+                delPop?.id === s.id ? "flex" : "hidden group-hover:flex group-focus-within:flex"
+              } relative z-10 items-center gap-0.5 shrink-0`}
             >
               <button
                 type="button"

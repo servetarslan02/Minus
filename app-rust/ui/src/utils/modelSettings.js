@@ -1,3 +1,5 @@
+import { supports } from "./engines.js";
+
 /**
  * Bir modelin bütün ayarları. Satırlar, arama, kaydedilmemiş değişiklik ve geri alma bu listeden çalışır.
  * `page` ayarın hangi sayfada durduğunu, `words` aramada geçen teknik adlarını söyler.
@@ -66,7 +68,17 @@ export const FIELDS = [
   { key: "strata_effort_position", page: "server", group: "Uyumluluk", label: "Düşünme ayarının yeri", desc: (f, ctx) => (ctx.qwen4 ? "Qwen4 ailesinde her zaman başta durur." : "Sondayken düzeyi değiştirmek sohbet önbelleğini bozmaz."), words: "effort position", type: "choice", options: opts(["start", "Başta"], ["end", "Sonda"]), locked: (ctx) => ctx.qwen4 },
   { key: "strata_anthropic_thinking", page: "server", group: "Uyumluluk", label: "Claude uyumlu isteklerde düşünme", desc: "Dış programın isteğinde düşünme yazmıyorsa ne olacağı.", words: "anthropic thinking v1/messages", type: "choice", options: opts(["model", "Modelin ayarı"], ["on_request", "Yalnız istenince"]) },
   { key: "strata_aliases", page: "server", group: "Uyumluluk", label: "Başka adlar", desc: "Dış programların bu modeli çağırabileceği adlar, virgülle.", words: "aliases alternatif model adları", type: "text", placeholder: "qwen4, local-default", width: 260 },
+
+  // ---- Yalnız llama.cpp: değerleri okunup saklanır, motor hazır olunca görünür
+  { key: "n-gpu-layers", engines: ["llama"], page: "engine", group: "Ekran kartı", label: "Ekran kartındaki katman", desc: "Modelin kaç katmanının ekran kartında duracağı.", words: "gpu layers ngl", type: "choice", input: true, options: opts(["auto", "Otomatik"], ["all", "Hepsi"], ["0", "Hiçbiri"]) },
+  { key: "flash-attn", engines: ["llama"], page: "engine", group: "Ekran kartı", label: "Hızlı dikkat", desc: "Uzun sohbette daha az bellek kullanır.", words: "flash attention", type: "choice", options: opts(["on", "Açık"], ["off", "Kapalı"], ["auto", "Otomatik"]) },
+  { key: "cache-type-k", engines: ["llama"], page: "engine", group: "Sohbet belleği", label: "Anahtar biçimi", desc: "Sohbet belleğinin anahtar kısmı.", words: "cache type k kv", type: "choice", options: opts("q4_0", "q8_0", "f16") },
+  { key: "cache-type-v", engines: ["llama"], page: "engine", group: "Sohbet belleği", label: "Değer biçimi", desc: "Sohbet belleğinin değer kısmı.", words: "cache type v kv", type: "choice", options: opts("q4_0", "q8_0", "f16") },
+  { key: "batch-size", engines: ["llama"], page: "engine", group: "Okuma", label: "Okuma grubu", desc: "Uzun metinde bir adımda alınan parça.", words: "batch size", type: "choice", input: true, options: opts("512", "1024", "2048") },
+  { key: "ubatch-size", engines: ["llama"], page: "engine", group: "Okuma", label: "İşleme grubu", desc: "Ekran kartına bir kerede giden parça.", words: "ubatch size", type: "choice", input: true, options: opts("256", "512", "1024") },
+  { key: "parallel", engines: ["llama"], page: "server", group: "İstekler", label: "Aynı anda yanıtlanan istek", desc: "Sayı arttıkça daha çok bellek kullanır.", words: "parallel eşzamanlı", type: "choice", options: opts("1", "2", "4", "8") },
 ];
+export const fieldsFor = (engine) => FIELDS.filter((f) => supports(f, engine));
 export const FIELD = Object.fromEntries(FIELDS.map((f) => [f.key, f]));
 
 /** Tek dokunuşla birlikte değişen örnekleme ayarları. */

@@ -4,7 +4,8 @@ import { DropdownMenu } from "radix-ui";
 import { api } from "../../api.js";
 import { Button, Mark } from "../ui.jsx";
 import { confirmAction } from "../../utils/confirmDialog.js";
-import { FIELDS, SAMPLING_PRESETS, enginePreview, modelKey, presetOf } from "../../utils/modelSettings.js";
+import { SAMPLING_PRESETS, enginePreview, fieldsFor, modelKey, presetOf } from "../../utils/modelSettings.js";
+import { ENGINE, engineOf } from "../../utils/engines.js";
 import { Choices, Group, Notice, Output, Page, Range, Row, Switch, ValueInput } from "./kit.jsx";
 import { PAGE } from "./sections.js";
 import { PathField, roleName } from "./AddModel.jsx";
@@ -158,7 +159,7 @@ function ModelFiles({ model, running, toast, onReloadModels, onRefreshStatus }) 
 
 export default function ModelSettings({ page, status, modelsData, selectedModel, modelForm, modelDraft, drafts, editModel, selectModel, toast, onReloadModels, onRefreshStatus, openPage }) {
   const engine = engineState(status, modelsData);
-  const models = (modelsData?.models || []).filter((m) => m.provider === "strata" || m.kind === "strata");
+  const models = (modelsData?.models || []).filter((m) => ENGINE[engineOf(m)].ready);
   if (!selectedModel) {
     return (
       <Page title={PAGE[page].label} desc={DESC[page]}>
@@ -170,7 +171,7 @@ export default function ModelSettings({ page, status, modelsData, selectedModel,
   const ready = Boolean(selectedModel.has_strata_config && cfg);
   const family = `${selectedModel.id || ""} ${selectedModel.name || ""} ${cfg?.arch || ""}`;
   const ctx = { glimmer: /glimmer/i.test(family), qwen4: !/glimmer/i.test(family) && /qwen4/i.test(family) };
-  const fields = FIELDS.filter((f) => f.page === page);
+  const fields = fieldsFor(engineOf(selectedModel)).filter((f) => f.page === page);
   const groups = [...new Set(fields.map((f) => f.group))];
   const rawPct = Number(modelForm.compaction_threshold) || 0.95;
   const compactAt = Math.min(98, Math.max(50, Math.round(rawPct <= 1 ? rawPct * 100 : rawPct)));

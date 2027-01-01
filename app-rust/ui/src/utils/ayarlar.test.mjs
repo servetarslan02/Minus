@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
-import { FIELDS, SAMPLING_PRESETS, applyEdits, presetOf, sameValue, savedForm } from "./modelSettings.js";
+import { FIELDS as ALL_FIELDS, SAMPLING_PRESETS, applyEdits, fieldsFor, presetOf, sameValue, savedForm } from "./modelSettings.js";
 import { OTHER_ITEMS, PAGE, PAGES, findSettings, pageOf } from "../components/settings/sections.js";
+import { ENGINE, engineList, engineOf } from "./engines.js";
 import { cronOf, cronText } from "./cron.js";
 
+const FIELDS = fieldsFor("strata");
 const dir = (rel) => {
   const base = new URL(rel, import.meta.url);
   return readdirSync(base).filter((f) => f.endsWith(".jsx")).map((f) => readFileSync(new URL(f, base), "utf8")).join("\n");
@@ -66,4 +68,24 @@ test("zamanlama: sıklık ve saat cron ifadesine döner, ifade okunur yazılır"
   assert.equal(cronText("5 9 * * 1-5"), "Hafta içi 09:05");
   assert.equal(cronText(cronOf({ every: "week", time: "18:30", day: "0" })), "Her Pazar 18:30");
   assert.equal(cronText("*/7 2 1 * *"), "*/7 2 1 * *");
+});
+
+test("motor değişince yalnız onun ayarları görünür, ötekinin yazılmış değeri durur", () => {
+  const keys = (e) => fieldsFor(e).map((f) => f.key);
+  assert.ok(keys("strata").includes("strata_kv") && !keys("strata").includes("n-gpu-layers"));
+  assert.ok(keys("llama").includes("n-gpu-layers") && !keys("llama").some((k) => k.startsWith("strata_")));
+  for (const shared of ["ctx-size", "max_tokens", "temp", "top-p", "top-k", "reasoning-effort"]) assert.ok(keys("strata").includes(shared) && keys("llama").includes(shared), shared);
+  assert.equal(new Set([...keys("strata"), ...keys("llama")]).size, ALL_FIELDS.length);
+  const saved = savedForm({ id: "m", ini_config: { "n-gpu-layers": "20" }, strata_config: { kv: "fp8" } });
+  const draft = applyEdits({}, { strata_kv: "q4_0", "n-gpu-layers": "30" }, saved);
+  assert.deepEqual(draft, { strata_kv: "q4_0", "n-gpu-layers": "30" });
+  for (const f of ALL_FIELDS) assert.notEqual(saved[f.key], undefined, f.key);
+});
+
+test("hazır olmayan motor listede durur ama seçilmez, ayarı aramada çıkmaz", () => {
+  const list = engineList({ checks: { runtime_llama_exe: true }, services: { strata: { running: true, port: 47831 } } }, { models: [{ provider: "strata" }, { kind: "gguf" }] });
+  assert.deepEqual(list.map((e) => [e.id, e.ready, e.running, e.models]), [["strata", true, true, 1], ["llama", false, false, 1]]);
+  assert.ok(ENGINE.llama.note);
+  assert.equal(engineOf({ kind: "gguf" }), "llama");
+  assert.ok(!findSettings("katman").some((x) => x.id === "n-gpu-layers"));
 });

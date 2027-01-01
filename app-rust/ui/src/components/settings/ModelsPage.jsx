@@ -5,6 +5,7 @@ import ModelBrandIcon from "../ModelBrandIcon.jsx";
 import { PanelButton } from "../SidePanel.jsx";
 import { SearchInput } from "../studio/StudioPrimitives.jsx";
 import { foldTr } from "../../utils/chatHelpers.js";
+import { ENGINE, engineOf } from "../../utils/engines.js";
 import { modelKey } from "../../utils/modelSettings.js";
 import { Empty, Group, Notice, Page } from "./kit.jsx";
 import { speedText, useIoGuard } from "./useIoGuard.js";
@@ -89,7 +90,7 @@ export default function ModelsPage({ status, modelsData, selectedModel, drafts, 
   const models = useMemo(() => {
     const score = (m) => (m.has_strata_config ? 2 : 0) + (m.is_complete ? 1 : 0);
     return (modelsData?.models || [])
-      .filter((m) => m.provider === "strata" || m.kind === "strata")
+      .filter((m) => ENGINE[engineOf(m)].ready)
       .sort((a, b) => score(b) - score(a) || modelTitle(a).localeCompare(modelTitle(b), "tr") || modelKey(a).localeCompare(modelKey(b)));
   }, [modelsData]);
   const shown = models.filter((m) => foldTr(`${modelTitle(m)} ${m.id} ${m.quant || ""}`).includes(foldTr(query.trim())));

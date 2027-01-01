@@ -107,3 +107,10 @@ test("hata metni çalışma klasöründeki dosyayı kısa yoluyla yazar, modele 
   const view = visible({ role: "assistant", blocks: [{ type: "tool", id: "e", name: "edit_file", args: '{"path":"src/yok.js"}', done: true, isError: true, result: raw }], meta: {} });
   assert.doesNotMatch(view, /KURTARMA|sohbetler/);
 });
+
+test("yanıt beklenirken tek gösterge vardır", () => {
+  const html = renderToStaticMarkup(React.createElement(Bubble, { m: { role: "assistant", live: true, blocks: [], meta: { startTs: Date.now() } }, idx: 0, ctx: { messages: [], liveMetrics: {}, theme: "dark" } }));
+  assert.equal(times(html, 'class="mark'), 1);
+  assert.doesNotMatch(html, /animate-bounce/);
+  assert.match(html, /Yanıt hazırlanıyor/);
+});

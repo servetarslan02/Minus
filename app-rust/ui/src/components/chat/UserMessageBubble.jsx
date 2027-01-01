@@ -23,7 +23,7 @@ export default function UserMessageBubble({ m, idx, ctx }) {
       initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
-      className="flex flex-col items-end gap-1 group min-w-0"
+      className="relative flex flex-col items-end group min-w-0"
     >
       {editingIdx === idx ? (
         <div className="w-full max-w-[92%] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3.5 space-y-2.5">
@@ -71,7 +71,7 @@ export default function UserMessageBubble({ m, idx, ctx }) {
             )}
             {m.content}
           </div>
-          <div className="inline-flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition pr-1">
+          <div className="absolute top-full right-0 z-10 inline-flex items-center gap-1 pt-0.5 pr-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
             {m.meta?.saat ? (
               <span className="text-[12px] font-mono tabular text-[var(--text-muted)] mr-1">
                 {m.meta.saat}

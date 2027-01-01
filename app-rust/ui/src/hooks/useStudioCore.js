@@ -1,3 +1,4 @@
+import { ENGINE, engineOf } from "../utils/engines.js";
 import { useMemo, useRef, useState } from "react";
 import { api } from "../api.js";
 import { applyEdits, modelKey, sameValue, savedForm } from "../utils/modelSettings.js";
@@ -8,7 +9,7 @@ const idOf = (v) => String(v || "").trim().toLowerCase();
 /** Ayarlar açılınca gösterilecek model: çalışan, başlayan, seçili olan, sonra hazır olan ilk model. */
 function firstModel(d) {
   const models = d.models || [];
-  const isStrata = (m) => m?.provider === "strata" || m?.kind === "strata";
+  const isReady = (m) => Boolean(m) && ENGINE[engineOf(m)].ready;
   const path = (p) => idOf(p).replace(/\\/g, "/");
   const named = (id) => id && models.find((m) => [idOf(m.id), idOf(m.strata_config?.model_name)].some((x) => x && (x === id || x === `strata-${id}` || `strata-${x}` === id)));
   return (
@@ -17,8 +18,8 @@ function firstModel(d) {
     (d.active_strata_config_path && models.find((m) => path(m.strata_config?.config_path) === path(d.active_strata_config_path))) ||
     named(idOf(d.active_strata_model_id)) ||
     named(idOf(d.active?.model)) ||
-    models.find((m) => isStrata(m) && m.has_strata_config) ||
-    models.find(isStrata) ||
+    models.find((m) => isReady(m) && m.has_strata_config) ||
+    models.find(isReady) ||
     models[0] ||
     null
   );

@@ -204,15 +204,6 @@
   border-bottom: 1px solid rgba(24, 24, 27, 0.08);
 }
 
-.glass-metrics-bar {
-  background: #14161b;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-}
-[data-theme="light"] .glass-metrics-bar {
-  background: #ffffff;
-  border: 1px solid rgba(24, 24, 27, 0.09);
-}
-
 .glass-action-pill {
   background: #181a20;
   border: 1px solid rgba(255, 255, 255, 0.09);
