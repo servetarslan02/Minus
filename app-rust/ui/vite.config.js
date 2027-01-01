@@ -16,6 +16,7 @@ export default defineConfig({
         codeSplitting: {
           groups: [
             { name: "vendor-react", test: /node_modules[\\/](react|react-dom)[\\/]/ },
+            { name: "vendor-radix", test: /node_modules[\\/](@radix-ui|radix-ui|@floating-ui|aria-hidden|react-remove-scroll[\w-]*|react-style-singleton|use-callback-ref|use-sidecar|get-nonce)[\\/]/ },
             { name: "vendor-motion", test: /node_modules[\\/]framer-motion[\\/]/ },
             {
               name: "vendor-markdown",

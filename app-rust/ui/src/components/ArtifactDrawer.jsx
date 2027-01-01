@@ -1,12 +1,14 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
-import { X, Copy, Check, RotateCcw, Code2, Eye } from "lucide-react";
-import { AnimatePresence, motion } from "framer-motion";
-import { Highlight } from "prism-react-renderer";
-import { SPRING_SNAPPY } from "./MotionPrimitives.jsx";
-import { detectPrismLang, getVsCodeChrome } from "../utils/codeTheme.js";
+import { Check, Copy, RotateCcw } from "lucide-react";
+import { Tabs } from "radix-ui";
+import CodeView from "./chat/CodeView.jsx";
+import SidePanel, { PanelButton } from "./SidePanel.jsx";
+import { detectPrismLang } from "../utils/codeTheme.js";
 import { injectSrcDocCsp } from "../utils/safeHtml.js";
 
 const MermaidBlock = lazy(() => import("./MermaidBlock.jsx"));
+
+const LANG_NAMES = { html: "HTML", svg: "SVG", mermaid: "Mermaid" };
 
 function buildSrcDoc(lang, code, theme) {
   const isDark = theme !== "light";
@@ -33,7 +35,7 @@ function buildSrcDoc(lang, code, theme) {
   </style></head><body>${code}</body></html>`);
 }
 
-export default function ArtifactDrawer({ artifact, theme = "dark", onClose }) {
+export default function ArtifactDrawer({ artifact, theme = "dark", width, onWidthWanted, onClose }) {
   const [mode, setMode] = useState("preview");
   const [reloadKey, setReloadKey] = useState(0);
   const [copied, setCopied] = useState(false);
@@ -69,145 +71,53 @@ export default function ArtifactDrawer({ artifact, theme = "dark", onClose }) {
     } catch {}
   };
 
+  if (!artifact) return null;
+  const source = String(artifact.code || "").replace(/\r\n/g, "\n").replace(/\n$/, "");
   return (
-    <AnimatePresence>
-      {artifact && (
-        <motion.div
-          key="artifact-backdrop"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          onClick={onClose}
-          className="fixed inset-0 z-[85] bg-black/45 backdrop-blur-sm flex justify-end"
-        >
-          <motion.aside
-            key="artifact-drawer"
-            initial={{ x: "100%" }}
-            animate={{ x: 0 }}
-            exit={{ x: "100%" }}
-            transition={SPRING_SNAPPY}
-            onClick={(e) => e.stopPropagation()}
-            className="glass-modal w-full max-w-[680px] h-full flex flex-col border-l border-[var(--border)] shadow-2xl"
-          >
-            <div className="h-[52px] px-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 shrink-0">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="px-2 py-0.5 rounded-md text-[10.5px] font-mono font-semibold uppercase bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--accent-border)]">
-                  {artifact.lang}
-                </span>
-                <span className="text-xs font-semibold truncate text-[var(--text-primary)]">
-                  Canlı Önizleme
-                </span>
-                <span className="text-[10.5px] font-mono text-[var(--text-muted)] shrink-0">
-                  · {(() => {
-                    const norm = String(artifact.code || "").replace(/\r\n/g, "\n").replace(/\n$/, "");
-                    return norm ? norm.split("\n").length : 0;
-                  })()} satır
-                </span>
-              </div>
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setMode("preview")}
-                  className={`h-7 px-2.5 rounded-lg inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer ${
-                    mode === "preview"
-                      ? "glass-btn-accent"
-                      : "glass-btn text-[var(--text-secondary)]"
-                  }`}
-                >
-                  <Eye className="w-3 h-3" />
-                  Önizleme
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMode("source")}
-                  className={`h-7 px-2.5 rounded-lg inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer ${
-                    mode === "source"
-                      ? "glass-btn-accent"
-                      : "glass-btn text-[var(--text-secondary)]"
-                  }`}
-                >
-                  <Code2 className="w-3 h-3" />
-                  Kaynak
-                </button>
-                {mode === "preview" && (
-                  <button
-                    type="button"
-                    onClick={() => setReloadKey((k) => k + 1)}
-                    className="glass-btn w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                    title="Yeniden yükle"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={copyCode}
-                  className="glass-btn w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                  title="Kodu kopyala"
-                >
-                  {copied ? (
-                    <Check className="w-3.5 h-3.5 text-[var(--success-text)]" />
-                  ) : (
-                    <Copy className="w-3.5 h-3.5" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="glass-btn w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                  title="Kapat (Esc)"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
+    <Tabs.Root value={mode} onValueChange={setMode} className="contents">
+      <SidePanel
+        testId="artifact-panel"
+        title="Önizleme"
+        meta={<span>{LANG_NAMES[artifact.lang] || artifact.lang}</span>}
+        width={width}
+        onWidthWanted={onWidthWanted}
+        storageKey="minus_artifact_width_v1"
+        onClose={onClose}
+        closeLabel="Önizlemeyi kapat (Esc)"
+        toolbar={
+          <>
+            <Tabs.List aria-label="Görünüm" className="panel-tabs">
+              <Tabs.Trigger value="preview">Görünüm</Tabs.Trigger>
+              <Tabs.Trigger value="source">Kod</Tabs.Trigger>
+            </Tabs.List>
+            <span className="ml-auto flex items-center gap-0.5">
+              {mode === "preview" && <PanelButton icon={RotateCcw} label="Yeniden yükle" iconClassName="!w-3.5 !h-3.5" onClick={() => setReloadKey((k) => k + 1)} />}
+              <PanelButton icon={copied ? Check : Copy} label={copied ? "Kopyalandı" : "Kodu kopyala"} iconClassName="!w-3.5 !h-3.5" onClick={copyCode} />
+            </span>
+          </>
+        }
+      >
+        <Tabs.Content value="preview" tabIndex={-1} className="flex-1 min-h-0 overflow-hidden outline-none">
+          {artifact.lang === "mermaid" ? (
+            <div className="w-full h-full overflow-auto p-4">
+              <Suspense fallback={<p className="text-[12.5px] text-[var(--text-muted)]">Çizim yükleniyor…</p>}>
+                <MermaidBlock key={`mermaid-${reloadKey}`} code={artifact.code} />
+              </Suspense>
             </div>
-
-            <div className="flex-1 min-h-0 overflow-hidden bg-[var(--bg-canvas)]">
-              {mode === "preview" ? (
-                artifact.lang === "mermaid" ? (
-                  <div className="w-full h-full overflow-auto p-4">
-                    <Suspense fallback={<div className="text-xs text-[var(--text-muted)]">Mermaid yükleniyor…</div>}>
-                      <MermaidBlock key={`mermaid-${reloadKey}`} code={artifact.code} />
-                    </Suspense>
-                  </div>
-                ) : (
-                  <iframe
-                    key={`${artifact.lang}-${reloadKey}`}
-                    title="Minus Artifact Önizleme"
-                    sandbox={artifact.lang === "svg" ? "" : "allow-scripts"}
-                    srcDoc={srcDoc}
-                    className="w-full h-full border-0 bg-transparent"
-                  />
-                )
-              ) : (() => {
-                const vs = getVsCodeChrome(theme);
-                const normalized = String(artifact.code || "").replace(/\r\n/g, "\n").replace(/\n$/, "");
-                const prismLang = detectPrismLang(artifact.lang);
-                return (
-                  <div className={`w-full h-full overflow-auto py-3 font-mono text-[12px] leading-[1.65] ${vs.bodyBgCls}`}>
-                    <Highlight theme={vs.prismTheme} code={normalized} language={prismLang}>
-                      {({ tokens, getTokenProps }) => (
-                        <div>
-                          {tokens.map((lineTokens, li) => (
-                            <div key={li} className={`flex px-2 ${vs.rowHoverCls}`}>
-                              <span className={vs.gutterCls}>{li + 1}</span>
-                              <span className="whitespace-pre">
-                                {lineTokens.map((tok, ti) => (
-                                  <span key={ti} {...getTokenProps({ token: tok })} />
-                                ))}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </Highlight>
-                  </div>
-                );
-              })()}
-            </div>
-          </motion.aside>
-        </motion.div>
-      )}
-    </AnimatePresence>
+          ) : (
+            <iframe
+              key={`${artifact.lang}-${reloadKey}`}
+              title="Kod önizlemesi"
+              sandbox={artifact.lang === "svg" ? "" : "allow-scripts"}
+              srcDoc={srcDoc}
+              className="w-full h-full border-0 bg-transparent"
+            />
+          )}
+        </Tabs.Content>
+        <Tabs.Content value="source" tabIndex={-1} className="flex-1 min-h-0 overflow-auto outline-none bg-[var(--bg-code)]">
+          <CodeView rows={source.split("\n").map((text, i) => ({ num: i + 1, text }))} lang={detectPrismLang(artifact.lang)} theme={theme} limit={2000} />
+        </Tabs.Content>
+      </SidePanel>
+    </Tabs.Root>
   );
 }
