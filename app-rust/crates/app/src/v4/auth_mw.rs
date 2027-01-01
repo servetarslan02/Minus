@@ -149,7 +149,7 @@ pub fn log_path(paths: &AppPaths) -> PathBuf {
     paths.logs_dir.join("uzaktan-erisim.log")
 }
 
-/// Uzaktan erişim günlüğüne bir satır. Anahtar, kod ve mesaj metni yazılmaz.
+/// Uzaktan erişim günlüğüne bir satır. Anahtar, kod ve mesaj metni yazılmaz; onaylanan işin başı yazılır.
 pub fn audit(state: &AppState, event: &str, device: Option<&Device>, detail: &str) {
     static ONE_LINE: Mutex<()> = Mutex::new(());
     let _turn = lock(&ONE_LINE);

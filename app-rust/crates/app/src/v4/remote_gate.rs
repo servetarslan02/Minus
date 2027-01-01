@@ -9,6 +9,7 @@ use minus_core::now_ms;
 use minus_memory::remote_marks;
 use serde_json::{json, Value};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -31,7 +32,7 @@ pub fn is_harmless(tool: &str) -> bool {
     matches!(
         tool,
         "web_search" | "web_fetch_content" | "find_tool" | "search_skills" | "read_skill" | "memory_search" | "memory_context" | "memory_status"
-            | "memory_graph_query" | "notes_list" | "note_read" | "note_search" | "list_sessions" | "read_session" | "session_search" | "rag_search"
+            | "memory_graph_query" | "notes_list" | "note_read" | "note_search" | "list_sessions" | "read_session" | "session_search"
             // Yalnızca bu sohbetin kendi görev listesi.
             | "manage_todos"
     )
@@ -95,7 +96,48 @@ impl Permit {
     }
 }
 
+thread_local! {
+    static WORKING_FOR: RefCell<Option<Permit>> = const { RefCell::new(None) };
+}
+
+/// Aracın çalıştığı iş parçacığında izni tutar; araç arka plan işi başlatırsa iş bu izne bağlanır.
+pub struct Working(Option<Permit>);
+
+pub fn working_for(permit: Option<Permit>) -> Working {
+    Working(WORKING_FOR.replace(permit))
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        WORKING_FOR.set(self.0.take());
+    }
+}
+
+/// Başlayan arka plan işini, onaylayan izin bitince (kapatma, iptal, süre, kesme) durdurur.
+pub fn bind_job(job_id: &str) {
+    let Some(permit) = WORKING_FOR.with_borrow(Clone::clone) else { return };
+    let id = job_id.to_string();
+    std::thread::spawn(move || {
+        while crate::server::bg_jobs::is_running(&id) {
+            if permit.ended() {
+                crate::server::bg_jobs::stop_bg_job_by_id(&id);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+}
+
+/// Adı `_` ile başlayan alanları çalıştırıcı onaydan sonra ekler; modelden gelirse `allow` çağrıyı reddeder.
+fn is_internal(name: &str) -> bool {
+    name.starts_with('_')
+}
+
 fn permit_key(sid: &str, tool: &str, args: &Value) -> String {
+    let mut args = args.clone();
+    if let Some(fields) = args.as_object_mut() {
+        fields.retain(|name, _| !is_internal(name));
+    }
     format!("{sid}\n{tool}\n{args}")
 }
 
@@ -135,6 +177,9 @@ pub async fn allow(state: &Arc<AppState>, turn: &Turn, marked: bool, job: &Strea
         if lock(&STRIKES).get_or_insert_default().get(&device.hash).is_some_and(|(n, at)| *n >= MAX_STRIKES && at.elapsed() < PAUSE) {
             return refuse("üst üste onaylanmayan istekler yüzünden bu telefon 15 dakika onay isteyemez.");
         }
+    }
+    if args.as_object().is_some_and(|fields| fields.keys().any(|name| is_internal(name))) {
+        return refuse("adı '_' ile başlayan değişken kabul edilmez.");
     }
     if turn.refused.load(Ordering::SeqCst) {
         return refuse("bu mesajda önceki istek onaylanmadı.");
@@ -259,5 +304,4 @@ pub fn cut_everything(state: &AppState) {
         lock(&job.inner).cancelled = true;
         job.notify.notify_waiters();
     }
-    crate::server::bg_jobs::stop_bg_jobs_of(|sid| marked.contains(sid));
 }

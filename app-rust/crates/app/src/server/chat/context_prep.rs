@@ -142,7 +142,7 @@ async fn turn_context(state: &Arc<AppState>, sid: &str, content: &str, recall: b
     let vector = if recall { crate::memory::query_vector(&crate::memory::Memory::new(&state.paths), &safe_query).await } else { None };
     let todos_path = session_todos_path(state, Some(sid));
     let paths = state.paths.clone();
-    let content = content.to_string();
+    let (content, sid) = (content.to_string(), sid.to_string());
     tokio::task::spawn_blocking(move || {
         let workspace = paths.root.to_string_lossy();
         let mut parts: Vec<String> = Vec::new();
@@ -157,7 +157,10 @@ async fn turn_context(state: &Arc<AppState>, sid: &str, content: &str, recall: b
         }
         parts.extend(mentions.into_iter().map(|(name, text)| format!("[YÜKLENEN @SKILL: {name}]\n{text}")));
         if recall {
-            parts.push(rag_context(&paths.data_dir, &content));
+            // Telefondan okunabilen sohbete belge metni kendiliğinden eklenmez; orada `rag_search` de onay ister.
+            if !minus_memory::remote_marks::is_marked(&paths.session_db, &sid) {
+                parts.push(rag_context(&paths.data_dir, &content));
+            }
             parts.push(minus_memory::recall_similar_episodic_run(&paths.memory_db, &workspace, &content).unwrap_or_default());
         }
         parts.push(todos::format_plan_context(&todos::load_todos(&todos_path)));

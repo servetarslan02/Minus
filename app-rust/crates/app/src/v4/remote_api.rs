@@ -235,18 +235,10 @@ pub async fn api_device(State(state): State<Arc<AppState>>, AxumPath(id): AxumPa
     match edited {
         Ok(((), config)) => {
             audit(&state, if revoke { "cihaz iptal edildi" } else { "cihaz değiştirildi" }, None, &id);
-            if revoke {
-                stop_jobs_of_device(&state, &id);
-            }
             Json(describe(&config)).into_response()
         }
         Err((status, e)) => fail(status, "device", e),
     }
-}
-
-fn stop_jobs_of_device(state: &AppState, id: &str) {
-    let marked = remote_marks::marks(&state.paths.session_db).unwrap_or_default();
-    crate::server::bg_jobs::stop_bg_jobs_of(|sid| marked.iter().any(|(s, device)| s == sid && device == id));
 }
 
 /// Bilgisayardaki yanıt: `{allow}`. `allow` açıkça `true` değilse ret sayılır.
@@ -283,9 +275,7 @@ pub async fn api_forget_me(State(state): State<Arc<AppState>>, device: Option<Ex
     let (id, st) = (key_id(&device.hash).to_string(), state.clone());
     // Bu isteğin bağlantısı da silinen anahtara bağlı; iş onunla birlikte yarıda kalmasın.
     let done = tokio::spawn(async move {
-        let gone = change(&st, |config| Ok(config.revoke_api_key(&id))).await;
-        stop_jobs_of_device(&st, &id);
-        gone.map(|_| ())
+        change(&st, |config| Ok(config.revoke_api_key(&id))).await.map(|_| ())
     });
     match done.await {
         Ok(Err((status, e))) => fail(status, "save", e),

@@ -29,6 +29,7 @@ fn execute_agent_tool_impl(
         Ok(permit) => permit,
         Err(why) => return ToolExecResult::error_only(why, 0),
     };
+    let _working = crate::v4::remote_gate::working_for(permit.clone());
     if name == "powershell" || name == "shell" {
         let cmd_str = args
             .get("command")

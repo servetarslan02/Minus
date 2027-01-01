@@ -3,7 +3,10 @@
 
 use super::tests::make_test_state;
 use super::*;
-use crate::v4::auth_mw::{change, global_auth_config, shut};
+use crate::v4::{
+    auth_mw::{change, global_auth_config, shut, Device},
+    remote_gate,
+};
 use minus_auth::{Level, RemoteAuthConfig};
 use minus_memory::remote_marks;
 use reqwest::{Method, RequestBuilder, StatusCode as Code};
@@ -11,7 +14,7 @@ use std::{net::SocketAddr, time::Instant};
 
 static ONE_BED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Mesajda `ARAC [{"name":…,"arguments":…}]` görünce o araçları çağıran, `BEKLE` görünce susan model.
+/// Mesajda `ARAC [{"name":…,"arguments":…}]` görünce o araçları çağıran, `BEKLE` görünce susan, `YANKI` görünce gördüğünü yineleyen model.
 async fn fake_model(Json(body): Json<Value>) -> Response {
     let last = body["messages"].as_array().and_then(|m| m.last()).cloned().unwrap_or_default();
     let text = match &last["content"] {
@@ -21,6 +24,8 @@ async fn fake_model(Json(body): Json<Value>) -> Response {
     let chunk = |delta: Value, end: Option<&str>| format!("data: {}\n\n", json!({ "choices": [{ "delta": delta, "finish_reason": end }] }));
     let sse = if last["role"] == "tool" {
         chunk(json!({ "content": "bitti" }), Some("stop"))
+    } else if text.contains("YANKI") {
+        chunk(json!({ "content": text }), Some("stop"))
     } else if text.contains("BEKLE") {
         let first = Bytes::from(chunk(json!({ "content": "başladım" }), None));
         let endless = futures_util::stream::once(async move { Ok::<_, std::io::Error>(first) }).chain(futures_util::stream::pending());
@@ -486,33 +491,135 @@ async fn cutting_off_ends_streams_turns_and_keys_at_once() {
     assert_eq!(RemoteAuthConfig::load(&bed.state.paths.data_dir.join("auth.json")), RemoteAuthConfig::default());
 }
 
+/// `key` cihazının bu sohbette istediği, bilgisayarda onaylanan komutun izni; `extra` onaydan sonra eklenir.
+async fn approved(bed: &Bed, key: &str, sid: &str, args: Value, extra: Value) -> Result<Option<remote_gate::Permit>, String> {
+    let turn = remote_gate::Turn::new(Some(Device { hash: minus_auth::hash_api_key(key), name: "Telefon".into(), level: Level::Approve }));
+    let job = StreamJob { inner: Mutex::new(StreamJobInner { events: Vec::new(), done: false, cancelled: false, start_ts: 0, user_text: String::new() }), notify: Notify::new() };
+    let asked = remote_gate::allow(&bed.state, &turn, true, &job, sid, "c0", "powershell", &args, |_| ());
+    let (asked, ()) = tokio::join!(asked, async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for ask in remote_gate::waiting() {
+            remote_gate::answer(ask["id"].as_str().unwrap(), true);
+        }
+    });
+    asked?;
+    let mut args = args;
+    args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    remote_gate::take_permit(&bed.state, Some(sid), "powershell", &args)
+}
+
+#[tokio::test]
+async fn a_permit_survives_internal_fields_but_the_model_cannot_send_them() {
+    let bed = bed("icalan").await;
+    let key = bed.device(Level::Approve).await;
+    let sid = bed.session().await;
+    remote_marks::mark(&bed.state.paths.session_db, &sid, "x").unwrap();
+    let args = || json!({ "command": "echo a" });
+    assert!(approved(&bed, &key, &sid, args(), json!({ "_task_id": "t1" })).await.is_ok_and(|p| p.is_some()));
+    assert!(approved(&bed, &key, &sid, args(), json!({ "command": "echo b" })).await.is_err(), "başka komut aynı izinle çalıştı");
+    let refused = approved(&bed, &key, &sid, json!({ "command": "echo a", "_task_id": "x" }), json!({})).await;
+    assert!(refused.err().is_some_and(|why| why.contains("'_'")));
+}
+
+/// İş, sohbetin son yazanına değil onu başlatan telefona bağlıdır; erişim hangi yoldan biterse bitsin durur.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn background_jobs_end_with_the_access_of_the_phone_that_started_them() {
+    let bed = bed("arkaplan").await;
+    let _serial = super::tests::bg_job_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let start = |permit| {
+        let _working = remote_gate::working_for(permit);
+        let child = Command::new("ping").args(["-n", "40", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        bg_jobs::promote_child_to_bg_job(None, None, "ping", Path::new("."), child, Arc::default(), now_ms()).0
+    };
+    let mine = start(None);
+    for how in ["kes", "iptal", "unut", "kapat", "sure"] {
+        let (key, other) = (bed.device(Level::Approve).await, bed.device(Level::Approve).await);
+        let sid = bed.session().await;
+        remote_marks::mark(&bed.state.paths.session_db, &sid, "x").unwrap();
+        let job = start(approved(&bed, &key, &sid, json!({ "command": "a" }), json!({})).await.unwrap());
+        let others = start(approved(&bed, &other, &sid, json!({ "command": "b" }), json!({})).await.unwrap());
+        // Sohbete sonradan başka telefon yazar.
+        bed.send(bed.phone(&other, Method::POST, &send_path(&sid)), "selam").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(bg_jobs::is_running(&job) && bg_jobs::is_running(&others), "{how}: iş erken durdu");
+        let hash = minus_auth::hash_api_key(&key);
+        let status = match how {
+            "kes" => body(bed.pc(Method::POST, "/api/remote/cut")).await.0,
+            "iptal" => body(bed.pc(Method::POST, &format!("/api/remote/devices/{}", minus_auth::key_id(&hash))).json(&json!({ "revoke": true }))).await.0,
+            "unut" => body(bed.phone(&key, Method::POST, "/api/remote/me/forget")).await.0,
+            "kapat" => body(bed.pc(Method::POST, "/api/remote/config").json(&json!({ "enabled": false }))).await.0,
+            _ => {
+                change(&bed.state, |c| {
+                    c.key_info.get_mut(&hash).unwrap().expires_ms = now_ms() + 200;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+                200
+            }
+        };
+        assert_eq!(status, 200, "{how}");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!bg_jobs::is_running(&job), "{how}: erişim bitti ama iş sürüyor");
+        assert_eq!(bg_jobs::is_running(&others), !matches!(how, "kes" | "kapat"), "{how}: öteki telefonun işi");
+        bg_jobs::stop_bg_job_by_id(&others);
+    }
+    assert!(bg_jobs::is_running(&mine), "bilgisayarın kendi işi durdu");
+    bg_jobs::stop_bg_job_by_id(&mine);
+}
+
+/// Belge kütüphanesi dosya içeriğidir: sohbet düzeyi ne aramayla ne de kendiliğinden eklenen bağlamla alabilir.
+#[tokio::test]
+async fn library_documents_do_not_reach_a_chat_key() {
+    let bed = bed("belge").await;
+    let secret = "kasanın kodu kırmızı flamingo 4711";
+    let library = RagStore::new(&bed.state.paths.data_dir);
+    library.ingest_text("C:\\Belgeler\\Ozel.docx", "document", secret, now_ms(), None).unwrap();
+    for i in 0..30 {
+        library.ingest_text(&format!("C:\\Belgeler\\{i}.docx"), "document", "bahçe sulama takvimi", now_ms(), None).unwrap();
+    }
+    let (key, sid) = (bed.device(Level::Chat).await, bed.session().await);
+    let said = bed.send(bed.phone(&key, Method::POST, &send_path(&sid)), &call("rag_search", json!({ "query": "flamingo" }))).await;
+    assert!(said.contains("izni yalnızca sohbete yetiyor") && !said.contains("4711"), "{said}");
+    let question = "YANKI kasanın kodu hangi flamingo";
+    let (phone, local) = (bed.session().await, bed.session().await);
+    assert!(bed.send(bed.pc(Method::POST, &send_path(&local)), question).await.contains("4711"), "yerel sohbette belge bağlamı bozuldu");
+    let said = bed.send(bed.phone(&key, Method::POST, &send_path(&phone)), question).await;
+    assert!(said.contains("YANKI") && !said.contains("4711"), "belge telefon sohbetine kendiliğinden eklendi: {said}");
+}
+
 /// Gerçek PowerShell gerekir; Wine'ınki komutu çalıştırmadan döner ve sınama "komut başlamadı" diye kalır.
 #[tokio::test]
 async fn cutting_off_stops_an_approved_command_that_is_running() {
     let bed = bed("komut").await;
-    let key = bed.device(Level::Approve).await;
-    let sid = bed.session().await;
-    let folder = session_sandbox_dir(&bed.state.paths.root, &sid).unwrap();
-    let text = call("powershell", json!({ "command": "Set-Content basladi.txt x; ping -n 5 127.0.0.1; Set-Content bitti.txt x" }));
-    let sending = async {
-        if let Ok(r) = bed.phone(&key, Method::POST, &send_path(&sid)).json(&json!({ "content": text })).send().await {
-            let _ = r.text().await;
-        }
-    };
-    tokio::join!(sending, async {
-        let q = bed.question().await;
-        bed.answer(&q, true).await;
-        for _ in 0..100 {
-            if folder.join("basladi.txt").exists() {
-                break;
+    // Beklenen komut, süresi dolunca arka plana geçen komut ve doğrudan arka plan işi.
+    for (tool, limit) in [("powershell", 60), ("powershell", 1), ("run_background_job", 60)] {
+        let key = bed.device(Level::Approve).await;
+        let sid = bed.session().await;
+        let folder = session_sandbox_dir(&bed.state.paths.root, &sid).unwrap();
+        let text = call(tool, json!({ "command": "Set-Content basladi.txt x; ping -n 7 127.0.0.1; Set-Content bitti.txt x", "timeout_secs": limit }));
+        let sending = async {
+            if let Ok(r) = bed.phone(&key, Method::POST, &send_path(&sid)).json(&json!({ "content": text })).send().await {
+                let _ = r.text().await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(folder.join("basladi.txt").exists(), "komut başlamadı");
-        assert_eq!(body(bed.pc(Method::POST, "/api/remote/cut")).await.0, 200);
-    });
-    tokio::time::sleep(Duration::from_secs(6)).await;
-    assert!(!folder.join("bitti.txt").exists(), "komut kesildikten sonra da sürdü");
+        };
+        tokio::join!(sending, async {
+            let q = bed.question().await;
+            bed.answer(&q, true).await;
+            for _ in 0..100 {
+                if folder.join("basladi.txt").exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(folder.join("basladi.txt").exists(), "{tool} {limit}: komut başlamadı");
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(body(bed.pc(Method::POST, "/api/remote/cut")).await.0, 200);
+        });
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert!(!folder.join("bitti.txt").exists(), "{tool} {limit}: komut kesildikten sonra da sürdü");
+    }
 }
 
 #[tokio::test]

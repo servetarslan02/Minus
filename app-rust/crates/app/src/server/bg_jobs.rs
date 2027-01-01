@@ -216,15 +216,12 @@ pub(crate) fn stop_bg_job_by_id(job_id: &str) -> bool {
     true
 }
 
-/// Seçilen sohbetlerin süren işlerini durdurur.
-pub(crate) fn stop_bg_jobs_of(chosen: impl Fn(&str) -> bool) {
-    let all: Vec<Arc<BgJob>> = jobs_map().lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
-    for job in all.iter().filter(|job| job.session_id.as_deref().is_some_and(&chosen)) {
-        refresh_job_status(job);
-        if *job.status.lock().unwrap_or_else(|e| e.into_inner()) == "running" {
-            stop_bg_job_by_id(&job.id);
-        }
-    }
+pub(crate) fn is_running(job_id: &str) -> bool {
+    let job = jobs_map().lock().unwrap_or_else(|e| e.into_inner()).get(job_id).cloned();
+    job.is_some_and(|job| {
+        refresh_job_status(&job);
+        *job.status.lock().unwrap_or_else(|e| e.into_inner()) == "running"
+    })
 }
 
 fn jobs_map() -> &'static Mutex<HashMap<String, Arc<BgJob>>> {
@@ -543,6 +540,7 @@ pub(super) fn promote_child_to_bg_job(
     prune_finished_jobs(&mut map);
     map.insert(job_id.clone(), job.clone());
     drop(map);
+    crate::v4::remote_gate::bind_job(&job_id);
     spawn_completion_watcher(job, state_opt.cloned());
     (job_id, pid)
 }
@@ -634,6 +632,7 @@ pub(super) fn try_exec_bg_job_tool_with_ctx(
                     prune_finished_jobs(&mut map);
                     map.insert(job_id.clone(), job.clone());
                     drop(map);
+                    crate::v4::remote_gate::bind_job(&job_id);
                     spawn_completion_watcher(job, state_arc.cloned());
                     Some(
                         json!({
