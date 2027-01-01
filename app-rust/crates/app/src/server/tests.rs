@@ -395,6 +395,7 @@ async fn router_ping_unique_sessions_and_shell_guard() {
         .expect("remote config json");
     assert_eq!(remote_cfg["ok"], json!(true));
     assert_eq!(remote_cfg["disable_tools_remote"], json!(true));
+    assert!(state.paths.data_dir.join("auth.json").is_file(), "ayar bu uygulamanın kendi klasörüne yazılmalı");
 
     let _ = client
         .post(format!("{base}/api/remote/config"))

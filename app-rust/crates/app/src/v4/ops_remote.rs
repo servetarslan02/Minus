@@ -1,10 +1,11 @@
 use axum::{
-    extract::State,
+    extract::{Extension, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use minus_agent::AppState;
+use super::auth_mw::Caller;
 use minus_auth::{start_cloudflare_tunnel, RemoteAuthConfig};
 use minus_browser::{launch_cdp_browser, ResearchStore};
 use minus_eval::run_core_eval_suite;
@@ -177,9 +178,8 @@ pub async fn api_mcp_server_endpoint(
     Json(res).into_response()
 }
 
-fn build_capabilities_payload(cfg: &RemoteAuthConfig, headers: &HeaderMap) -> Value {
-    let remote_exposed = cfg.enabled || cfg.bind_lan;
-    let authorized = if !remote_exposed {
+fn build_capabilities_payload(cfg: &RemoteAuthConfig, caller: Caller, headers: &HeaderMap) -> Value {
+    let authorized = if caller == Caller::Local {
         true
     } else {
         let api_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
@@ -203,12 +203,12 @@ fn build_capabilities_payload(cfg: &RemoteAuthConfig, headers: &HeaderMap) -> Va
     })
 }
 
-pub async fn api_capabilities(headers: HeaderMap) -> Response {
+pub async fn api_capabilities(caller: Option<Extension<Caller>>, headers: HeaderMap) -> Response {
     let cfg = crate::v4::auth_mw::global_auth_config()
         .read()
         .map(|g| g.clone())
         .unwrap_or_else(|_| RemoteAuthConfig::default());
-    let payload = build_capabilities_payload(&cfg, &headers);
+    let payload = build_capabilities_payload(&cfg, caller.map_or(Caller::Remote, |c| c.0), &headers);
     (
         StatusCode::OK,
         [(axum::http::header::CACHE_CONTROL, "no-store")],
@@ -286,6 +286,15 @@ pub async fn api_remote_tunnel_start(
     Json(res)
 }
 
+pub async fn api_remote_tunnel_status() -> Json<Value> {
+    Json(minus_auth::tunnel_status())
+}
+
+pub async fn api_remote_tunnel_stop(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let stopped = tokio::task::spawn_blocking(move || minus_auth::stop_cloudflare_tunnel(&state.supervisor)).await;
+    Json(stopped.unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })))
+}
+
 pub async fn api_eval_run() -> Json<Value> {
     let started = std::time::Instant::now();
     match tokio::task::spawn_blocking(run_core_eval_suite).await {
@@ -318,10 +327,10 @@ mod tests {
     #[test]
     fn capabilities_redacts_internal_details_when_remote_unauthenticated() {
         let mut cfg = RemoteAuthConfig { enabled: true, bind_lan: true, ..Default::default() };
-        cfg.api_keys.insert("secret-key-123".to_string());
+        cfg.api_keys.insert(minus_auth::hash_api_key("secret-key-123"));
 
         let empty_headers = HeaderMap::new();
-        let unauth = build_capabilities_payload(&cfg, &empty_headers);
+        let unauth = build_capabilities_payload(&cfg, Caller::Remote, &empty_headers);
         assert_eq!(unauth["ok"], json!(true));
         assert_eq!(unauth["remote_auth_enabled"], json!(true));
         assert!(unauth.get("bind_lan").is_none());
@@ -330,9 +339,10 @@ mod tests {
 
         let mut authed_headers = HeaderMap::new();
         authed_headers.insert("x-api-key", "secret-key-123".parse().unwrap());
-        let authed = build_capabilities_payload(&cfg, &authed_headers);
+        let authed = build_capabilities_payload(&cfg, Caller::Remote, &authed_headers);
         assert_eq!(authed["bind_lan"], json!(true));
         assert!(authed.get("features").is_some());
+        assert!(build_capabilities_payload(&cfg, Caller::Local, &empty_headers).get("features").is_some(), "bu bilgisayar anahtarsız görür");
     }
 
     #[test]

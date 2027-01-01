@@ -460,7 +460,6 @@ fn spawn_completion_watcher(job: Arc<BgJob>, state_opt: Option<Arc<AppState>>) {
                     let port = crate::server::actual_web_port().unwrap_or(state.paths.web_port);
                     let url = format!("http://127.0.0.1:{port}/api/sessions/{sid}/send");
                     let http = state.http.clone();
-                    let internal_tok = crate::v4::auth_mw::internal_recall_token();
                     let payload = json!({
                         "content": recall_msg,
                         "web_enabled": false,
@@ -469,7 +468,6 @@ fn spawn_completion_watcher(job: Arc<BgJob>, state_opt: Option<Arc<AppState>>) {
                     let send_req = async move {
                         let _ = http
                             .post(&url)
-                            .header(crate::v4::auth_mw::INTERNAL_RECALL_HEADER, internal_tok)
                             .json(&payload)
                             .send()
                             .await;

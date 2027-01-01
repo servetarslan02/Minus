@@ -1,20 +1,22 @@
-//! Axum uzaktan erişim kimlik doğrulama, Origin/CSRF, CSP ve araç kısıtlama ara katmanı (`RemoteAuthConfig`).
-//! Varsayılan olarak `enabled = false` (yerel tek kullanıcı `127.0.0.1` sıfır engel).
+//! Kimin içeri gireceği. Bu bilgisayardan gelen istek engelsizdir; dışarıdan gelen istek uzaktan erişimin açık olmasını ve
+//! geçerli bir anahtar taşımasını gerektirir. Ayrımı istemcinin yazdığı `Host` değil, bağlantının adresi belirler.
 
 use axum::{
-    extract::Request,
-    http::{header::HeaderName, HeaderValue, StatusCode},
+    extract::{ConnectInfo, Request, State},
+    http::{header, header::HeaderName, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
 };
-use minus_auth::RemoteAuthConfig;
+use minus_agent::AppState;
+use minus_auth::{constant_time_eq, generate_ephemeral_secret, sha256_hex, RemoteAuthConfig};
 use minus_core::AppPaths;
 use serde_json::{json, Value};
 use std::{
-    fs,
-    path::PathBuf,
-    sync::{OnceLock, RwLock},
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, RwLock},
+    time::{Duration, Instant},
 };
 
 #[cfg(not(debug_assertions))]
@@ -22,164 +24,63 @@ const CSP_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eva
 #[cfg(debug_assertions)]
 const CSP_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' data: blob:; connect-src 'self' data: blob: ws: wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'";
 
-fn auth_config_path() -> PathBuf {
-    AppPaths::from_env().data_dir.join("auth.json")
-}
-
-pub(crate) fn parse_auth_config_raw(raw: &str) -> RemoteAuthConfig {
-    match serde_json::from_str::<RemoteAuthConfig>(raw) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!(
-                "[minus] UYARI: auth.json ayrıştırılamadı, güvenli kilitli (fail-closed) moda geçildi: {e}"
-            );
-            RemoteAuthConfig {
-                enabled: true,
-                bind_lan: false,
-                disable_tools_remote: true,
-                ..Default::default()
-            }
-        }
-    }
-}
-
-fn load_auth_config() -> RemoteAuthConfig {
-    let path = auth_config_path();
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return RemoteAuthConfig::default();
-    };
-    parse_auth_config_raw(&raw)
-}
-
-fn save_auth_config(cfg: &RemoteAuthConfig) -> Result<(), String> {
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static AUTH_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    let path = auth_config_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("auth dizini oluşturulamadı: {e}"))?;
-    }
-    let payload = serde_json::to_string_pretty(cfg)
-        .map_err(|e| format!("auth yapılandırması serileştirilemedi: {e}"))?;
-    let seq = AUTH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let tmp = path.with_file_name(format!("auth.json.tmp.{pid}.{seq}"));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(payload.as_bytes())?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("geçici auth dosyası yazılamadı: {e}"));
-    }
-    if let Err(e) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("auth dosyası atomik olarak kaydedilemedi: {e}"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+fn config_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("auth.json")
 }
 
 pub fn global_auth_config() -> &'static RwLock<RemoteAuthConfig> {
-    static CFG: OnceLock<RwLock<RemoteAuthConfig>> = OnceLock::new();
-    CFG.get_or_init(|| RwLock::new(load_auth_config()))
+    static CONFIG: OnceLock<RwLock<RemoteAuthConfig>> = OnceLock::new();
+    CONFIG.get_or_init(Default::default)
 }
 
-pub const INTERNAL_RECALL_HEADER: &str = "x-minus-internal-recall";
-
-/// Süreç içi loopback arka plan hatırlatması (recall) için yalnızca bellekte yaşayan 256-bit CSPRNG belirteci.
-pub fn internal_recall_token() -> &'static str {
-    static TOK: OnceLock<String> = OnceLock::new();
-    TOK.get_or_init(|| {
-        minus_auth::generate_ephemeral_secret().unwrap_or_else(|_| {
-            let pid = std::process::id();
-            let ns = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            minus_auth::hash_api_key(&format!("fallback-recall-{pid}-{ns}"))
-        })
-    })
+/// Kayıtlı ayarı açılışta, sunucu dinlemeye başlamadan okur.
+pub fn load_auth_config(paths: &AppPaths) {
+    *global_auth_config().write().unwrap_or_else(|e| e.into_inner()) = RemoteAuthConfig::load(&config_path(&paths.data_dir));
 }
 
-fn is_valid_internal_recall(path: &str, method: &axum::http::Method, host_only: &str, req: &Request) -> bool {
-    if *method != axum::http::Method::POST {
-        return false;
-    }
-    if !matches!(host_only, "127.0.0.1" | "localhost" | "::1") {
-        return false;
-    }
-    let Some(rest) = path.strip_prefix("/api/sessions/") else {
-        return false;
-    };
-    let Some(sid) = rest.strip_suffix("/send") else {
-        return false;
-    };
-    if sid.is_empty() || sid.contains('/') {
-        return false;
-    }
-    if req.headers().get("origin").is_some() {
-        return false;
-    }
-    let Some(provided) = req
-        .headers()
-        .get(INTERNAL_RECALL_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
-    minus_auth::constant_time_eq(provided.as_bytes(), internal_recall_token().as_bytes())
+/// İsteğin geldiği yer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caller {
+    /// Bu bilgisayardaki uygulama ya da tarayıcı.
+    Local,
+    /// Ağdaki başka cihaz ya da bu bilgisayardaki bir tünel üzerinden gelen.
+    Remote,
+}
+
+/// Tünel ve vekil sunucular isteği bu bilgisayardan iletir; gerçek istemciyi bu başlıklarla söylerler.
+const FORWARDED_BY: &[&str] = &["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "cf-connecting-ip", "cf-ray", "tailscale-user-login"];
+
+fn is_loopback_name(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Yerel sayılmak için bağlantı bu bilgisayardan gelmeli, adres çubuğunda yerel ad yazmalı ve arada vekil olmamalı.
+/// Yerel adı koşul yapmak, kendi alan adını 127.0.0.1'e yönlendiren siteleri (DNS rebinding) dışarıda bırakır.
+fn caller_of(peer: Option<IpAddr>, host: &str, headers: &HeaderMap) -> Caller {
+    let from_here = peer.is_some_and(|ip| ip.to_canonical().is_loopback());
+    if from_here && is_loopback_name(host) && !FORWARDED_BY.iter().any(|name| headers.contains_key(*name)) { Caller::Local } else { Caller::Remote }
+}
+
+fn text(headers: &HeaderMap, name: impl header::AsHeaderName) -> Option<&str> {
+    headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty())
 }
 
 pub(crate) fn extract_host_only(host: &str) -> String {
-    let trimmed = host.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('@')
-        || trimmed.contains('\\')
-        || trimmed.contains('?')
-        || trimmed.contains('#')
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return String::new();
-    }
-    let inner = if let Some(rest) = trimmed.strip_prefix('[') {
-        let Some((ipv6, tail)) = rest.split_once(']') else {
-            return String::new();
-        };
-        if !tail.is_empty()
-            && !tail
-                .strip_prefix(':')
-                .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok())
-        {
-            return String::new();
-        }
-        ipv6
-    } else {
-        match trimmed.split_once(':') {
-            Some((h, p)) if !p.is_empty() && p.parse::<u16>().is_ok() => h,
-            Some(_) => return String::new(),
-            None => trimmed,
-        }
+    let host = host.trim().to_ascii_lowercase();
+    let is_port = |port: &str| port.parse::<u16>().is_ok() && port.bytes().all(|b| b.is_ascii_digit());
+    let (name, port) = match host.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        Some((name, "")) => (name, None),
+        Some((name, tail)) => match tail.strip_prefix(':') {
+            Some(port) => (name, Some(port)),
+            None => return String::new(),
+        },
+        None => host.split_once(':').map_or((host.as_str(), None), |(name, port)| (name, Some(port))),
     };
-    inner.trim().to_ascii_lowercase()
+    let clean = name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':'));
+    if clean && port.is_none_or(is_port) { name.to_string() } else { String::new() }
 }
 
+/// Başka kaynaktan istek kabul edilen sayfalar: yalnızca bu bilgisayardaki arayüz.
 pub fn is_allowed_origin(origin: &str) -> bool {
     is_allowed_origin_with_port(origin, crate::server::actual_web_port())
 }
@@ -211,22 +112,20 @@ pub(crate) fn is_allowed_origin_with_port(origin: &str, active_port_opt: Option<
         return false;
     };
     let host = host_raw.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-    if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
-        // Aktif sunucu portu bilinmiyorsa fail-closed (false) davran.
-        let Some(active_port) = active_port_opt else {
-            return false;
-        };
-        let port_opt = parsed.port_or_known_default();
-        let allow_dev_ports = cfg!(debug_assertions)
-            || std::env::var("MINUS_ALLOW_DEV_ORIGINS").ok().as_deref() == Some("1");
-        return matches!(port_opt, Some(p) if p == active_port || (allow_dev_ports && (p == 5173 || p == 5174)));
+    if !is_loopback_name(&host) {
+        return false;
     }
-    let authority = match parsed.port() {
-        Some(p) => format!("{host_raw}:{p}"),
-        None => host_raw.to_string(),
+    // Sunucunun portu bilinmiyorsa kimseye izin verilmez.
+    let Some(active_port) = active_port_opt else {
+        return false;
     };
-    let cfg = global_auth_config().read().unwrap_or_else(|e| e.into_inner());
-    cfg.enabled && cfg.is_host_allowed(&authority)
+    let allow_dev_ports = cfg!(debug_assertions) || std::env::var("MINUS_ALLOW_DEV_ORIGINS").is_ok_and(|v| v == "1");
+    matches!(parsed.port_or_known_default(), Some(p) if p == active_port || (allow_dev_ports && (p == 5173 || p == 5174)))
+}
+
+/// Sayfa, isteği gönderdiği adresten mi açılmış?
+fn is_same_origin(origin: &str, host: &str) -> bool {
+    origin.split_once("://").is_some_and(|(scheme, authority)| matches!(scheme, "http" | "https") && authority.eq_ignore_ascii_case(host))
 }
 
 pub(crate) fn is_tool_execution_path(path: &str) -> bool {
@@ -331,6 +230,93 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
                 || path.ends_with("/fork")))
 }
 
+const COOKIE: &str = "minus_remote";
+
+/// `<img>` ve `<audio>` istekleri başlık taşıyamaz. Anahtarla giren tarayıcıya verilen bu çerez yalnızca okumaya yarar;
+/// Minus kapanınca ya da anahtar iptal edilince geçersiz olur ve anahtarı içermez.
+fn cookie_for(key_hash: &str) -> Option<String> {
+    static SECRET: OnceLock<Option<String>> = OnceLock::new();
+    let secret = SECRET.get_or_init(|| generate_ephemeral_secret().ok()).as_ref()?;
+    Some(sha256_hex(format!("{secret}:{key_hash}").as_bytes()))
+}
+
+fn has_cookie(headers: &HeaderMap, config: &RemoteAuthConfig) -> bool {
+    let sent: Vec<&str> = headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).filter_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('=')).collect();
+    !sent.is_empty() && config.api_keys.iter().filter_map(|hash| cookie_for(hash)).any(|good| sent.iter().any(|c| constant_time_eq(c.as_bytes(), good.as_bytes())))
+}
+
+/// Yanlış anahtar denemesini günlüğe yazar; aynı kaynaktan gelenleri dakikada bir kez.
+fn note_wrong_key(peer: Option<IpAddr>, headers: &HeaderMap) {
+    static LAST: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+    let forwarded = ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"].iter().find_map(|name| text(headers, *name)?.split(',').next_back()?.trim().parse().ok());
+    let source = forwarded.or(peer).map_or("bilinmeyen adres".to_string(), |ip: IpAddr| ip.to_string());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_ref().is_none_or(|(seen, at)| *seen != source || at.elapsed() > Duration::from_secs(60)) {
+        eprintln!("[minus] uzaktan erişim: {source} yanlış anahtarla denedi.");
+        *last = Some((source, Instant::now()));
+    }
+}
+
+struct Pass {
+    caller: Caller,
+    cookie: Option<String>,
+}
+
+fn judge(method: &Method, path: &str, headers: &HeaderMap, peer: Option<IpAddr>, config: &RemoteAuthConfig) -> Result<Pass, (StatusCode, String)> {
+    let deny = |status: StatusCode, why: &str| Err((status, why.to_string()));
+    let host = text(headers, header::HOST).unwrap_or("");
+    let host_only = extract_host_only(host);
+    if host_only.is_empty() {
+        return deny(StatusCode::FORBIDDEN, "Geçersiz veya boş Host başlığı.");
+    }
+    let caller = caller_of(peer, &host_only, headers);
+    let changes = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    if headers.contains_key(header::ORIGIN) {
+        // Yerel istek anahtarsız geçtiğinden, ağdaki başka bir sayfanın bu bilgisayardaki tarayıcıyı kullanmasına izin verilmez.
+        let allowed = text(headers, header::ORIGIN).is_some_and(|origin| match caller {
+            Caller::Local => is_allowed_origin(origin),
+            Caller::Remote => is_same_origin(origin, host),
+        });
+        if !allowed {
+            return deny(StatusCode::FORBIDDEN, "Origin izin listesi dışında.");
+        }
+    } else if changes && text(headers, "sec-fetch-site").is_some_and(|site| site.eq_ignore_ascii_case("cross-site")) {
+        return deny(StatusCode::FORBIDDEN, "Cross-site mutating istek engellendi (Sec-Fetch-Site).");
+    }
+    if caller == Caller::Local {
+        return Ok(Pass { caller, cookie: None });
+    }
+    // Kimlik istemez; ayrıntıyı yalnızca anahtarı olana gösterir.
+    if path == "/api/capabilities" && config.enabled {
+        return Ok(Pass { caller, cookie: None });
+    }
+    if !config.enabled {
+        return deny(StatusCode::FORBIDDEN, "Uzaktan erişim kapalı. Bilgisayardaki Minus'ta Proxy sekmesinden açın.");
+    }
+    let (api_key, auth) = (text(headers, "x-api-key"), text(headers, header::AUTHORIZATION));
+    let cookie = match config.authorize(api_key, auth) {
+        Ok(key) => cookie_for(key),
+        Err(_) if !changes && has_cookie(headers, config) => None,
+        Err(why) => {
+            if api_key.or(auth).is_some() {
+                note_wrong_key(peer, headers);
+            }
+            return deny(StatusCode::UNAUTHORIZED, why);
+        }
+    };
+    if changes && path.starts_with("/api/remote/") {
+        return deny(StatusCode::FORBIDDEN, "Uzaktan erişim ayarı yalnızca bu bilgisayardan değiştirilir.");
+    }
+    if config.disable_tools_remote && (changes || is_tool_execution_path(path)) {
+        return deny(StatusCode::FORBIDDEN, "Uzaktan erişimde araç çalıştırma kapalı (disable_tools_remote).");
+    }
+    Ok(Pass { caller, cookie })
+}
+
+fn is_protected_path(path: &str) -> bool {
+    path != "/api/ping" && (["/api/", "/v1/", "/lean/v1/", "/mcp/"].iter().any(|p| path.starts_with(p)) || matches!(path, "/mcp" | "/metrics"))
+}
+
 fn attach_security_headers(mut resp: Response) -> Response {
     let headers = resp.headers_mut();
     headers.entry(HeaderName::from_static("content-security-policy"))
@@ -343,211 +329,111 @@ fn attach_security_headers(mut resp: Response) -> Response {
 }
 
 pub async fn remote_auth_middleware(req: Request, next: Next) -> Response {
-    let cfg = global_auth_config().read().unwrap_or_else(|e| e.into_inner()).clone();
-    remote_auth_middleware_with_cfg(req, next, &cfg).await
-}
-
-pub(crate) async fn remote_auth_middleware_with_cfg(
-    req: Request,
-    next: Next,
-    cfg: &RemoteAuthConfig,
-) -> Response {
-    let path = req.uri().path().to_string();
-    let method = req.method().clone();
-    let is_protected = path.starts_with("/api/")
-        || path.starts_with("/v1/")
-        || path.starts_with("/lean/v1/")
-        || path == "/mcp"
-        || path.starts_with("/mcp/")
-        || path == "/metrics";
-    if !is_protected || path == "/api/ping" {
+    if !is_protected_path(req.uri().path()) {
         return attach_security_headers(next.run(req).await);
     }
+    let verdict = {
+        let config = global_auth_config().read().unwrap_or_else(|e| e.into_inner());
+        check(&req, &config)
+    };
+    admit(req, next, verdict).await
+}
 
-    if let Some(origin) = req.headers().get("origin").and_then(|v| v.to_str().ok())
-        && !origin.trim().is_empty() && !is_allowed_origin(origin) {
-            return attach_security_headers(
-                (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "ok": false, "error": "Origin izin listesi dışında." })),
-                )
-                    .into_response(),
-            );
-        }
+fn check(req: &Request, config: &RemoteAuthConfig) -> Result<Pass, (StatusCode, String)> {
+    // Gerçek sunucu adresi hep verir; yalnızca testler vermeden kurar.
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()).or(cfg!(test).then_some(IpAddr::from([127, 0, 0, 1])));
+    judge(req.method(), req.uri().path(), req.headers(), peer, config)
+}
 
-    let is_mutating_method = matches!(
-        method,
-        axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::DELETE | axum::http::Method::PATCH
-    );
-    if is_mutating_method
-        && req.headers().get("origin").is_none()
-        && let Some(sfs) = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok())
-        && sfs.trim().eq_ignore_ascii_case("cross-site")
+async fn admit(mut req: Request, next: Next, verdict: Result<Pass, (StatusCode, String)>) -> Response {
+    let pass = match verdict {
+        Ok(pass) => pass,
+        Err((status, error)) => return attach_security_headers((status, Json(json!({ "ok": false, "error": error }))).into_response()),
+    };
+    let known = pass.cookie.as_ref().is_none_or(|c| req.headers().get_all(header::COOKIE).iter().any(|v| v.to_str().is_ok_and(|v| v.contains(c.as_str()))));
+    let secure = text(req.headers(), "x-forwarded-proto") == Some("https");
+    req.extensions_mut().insert(pass.caller);
+    let mut response = next.run(req).await;
+    if let Some(cookie) = pass.cookie.filter(|_| !known)
+        && let Ok(value) = HeaderValue::from_str(&format!("{COOKIE}={cookie}; Path=/; HttpOnly; SameSite=Strict{}", if secure { "; Secure" } else { "" }))
     {
-        return attach_security_headers(
-            (
-                StatusCode::FORBIDDEN,
-                Json(json!({ "ok": false, "error": "Cross-site mutating istek engellendi (Sec-Fetch-Site)." })),
-            )
-                .into_response(),
-        );
+        response.headers_mut().append(header::SET_COOKIE, value);
     }
+    attach_security_headers(response)
+}
 
-    let check: Result<(), (StatusCode, &'static str)> = {
-        let host = req.headers().get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
-        let host_only = extract_host_only(host);
-        if host.is_empty() || host_only.is_empty() {
-            Err((StatusCode::FORBIDDEN, "Geçersiz veya boş Host başlığı."))
-        } else if path == "/api/capabilities" {
-            // /api/capabilities için yalnızca Host/Origin doğrulaması zorunludur; kimlik doğrulama gerekmez
-            // ancak uzaktan erişim kapalıyken yalnızca yerel Host başlığına izin verilir.
-            if !cfg.enabled && !cfg.bind_lan && !matches!(host_only.as_str(), "127.0.0.1" | "localhost" | "::1") {
-                Err((StatusCode::FORBIDDEN, "DNS rebinding engeli: yalnızca yerel Host başlığına izin verilir."))
-            } else if (cfg.enabled || cfg.bind_lan) && !cfg.is_host_allowed(host) {
-                Err((StatusCode::UNAUTHORIZED, "Host allowlist dışında."))
-            } else {
-                Ok(())
-            }
-        } else if !cfg.enabled && !cfg.bind_lan {
-            // DNS rebinding koruması: uzaktan erişim ve LAN bind kapalıyken Host başlığı yalnızca yerel loopback olabilir.
-            if !matches!(host_only.as_str(), "127.0.0.1" | "localhost" | "::1") {
-                Err((StatusCode::FORBIDDEN, "DNS rebinding engeli: yalnızca yerel Host başlığına izin verilir."))
-            } else {
-                Ok(())
-            }
-        } else if is_valid_internal_recall(&path, &method, &host_only, &req) {
-            Ok(())
-        } else if !cfg.is_host_allowed(host) {
-            Err((StatusCode::UNAUTHORIZED, "Host allowlist dışında."))
-        } else {
-            let api_key = req.headers().get("x-api-key").and_then(|v| v.to_str().ok());
-            let auth = req.headers().get("authorization").and_then(|v| v.to_str().ok());
-            match cfg.authorize(api_key, auth) {
-                Err(msg) => Err((StatusCode::UNAUTHORIZED, msg)),
-                Ok(()) => {
-                    let is_mutating_protected = is_mutating_method
-                        && (path.starts_with("/api/")
-                            || path == "/mcp"
-                            || path.starts_with("/mcp/")
-                            || path.starts_with("/v1/")
-                            || path.starts_with("/lean/v1/"));
-                    if cfg.disable_tools_remote && (is_tool_execution_path(&path) || is_mutating_protected) {
-                        Err((
-                            StatusCode::FORBIDDEN,
-                            "Uzaktan erişimde araç çalıştırma kapalı (disable_tools_remote).",
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                }
-            }
-        }
-    };
-
-    let resp = match check {
-        Ok(()) => next.run(req).await,
-        Err((status, msg)) => {
-            (status, Json(json!({ "ok": false, "error": msg }))).into_response()
-        }
-    };
-    attach_security_headers(resp)
+fn describe(config: &RemoteAuthConfig) -> Value {
+    let active_bind_lan = crate::server::actual_bind_lan();
+    json!({
+        "ok": true,
+        "enabled": config.enabled,
+        "bind_lan": config.bind_lan,
+        "active_bind_lan": active_bind_lan,
+        "restart_required": config.bind_lan != active_bind_lan,
+        "disable_tools_remote": config.disable_tools_remote,
+        "key_count": config.api_keys.len(),
+        "keys": config.list_keys(),
+    })
 }
 
 pub async fn api_remote_config_get() -> Json<Value> {
-    let cfg = global_auth_config().read().unwrap_or_else(|e| e.into_inner());
-    let active_bind_lan = crate::server::actual_bind_lan();
-    Json(json!({
-        "ok": true,
-        "enabled": cfg.enabled,
-        "bind_lan": cfg.bind_lan,
-        "active_bind_lan": active_bind_lan,
-        "restart_required": cfg.bind_lan != active_bind_lan,
-        "disable_tools_remote": cfg.disable_tools_remote,
-        "key_count": cfg.api_keys.len()
-    }))
+    Json(describe(&global_auth_config().read().unwrap_or_else(|e| e.into_inner())))
 }
 
-pub async fn api_remote_config_post(Json(body): Json<Value>) -> Response {
-    static CONFIG_WRITE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    let _write_guard = CONFIG_WRITE_LOCK
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await;
+/// İstenen değişikliği uygular; yeni üretilen anahtarı döner. Erişimi açan istek anahtarsız bırakılmaz.
+fn apply(config: &mut RemoteAuthConfig, body: &Value) -> Result<Option<String>, String> {
+    let wish = |name: &str| body[name].as_bool();
+    let was_open = config.enabled;
+    config.enabled = wish("enabled").unwrap_or(config.enabled);
+    if wish("bind_lan") == Some(true) && !config.bind_lan {
+        // Ağa açılan kapı anahtar ister; ikisi birlikte açılır.
+        config.enabled = true;
+    }
+    config.bind_lan = wish("bind_lan").unwrap_or(config.bind_lan);
+    config.disable_tools_remote = wish("disable_tools_remote").unwrap_or(config.disable_tools_remote);
+    if let Some(key) = body["revoke_key"].as_str()
+        && !config.revoke_api_key(key)
+    {
+        return Err("İptal edilecek anahtar bulunamadı.".into());
+    }
+    let first_key = config.enabled && !was_open && config.api_keys.is_empty();
+    if wish("generate_key") == Some(true) || first_key {
+        return Ok(Some(config.generate_named_key(body["key_name"].as_str().unwrap_or(""))?));
+    }
+    Ok(None)
+}
 
-    let (next_cfg, generated_key) = {
-        let mut candidate = global_auth_config()
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(en) = body.get("enabled").and_then(|v| v.as_bool()) {
-            candidate.enabled = en;
-        }
-        if let Some(lan) = body.get("bind_lan").and_then(|v| v.as_bool()) {
-            candidate.bind_lan = lan;
-        }
-        if let Some(dt) = body.get("disable_tools_remote").and_then(|v| v.as_bool()) {
-            candidate.disable_tools_remote = dt;
-        }
-        let generated_key = if body.get("generate_key").and_then(|v| v.as_bool()) == Some(true) {
-            if candidate.api_keys.len() >= 32 {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({
-                        "ok": false,
-                        "error": "En fazla 32 API anahtarı oluşturulabilir."
-                    })),
-                )
-                    .into_response();
-            }
-            Some(candidate.generate_api_key())
-        } else {
-            None
-        };
-        (candidate, generated_key)
+pub async fn api_remote_config_post(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let mut config = global_auth_config().read().unwrap_or_else(|e| e.into_inner()).clone();
+    let new_key = match apply(&mut config, &body) {
+        Ok(key) => key,
+        Err(error) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": error }))).into_response(),
     };
-
-    let enabled = next_cfg.enabled;
-    let bind_lan = next_cfg.bind_lan;
-    let disable_tools_remote = next_cfg.disable_tools_remote;
-    let key_count = next_cfg.api_keys.len();
-
-    let to_save = next_cfg.clone();
-    let save_res = tokio::task::spawn_blocking(move || save_auth_config(&to_save))
-        .await
-        .unwrap_or_else(|e| Err(format!("auth kayıt görevi başarısız: {e}")));
-
-    let active_bind_lan = crate::server::actual_bind_lan();
-    match save_res {
-        Ok(()) => {
-            *global_auth_config().write().unwrap_or_else(|e| e.into_inner()) = next_cfg;
-            Json(json!({
-                "ok": true,
-                "enabled": enabled,
-                "bind_lan": bind_lan,
-                "active_bind_lan": active_bind_lan,
-                "restart_required": bind_lan != active_bind_lan,
-                "disable_tools_remote": disable_tools_remote,
-                "key_count": key_count,
-                "new_api_key": generated_key,
-                "persisted": true
-            }))
-            .into_response()
+    let path = config_path(&state.paths.data_dir);
+    let saved = tokio::task::spawn_blocking(move || {
+        config.save(&path)?;
+        if !config.enabled {
+            minus_auth::stop_cloudflare_tunnel(&state.supervisor);
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "ok": false,
-                "error": e,
-                "persisted": false
-            })),
-        )
-            .into_response(),
+        Ok::<_, String>(config)
+    });
+    match saved.await.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(config) => {
+            let mut report = describe(&config);
+            report["new_api_key"] = json!(new_key);
+            report["persisted"] = json!(true);
+            *global_auth_config().write().unwrap_or_else(|e| e.into_inner()) = config;
+            Json(report).into_response()
+        }
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": error, "persisted": false }))).into_response(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_host_only, is_allowed_origin_with_port, is_tool_execution_path, parse_auth_config_raw};
+    use super::*;
 
     #[test]
     fn extract_host_only_handles_ipv6_and_case() {
@@ -610,27 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_auth_json_fails_closed() {
-        let cfg = parse_auth_config_raw("{ bozuk json ");
-        assert!(cfg.enabled);
-        assert!(!cfg.bind_lan);
-        assert!(cfg.disable_tools_remote);
-        assert!(cfg.api_keys.is_empty());
-        assert!(is_tool_execution_path("/mcp"));
-        assert!(is_tool_execution_path("/api/monitor"));
-        assert!(is_tool_execution_path("/api/monitor/replay/42"));
-        assert!(is_tool_execution_path("/api/rag/embed/test"));
-        assert!(is_tool_execution_path("/api/library/templates"));
-        assert!(is_tool_execution_path("/api/characters"));
-        assert!(!is_tool_execution_path("/api/ping"));
-        assert!(!is_tool_execution_path("/api/sessions"));
-        #[cfg(not(debug_assertions))]
-        assert!(!super::CSP_POLICY.contains("'unsafe-eval'"));
-    }
-
-    #[test]
     fn origin_and_host_parsers_block_userinfo_backslash_and_junk() {
-        use super::{extract_host_only, is_allowed_origin};
         assert_eq!(extract_host_only("127.0.0.1@evil.com:8765"), "");
         assert_eq!(extract_host_only("localhost\\evil.com"), "");
         assert_eq!(extract_host_only("[::1]junk"), "");
@@ -646,156 +512,158 @@ mod tests {
         assert!(!is_allowed_origin("javascript:alert(1)"));
     }
 
-    #[tokio::test]
-    async fn remote_auth_middleware_returns_403_on_userinfo_origin_and_bad_hosts() {
-        use axum::{routing::get, Router};
+    #[test]
+    fn sensitive_reads_are_tools_and_plain_ones_are_not() {
+        assert!(is_tool_execution_path("/mcp"));
+        assert!(is_tool_execution_path("/api/monitor"));
+        assert!(is_tool_execution_path("/api/monitor/replay/42"));
+        assert!(is_tool_execution_path("/api/rag/embed/test"));
+        assert!(is_tool_execution_path("/api/library/templates"));
+        assert!(is_tool_execution_path("/api/characters"));
+        assert!(!is_tool_execution_path("/api/ping"));
+        assert!(!is_tool_execution_path("/api/sessions"));
+        #[cfg(not(debug_assertions))]
+        assert!(!CSP_POLICY.contains("'unsafe-eval'"));
+    }
 
-        let app = Router::new()
-            .route("/api/sessions", get(|| async { "ok" }))
-            .layer(axum::middleware::from_fn(super::remote_auth_middleware));
+    const HERE: [u8; 4] = [127, 0, 0, 1];
+    const PHONE: [u8; 4] = [192, 168, 1, 50];
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        async fn send_raw(addr: std::net::SocketAddr, req: &str) -> String {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-            s.write_all(req.as_bytes()).await.unwrap();
-            let mut buf = Vec::new();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), s.read_to_end(&mut buf)).await;
-            String::from_utf8_lossy(&buf).into_owned()
+    /// `METHOD yol` isteğinin sonucu: 200 ya da ret kodu.
+    fn ask(config: &RemoteAuthConfig, peer: [u8; 4], request: &str, headers: &[(&str, &str)]) -> u16 {
+        let (method, path) = request.split_once(' ').unwrap();
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            map.append(HeaderName::from_bytes(name.as_bytes()).unwrap(), HeaderValue::from_str(value).unwrap());
         }
+        judge(&method.parse().unwrap(), path, &map, Some(peer.into()), config).map_or_else(|(status, _)| status.as_u16(), |_| 200)
+    }
 
-        // 1. Userinfo (@) içeren Origin -> 403
-        let r1 = send_raw(
-            addr,
-            &format!("GET /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1@evil.com:{}\r\nConnection: close\r\n\r\n", addr.port(), addr.port()),
-        ).await;
-        assert!(r1.starts_with("HTTP/1.1 403"), "userinfo Origin 403 dönmeli: {r1}");
+    fn open(tools: bool) -> (RemoteAuthConfig, String) {
+        let mut config = RemoteAuthConfig { enabled: true, bind_lan: true, disable_tools_remote: !tools, ..Default::default() };
+        let key = config.generate_api_key().unwrap();
+        (config, key)
+    }
 
-        // 2. Userinfo (@) içeren Host -> 403
-        let r2 = send_raw(
-            addr,
-            "GET /api/sessions HTTP/1.1\r\nHost: 127.0.0.1@evil.com\r\nConnection: close\r\n\r\n",
-        ).await;
-        assert!(r2.starts_with("HTTP/1.1 403"), "userinfo Host 403 dönmeli: {r2}");
+    #[test]
+    fn the_network_cannot_pretend_to_be_this_computer() {
+        // Kapalı, yalnızca ağa açık ve açık ayarların hepsinde: Host başlığını saldırgan yazar.
+        let lan_only = RemoteAuthConfig { bind_lan: true, ..Default::default() };
+        for config in [RemoteAuthConfig::default(), lan_only, open(true).0] {
+            for host in ["127.0.0.1:8765", "localhost:8765", "[::1]:8765", "192.168.1.10:8765", "evil.example"] {
+                for request in ["POST /api/shell", "GET /api/sessions", "POST /api/remote/config"] {
+                    let status = ask(&config, PHONE, request, &[("host", host)]);
+                    assert!(matches!(status, 401 | 403), "{host} {request}: {status}");
+                }
+            }
+        }
+    }
 
-        // 3. Boş Host (HTTP/1.0) -> 403
-        let r3 = send_raw(
-            addr,
-            "GET /api/sessions HTTP/1.0\r\n\r\n",
-        ).await;
-        assert!(r3.starts_with("HTTP/1.1 403") || r3.starts_with("HTTP/1.0 403"), "boş Host 403 dönmeli: {r3}");
+    #[test]
+    fn this_computer_is_never_locked_out_but_proxies_and_rebinding_are_remote() {
+        for config in [RemoteAuthConfig::default(), open(false).0, RemoteAuthConfig { enabled: true, ..Default::default() }] {
+            for host in ["127.0.0.1:8765", "localhost:8765", "[::1]:8765"] {
+                assert_eq!(ask(&config, HERE, "POST /api/shell", &[("host", host)]), 200);
+            }
+            assert_ne!(ask(&config, HERE, "GET /api/sessions", &[("host", "evil.example:8765")]), 200, "DNS rebinding");
+            for name in FORWARDED_BY {
+                assert_ne!(ask(&config, HERE, "GET /api/sessions", &[("host", "127.0.0.1:8765"), (name, "1.2.3.4")]), 200, "{name}");
+            }
+            for host in ["", "127.0.0.1@evil.example", "[::1]junk", "127.0.0.1:abc", "127.0.0.1:"] {
+                assert_eq!(ask(&config, HERE, "GET /api/sessions", &[("host", host)]), 403, "{host}");
+            }
+        }
+    }
 
-        // 4. Bozuk IPv6 Host -> 403
-        let r4 = send_raw(
-            addr,
-            "GET /api/sessions HTTP/1.1\r\nHost: [::1]junk\r\nConnection: close\r\n\r\n",
-        ).await;
-        assert!(r4.starts_with("HTTP/1.1 403"), "bozuk IPv6 Host 403 dönmeli: {r4}");
+    #[test]
+    fn a_key_opens_reading_and_tools_only_when_allowed() {
+        let host = ("host", "192.168.1.10:8765");
+        let (reader, key) = open(false);
+        let (worker, worker_key) = open(true);
+        assert_eq!(ask(&reader, PHONE, "GET /api/sessions", &[host, ("x-api-key", &key)]), 200);
+        assert_eq!(ask(&reader, PHONE, "GET /api/sessions", &[host, ("authorization", &format!("Bearer {key}"))]), 200);
+        assert_eq!(ask(&reader, PHONE, "GET /api/sessions", &[host, ("x-api-key", "yanlis")]), 401);
+        for request in ["POST /api/shell", "POST /api/sessions/s1/send", "GET /api/file", "GET /api/remote/config"] {
+            assert_eq!(ask(&reader, PHONE, request, &[host, ("x-api-key", &key)]), 403, "{request}");
+            assert_eq!(ask(&worker, PHONE, request, &[host, ("x-api-key", &worker_key)]), 200, "{request}");
+        }
+        assert_eq!(ask(&worker, PHONE, "POST /api/remote/config", &[host, ("x-api-key", &worker_key)]), 403, "ayar dışarıdan değişmez");
+        // Tünel: bağlantı bu bilgisayardan, ad dışarıdan.
+        let tunnel = [("host", "ab.trycloudflare.com"), ("cf-connecting-ip", "1.2.3.4")];
+        assert_eq!(ask(&reader, HERE, "GET /api/sessions", &tunnel), 401);
+        assert_eq!(ask(&reader, HERE, "GET /api/sessions", &[tunnel[0], tunnel[1], ("x-api-key", &key)]), 200);
+        assert_eq!(ask(&reader, PHONE, "GET /api/capabilities", &[host]), 200);
+    }
 
-        srv.abort();
+    #[test]
+    fn other_pages_cannot_use_the_browser_of_either_side() {
+        let (config, key) = open(true);
+        let local = ("host", "127.0.0.1:8765");
+        // Ağdaki başka bir cihazın sayfası bu bilgisayarın tarayıcısında açılmış.
+        for origin in ["http://192.168.1.77", "https://evil.example", "null", "http://127.0.0.1:1"] {
+            assert_eq!(ask(&config, HERE, "POST /api/shell", &[local, ("origin", origin)]), 403, "{origin}");
+        }
+        assert_eq!(ask(&config, HERE, "POST /api/shell", &[local, ("sec-fetch-site", "cross-site")]), 403);
+        let remote = [("host", "192.168.1.10:8765"), ("x-api-key", key.as_str())];
+        assert_eq!(ask(&config, PHONE, "POST /api/shell", &[remote[0], remote[1], ("origin", "http://192.168.1.10:8765")]), 200);
+        assert_eq!(ask(&config, PHONE, "POST /api/shell", &[remote[0], remote[1], ("origin", "http://192.168.1.77:8765")]), 403);
+    }
+
+    #[test]
+    fn the_cookie_reads_pictures_and_dies_with_the_key() {
+        let (mut config, key) = open(true);
+        let cookie = format!("a=b; {COOKIE}={}", cookie_for(config.find_key(&key).unwrap()).unwrap());
+        let headers = [("host", "192.168.1.10:8765"), ("cookie", cookie.as_str())];
+        assert!(!cookie.contains(&key));
+        assert_eq!(ask(&config, PHONE, "GET /api/local-image", &headers), 200);
+        assert_eq!(ask(&config, PHONE, "POST /api/shell", &headers), 401, "çerez değişiklik yapmaya yetmez");
+        config.disable_tools_remote = true;
+        assert_eq!(ask(&config, PHONE, "GET /api/local-image", &headers), 403);
+        config.disable_tools_remote = false;
+        assert!(config.revoke_api_key(&key));
+        config.generate_api_key().unwrap();
+        assert_eq!(ask(&config, PHONE, "GET /api/local-image", &headers), 401);
+    }
+
+    #[test]
+    fn opening_the_door_always_comes_with_a_key() {
+        // Arayüz iki düğmenin durumunu birlikte gönderir.
+        let mut config = RemoteAuthConfig::default();
+        let key = apply(&mut config, &json!({ "enabled": false, "bind_lan": true, "generate_key": false })).unwrap();
+        assert!(config.enabled && config.bind_lan && key.is_some_and(|k| config.find_key(&k).is_some()));
+        assert_eq!(apply(&mut config, &json!({ "enabled": false, "bind_lan": true })), Ok(None));
+        assert!(!config.enabled, "kapat düğmesi kapatır");
+        assert_eq!(apply(&mut config, &json!({ "enabled": true, "bind_lan": true })), Ok(None), "anahtar varken yenisi üretilmez");
+        let id = config.list_keys()[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(apply(&mut config, &json!({ "revoke_key": id })), Ok(None));
+        assert!(config.api_keys.is_empty() && apply(&mut config, &json!({ "revoke_key": id })).is_err());
+        assert!(apply(&mut config, &json!({ "generate_key": true, "key_name": "Telefon" })).unwrap().is_some());
+        assert_eq!(config.list_keys()[0]["name"], "Telefon");
     }
 
     #[tokio::test]
-    async fn destructive_internal_recall_auth_blocks_sha256_hash_forged_headers_and_allows_loopback_send() {
-        use axum::{routing::post, Router};
-        use std::sync::Arc;
-
-        let mut cfg = minus_auth::RemoteAuthConfig {
-            enabled: true,
-            bind_lan: false,
-            disable_tools_remote: true,
-            ..Default::default()
+    async fn the_real_address_reaches_the_gate() {
+        use axum::{routing::get, Extension, Router};
+        let (config, key) = open(false);
+        let gate = move |req: Request, next: Next| {
+            let verdict = check(&req, &config);
+            admit(req, next, verdict)
         };
-        let raw_key = cfg.generate_api_key().expect("api key üretilmeli");
-        let stored_hash = cfg.api_keys.iter().next().expect("hash kaydedilmeli").clone();
-        assert!(stored_hash.starts_with("sha256:"), "api_keys hash formatında olmalı: {stored_hash}");
-
-        let cfg = Arc::new(cfg);
-        let cfg_mw = cfg.clone();
         let app = Router::new()
-            .route("/api/sessions/{sid}/send", post(|| async { "recall_ok" }))
-            .route("/api/shell", post(|| async { "shell_ok" }))
-            .layer(axum::middleware::from_fn(move |req, next| {
-                let c = cfg_mw.clone();
-                async move { super::remote_auth_middleware_with_cfg(req, next, &c).await }
-            }));
-
+            .route("/api/sessions", get(|Extension(caller): Extension<Caller>| async move { format!("{caller:?}") }))
+            .layer(axum::middleware::from_fn(gate));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        async fn send_raw(addr: std::net::SocketAddr, req: &str) -> String {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-            s.write_all(req.as_bytes()).await.unwrap();
-            let mut buf = Vec::new();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), s.read_to_end(&mut buf)).await;
-            String::from_utf8_lossy(&buf).into_owned()
-        }
-
-        let port = addr.port();
-        let tok = super::internal_recall_token();
-        let hdr = super::INTERNAL_RECALL_HEADER;
-
-        // 1. Eski bozuk davranış: api_keys içindeki sha256:... hash'i Bearer olarak gönderilirse 401 dönmeli
-        let r_hash = send_raw(
-            addr,
-            &format!("POST /api/sessions/s1/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {stored_hash}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-        ).await;
-        assert!(r_hash.starts_with("HTTP/1.1 401"), "sha256 hash Bearer 401 dönmeli: {r_hash}");
-
-        // 2. Ham geçerli API anahtarı bile disable_tools_remote=true iken /send'de 403 dönmeli
-        let r_raw_key = send_raw(
-            addr,
-            &format!("POST /api/sessions/s1/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {raw_key}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-        ).await;
-        assert!(r_raw_key.starts_with("HTTP/1.1 403"), "disable_tools_remote=true iken uzaktan /send 403 dönmeli: {r_raw_key}");
-
-        // 3. Yanlış internal recall belirteci -> 401
-        let r_wrong = send_raw(
-            addr,
-            &format!("POST /api/sessions/s1/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}: yanlis_belirtec\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-        ).await;
-        assert!(r_wrong.starts_with("HTTP/1.1 401"), "yanlış recall token 401 dönmeli: {r_wrong}");
-
-        // 4. Geçerli belirteç ama loopback dışı Host -> 401
-        let r_host = send_raw(
-            addr,
-            &format!("POST /api/sessions/s1/send HTTP/1.1\r\nHost: evil.example.invalid:{port}\r\n{hdr}: {tok}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-        ).await;
-        assert!(r_host.starts_with("HTTP/1.1 401"), "loopback dışı Host 401 dönmeli: {r_host}");
-
-        // 5. Geçerli belirteç ama tarayıcı Origin başlığı var -> 401 veya 403
-        let r_origin = send_raw(
-            addr,
-            &format!("POST /api/sessions/s1/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n{hdr}: {tok}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-        ).await;
-        assert!(
-            r_origin.starts_with("HTTP/1.1 401") || r_origin.starts_with("HTTP/1.1 403"),
-            "Origin başlığı olan recall isteği reddedilmeli: {r_origin}"
-        );
-
-        // 6. Geçerli belirteç ama /api/shell gibi başka uç nokta -> 401
-        let r_shell = send_raw(
-            addr,
-            &format!("POST /api/shell HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}: {tok}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-        ).await;
-        assert!(r_shell.starts_with("HTTP/1.1 401"), "recall belirteci /api/shell için 401 dönmeli: {r_shell}");
-
-        // 7. Geçerli belirteç + loopback Host + Origin yok + POST /api/sessions/s1/send -> 200 OK
-        let r_ok = send_raw(
-            addr,
-            &format!("POST /api/sessions/s1/send HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}: {tok}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-        ).await;
-        assert!(r_ok.starts_with("HTTP/1.1 200") && r_ok.contains("recall_ok"), "geçerli iç recall 200 dönmeli: {r_ok}");
-
-        srv.abort();
+        let base = format!("http://{}/api/sessions", listener.local_addr().unwrap());
+        let server = tokio::spawn(axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).into_future());
+        let client = reqwest::Client::new();
+        assert_eq!(client.get(&base).send().await.unwrap().text().await.unwrap(), "Local");
+        let remote = client.get(&base).header("x-api-key", &key).header("cf-ray", "1").header("x-forwarded-proto", "https").send().await.unwrap();
+        let cookie = remote.headers()["set-cookie"].to_str().unwrap().to_string();
+        assert!(cookie.contains("HttpOnly; SameSite=Strict; Secure") && !cookie.contains(&key), "{cookie}");
+        assert_eq!(remote.text().await.unwrap(), "Remote");
+        let again = client.get(&base).header("cf-ray", "1").header("cookie", cookie.split(';').next().unwrap()).send().await.unwrap();
+        assert_eq!(again.status(), 200);
+        assert_eq!(client.get(&base).header("cf-ray", "1").send().await.unwrap().status(), 401);
+        server.abort();
     }
 }

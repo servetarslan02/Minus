@@ -72,6 +72,7 @@ async fn serve(headless: bool, ready: &Sender<Result<String, StartError>>) -> Re
         .build()
         .map_err(|e| StartError::Failed(format!("HTTP istemcisi oluşturulamadı: {e}")))?;
 
+    crate::v4::auth_mw::load_auth_config(&paths);
     let bind_lan = crate::v4::auth_mw::global_auth_config().read().is_ok_and(|g| g.bind_lan);
     let listener = bind(paths.web_port, bind_lan).await?;
     let addr = listener.local_addr().map_err(|e| StartError::Failed(format!("Dinlenen port okunamadı: {e}")))?;
