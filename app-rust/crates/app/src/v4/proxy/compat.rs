@@ -64,7 +64,7 @@ fn read_document(media: &str, data: &str) -> Option<String> {
         return None;
     }
     let path = std::env::temp_dir().join(format!("{}.pdf", minus_proxy::ApiMonitor::next_id("minus-belge")));
-    let text = std::fs::write(&path, bytes).ok().and_then(|()| minus_rag::extract_pdf_text_basic(&path).ok());
+    let text = std::fs::write(&path, bytes).ok().and_then(|()| minus_rag::extract_document(&path).ok());
     let _ = std::fs::remove_file(&path);
     text.filter(|t| !t.trim().is_empty())
 }
