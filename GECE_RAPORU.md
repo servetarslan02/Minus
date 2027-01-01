@@ -137,6 +137,76 @@ Değişen eski testler: `<think>` bekleyen satır artık `reasoning_content` bek
 ### Çakışma
 `app/src/v4/mod.rs` (3 satır) ve `app/src/main.rs` (1 satır) başka dallarla çakışabilir.
 
+
+## 14. MCP · `sistem-14-mcp` · tamam (gerçek `npx` sunucusuyla ve modelle sınanmadı)
+
+Commit `f909ba7`.
+
+**Karar: istemci sökülüp resmî Rust SDK'sı ([`rmcp`](https://github.com/modelcontextprotocol/rust-sdk)) üzerine baştan kuruldu. Sunucu tarafı düzeltildi, içe aktarıcı ve kayıt defteri yeniden yazıldı.** İzin matrisi, tek araç çağrı yolu ve şema kısaltması sağlamdı, korundu.
+
+### Ne vardı
+| Sorun (`main`'de) | Sonucu |
+|---|---|
+| Bozuk `mcps.json` boş sayılıyor, ilk ekleme ya da silmede üstüne yazılıyordu. Başında BOM olan dosya da "bozuk"tu. | Bütün sunucular kayboluyordu |
+| `env` alanı hiç okunmuyordu. | GitHub, Firecrawl gibi anahtar isteyen sunucular çalışamazdı |
+| `npx` Windows'ta uzantısız aranıyordu, `npx.cmd` bulunmuyordu. | Örnek dosyadaki kayıtların çoğu açılamazdı |
+| HTTP sunucularına oturumsuz, tek satırlık istek atılıyordu. | Bugünkü HTTP MCP sunucularının çoğu reddeder |
+| Aç/kapat düğmesi argüman dizisini ve değişkenleri siliyordu. | Kayıt sessizce bozuluyordu |
+| İçe aktarma `env`, `url`, `headers`, `disabled` alanlarını, hatalı bir kayıtta da kalanları yarıda bırakıyordu. | Claude Desktop ayarı eksik geliyordu |
+| Çağrı boyunca sunucu kilitliydi. | Aynı sunucuya paralel çağrılar sıraya giriyordu |
+| Yavaş araç zaman aşımına uğrayınca sunucu öldürülüyordu; durdurulan iş sunucuya bildirilmiyordu. | Açık sayfa/sahne kayboluyor, iş arkada sürüyordu |
+| Sunucunun kendi isteği yanıtla karışabiliyordu, 4 MB'tan uzun satır atılıyordu, araç listesinin ikinci sayfası okunmuyordu. | Yanlış ya da eksik sonuç |
+| Görseller base64 olarak modele gidiyordu. | Bağlam çöple doluyordu |
+| Tarayıcı, masaüstü ve Sculta köprüleri çöken sunucuyu tanımıyordu (Türkçe hata metni aranan İngilizce sözcüklere uymuyordu). Tarayıcı ayarını kaydetmek de köprüyü yenilemiyordu. | Uygulama yeniden açılana kadar araç ölü kalıyordu |
+| `${DEĞİŞKEN}` çözümü yazılmıştı ama hiçbir yerden çağrılmıyordu. | Özellik sahteydi |
+| Bizim sunucu, istemci ne isterse istesin `2026-07-28` diyordu; o sürümde `initialize` yok. Olmayan not "boş not" dönüyordu. Boşluklu ve Türkçe adlı notların adresi geçersizdi. | Eski istemciler bağlanamaz, model yok notu var sanırdı |
+| Salt okunur beyanı okunmuyordu. | HTTP ucundan hiçbir MCP aracı çağrılamıyordu |
+
+### Karşılaştırma
+| | Önde gelen | Bizimki şimdi | Kalan eksik |
+|---|---|---|---|
+| Taşıma | Claude Code, [Codex](https://github.com/openai/codex) (Apache-2.0, o da `rmcp` kullanıyor): stdio ve Streamable HTTP | İkisi de var; `initialize` ile `server/discover` yöntemleri | 2024'ün eski "HTTP+SSE" taşıması yok (`rmcp` 3 bıraktı) |
+| Kimlik | OAuth ile tarayıcıdan giriş | Anahtar: `headers` ve `env`, `${AD}` ile | **OAuth girişi yok** |
+| Havuz | Sunucu başına tek oturum | 16 sunucu, paralel çağrı, 10 dakika boşta kalan kapanır, çökeni sonraki çağrıda yenilenir | |
+| İptal | `notifications/cancelled` | Var | |
+| İçerik | Metin, görsel, gömülü belge, `structuredContent` | Hepsi | Sunucunun kullanıcıya soru sorması (elicitation) sunulmuyor |
+
+Yeni paket: `rmcp` 3.17.1 (Apache-2.0, 28.12.2026). Bu paketin 2026'da yayımlanan açıkları 1.4.0, 2.0.0 ve 2.1.0'da kapatılmış ([liste](https://advisories.gitlab.com/pkg/cargo/rmcp/)); ikisinin (GHSA-c9xm-49cp-xcr9, CVE-2026-63128) kapandığı sürümü doğrulayamadım. İlki OAuth, ikincisi sunucu taşıması; ikisini de derlemeye almıyoruz. HTTP istemcimiz ayrıca yönlendirme izlemez. Yanında gelenler: `futures`, `jiff`, `sse-stream`, `tokio-stream`, `tracing-attributes`, `unicode-general-category` (MIT, Apache-2.0 ya da Unlicense).
+
+### Ölçüm (aynı makine, aynı sahte sunucu, Wine, sürüm derlemesi, ikişer koşu)
+| | `main` | dal |
+|---|---|---|
+| Aynı sunucuya 6 eşzamanlı 500 ms'lik çağrı | 3,02 sn | **0,51 sn** |
+| İlk çağrı (süreç açılışı dahil) | 119–121 ms | 111–117 ms |
+| Isınmış tek çağrı | **0,57 ms** | 0,69 ms |
+
+Tek çağrı 0,12 ms yavaşladı (iki iş parçacığı arası geçiş); aracın kendi süresi yanında fark edilmez. Başka istemciyle yan yana ölçüm yapılmadı.
+
+### Ne değişti
+- `tools/src/mcp_client.rs`: yeni istemci ve havuz. `npx` gibi adlar `PATHEXT` ile bulunuyor; sunucuya izinli değişkenler ve kayıttaki `env` gidiyor. Hata alan çağrı hiçbir zaman kendiliğinden yinelenmiyor.
+- `app/src/server/mcp_call.rs`: `env`/`headers` için `${AD}` çözümü; tanımsız değişken adıyla söyleniyor. HTTP adresi denetlenip o IP'ye sabitleniyor. Salt okunur beyanı izin matrisine bağlandı.
+- `app/src/server/config_api.rs`: bozuk dosyada ekleme ve silme 409 döner, dosyaya dokunulmaz. `{"mcpServers": {...}}` biçimi de açılır ve o biçimde kaydedilir. Anahtar değerleri arayüze maskeli gider.
+- `app/src/server/agent_mcp_bridge.rs`: üç köprü ortak havuza taşındı, üç ayrı istemci kopyası silindi.
+- `mcp-server/src/server.rs`, `stdio.rs`, `importer.rs`, `registry.rs`: sürüm pazarlığı, doğru hata yanıtları, kayıp alanlar. `mcp_servers.db`'ye üç sütun eklendi; eski tablo satırları korunarak açılıyor (testi var).
+
+Araç şeması ve sistem metni değişmedi. Değişen eski test: `initialize` artık istemcinin istediği sürümü döndürdüğü için beklenen sürüm değişti. SDK'nın üstlendiği iç ayrıntıların testleri (satır okuyucu kanalı gibi) silindi, davranış testleri yeni istemciye taşındı.
+
+### Test
+585 geçti, 19 kaldı. `main`'de kalan `client_rejects_hung_server…` artık geçiyor, çünkü sahte sunucu PowerShell yerine testin kendisi; yeni kalan yok. Clippy temiz. Yeni testlerden altısı eski kodda da koşuldu ve kaldı; istemci testleri yeni arayüzü kullandığı için eski kodda derlenmez.
+
+### Windows'ta denenecek
+1. Yerel `mcps.json` dosyanla aç: bütün sunucular listede mi? Birini kapatıp aç, dosyada `args` ve `env` aynı kalmalı.
+2. `context7` gibi bir `npx` sunucusunu aç, modele bir araç çağrısı yaptır.
+3. Anahtar isteyen bir sunucu: `"env": {"GITHUB_TOKEN": "${GITHUB_TOKEN}"}`.
+4. Modele tarayıcıda iki sayfa gezdir, sonra Görev Yöneticisi'nden `node.exe`'yi kapat: sonraki çağrı kendiliğinden toparlanmalı.
+5. Claude Desktop'a `Minus.exe mcp-stdio` ekle, notları okut.
+
+### Kararın gerekenler
+- OAuth ile giriş isteyen sunucular (Linear, Notion, Sentry'nin barındırdıkları) için ayrı bir iş gerekir. `rmcp` bunu destekliyor, arayüzde bir giriş ekranı ister.
+- `core`, `memory`, `notes`, `web`, `unity`, `terminator` adlarıyla yeni sunucu eklenemiyor, çünkü Minus'un kendi araçlarıyla çakışıp hiç çağrılamıyordu. İçe aktarılan `memory`, `memory-mcp` adını alır.
+
+### Çakışabilecek dosyalar
+`Cargo.lock`, `app/src/server/mod.rs` (bir satır), `tools_dispatch.rs` (bir satır), `agent_mcp_bridge.rs`.
 ## Ek: `main`'de zaten kalan 20 test
 
 | Neden | Testler |
