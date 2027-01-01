@@ -260,6 +260,12 @@ fn persist_job_status(path: &Path, v: &mut Value, status: &str, status_raw: &str
     if status.is_empty() || status == "UNKNOWN" {
         return;
     }
+    // Kaggle'a sorulurken (25 sn sürebilir) iş indirilip silinmiş ya da değişmiş olabilir: güncel kayda yazılır.
+    let Some(current) = read_job(path) else { return };
+    if current.get("kimlik") != v.get("kimlik") || current.get("zaman") != v.get("zaman") {
+        return;
+    }
+    *v = current;
     if let Some(obj) = v.as_object_mut() {
         obj.insert("last_status".to_string(), json!(status));
         if !status_raw.is_empty() {
@@ -268,6 +274,10 @@ fn persist_job_status(path: &Path, v: &mut Value, status: &str, status_raw: &str
         obj.insert("last_checked_at".to_string(), json!(now_unix_secs()));
         save_job(path, v);
     }
+}
+
+fn read_job(path: &Path) -> Option<Value> {
+    fs::read_to_string(path).ok().and_then(|raw| serde_json::from_str(&raw).ok())
 }
 
 fn save_job(path: &Path, job: &Value) -> bool {
@@ -606,158 +616,27 @@ fn mark_job_notified(path: &Path, v: &mut Value) -> bool {
     false
 }
 
-#[cfg(test)]
-fn collect_kaggle_startup_notifications_with<FStatus, FDownload>(
-    pending_dir: &Path,
-    session_db: &Path,
-    now_secs: f64,
-    check_status: FStatus,
-    run_download: FDownload,
-) -> Vec<(String, String)>
-where
-    FStatus: FnMut(&str) -> String,
-    FDownload: FnMut(&str) -> (bool, String),
-{
-    let empty = std::collections::HashSet::new();
-    collect_kaggle_startup_notifications_filtered(
-        pending_dir,
-        session_db,
-        now_secs,
-        &empty,
-        check_status,
-        run_download,
-    )
+/// Bir sohbete gidecek tek bildirim ve anlattığı işler.
+struct KaggleNotification {
+    session_id: String,
+    message: String,
+    /// `(kayıt, iletilince silinsin mi)`; indirilemeyen işin kaydı arayüzden indirilebilsin diye kalır.
+    jobs: Vec<(PathBuf, bool)>,
 }
 
-#[cfg(test)]
-fn collect_kaggle_startup_notifications_filtered<FStatus, FDownload>(
-    pending_dir: &Path,
-    session_db: &Path,
-    now_secs: f64,
-    busy_sessions: &std::collections::HashSet<String>,
-    mut check_status: FStatus,
-    mut run_download: FDownload,
-) -> Vec<(String, String)>
-where
-    FStatus: FnMut(&str) -> String,
-    FDownload: FnMut(&str) -> (bool, String),
-{
-    let mut by_session: std::collections::BTreeMap<String, Vec<String>> =
-        std::collections::BTreeMap::new();
-    let Ok(entries) = fs::read_dir(pending_dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
-        .collect();
-    files.sort();
-    for path in files {
-        let kind = normalize_kaggle_kind(
-            path.file_stem().and_then(|s| s.to_str()).unwrap_or(""),
-        );
-        if !ALLOWED_KAGGLE_KINDS.contains(&kind.as_str()) {
-            continue;
-        }
-        let Some(_kind_guard) = KaggleKindGuard::try_acquire_path(&path) else {
-            continue;
-        };
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(mut v) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        // Tek seferlik bildirim koruması
-        if v.get("notified_at").and_then(|x| x.as_f64()).unwrap_or(0.0) > 0.0 {
-            continue;
-        }
-        let kimlik = v
-            .get("kimlik")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
-        let hedef = v
-            .get("hedef")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
-        let zaman = v.get("zaman").and_then(|x| x.as_f64()).unwrap_or(0.0);
-        if kimlik.is_empty() {
-            continue;
-        }
-        let status = check_status(&kimlik);
-        if status != "UNKNOWN" {
-            persist_job_status(&path, &mut v, &status, "");
-        }
-        if !is_finished_status(&status) {
-            // 48 saati geçmiş ölü kayıtları sessizce temizle (sohbete bildirim atma)
-            if should_auto_prune_kaggle_job(zaman, now_secs, &status) {
-                let _ = fs::remove_file(&path);
+/// Bildirimin akıbetini kayda işler: ulaştıysa iş biter, ulaşmadıysa bir sonraki turda yeniden denenir.
+fn settle_kaggle_notification(note: &KaggleNotification, delivered: bool) {
+    for (path, remove) in &note.jobs {
+        if !delivered {
+            if let Some(mut v) = read_job(path)
+                && v.as_object_mut().is_some_and(|o| o.remove("notified_at").is_some())
+            {
+                save_job(path, &v);
             }
-            continue;
-        }
-        // 24 saati geçmiş eski bitmiş işleri sessizce temizle (eski sohbetleri uyandırma)
-        if should_auto_prune_kaggle_job(zaman, now_secs, &status) {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
-
-        let sid_opt =
-            resolve_kaggle_session_id(&v).filter(|sid| session_exists_in_db(session_db, sid));
-
-        // Oturum şu an aktif akıştaysa bildirimi kaybetmemek için bir sonraki döngüye bırak
-        if let Some(ref sid) = sid_opt
-            && busy_sessions.contains(sid)
-        {
-            continue;
-        }
-
-        if status == "COMPLETE" {
-            let (dl_ok, dl_tail) = run_download(&kind);
-            // Tek seferlik garanti: dosya silinemedi veya damgalanamadıysa asla bildirim kuyruğuna ekleme
-            let persisted_once = if dl_ok {
-                fs::remove_file(&path).is_ok() || mark_job_notified(&path, &mut v)
-            } else {
-                mark_job_notified(&path, &mut v)
-            };
-            if persisted_once
-                && let Some(sid) = sid_opt {
-                    let msg = if dl_ok {
-                        format!(
-                            "[Kaggle GPU İşi Tamamlandı] tür={kind}, kimlik={kimlik}, hedef={hedef}\nÇıktı açılışta otomatik olarak hedef klasöre indirildi:\n{dl_tail}"
-                        )
-                    } else {
-                        format!(
-                            "[Kaggle GPU İşi Tamamlandı] tür={kind}, kimlik={kimlik}, hedef={hedef}\nİş Kaggle'da COMPLETE oldu ancak açılıştaki otomatik indirme tamamlanamadı:\n{dl_tail}"
-                        )
-                    };
-                    by_session.entry(sid).or_default().push(msg);
-                }
-        } else {
-            // ERROR veya CANCELLED: kaydı sil (veya damgala), sohbete tek seferlik bilgi ver
-            let persisted_once = fs::remove_file(&path).is_ok() || mark_job_notified(&path, &mut v);
-            if persisted_once
-                && let Some(sid) = sid_opt {
-                    let msg = format!(
-                        "[Kaggle GPU İşi Sonlandı] tür={kind}, kimlik={kimlik}, durum={status}"
-                    );
-                    by_session.entry(sid).or_default().push(msg);
-                }
+        } else if *remove {
+            let _ = fs::remove_file(path);
         }
     }
-
-    by_session
-        .into_iter()
-        .map(|(sid, parts)| {
-            let combined = format!(
-                "{}\n\nKullanıcıya yukarıdaki Kaggle GPU iş(ler)inin sonucunu kısaca bildir.",
-                parts.join("\n\n")
-            );
-            (sid, combined)
-        })
-        .collect()
 }
 
 fn collect_kaggle_startup_notifications_with_paths<FStatus, FDownload>(
@@ -767,7 +646,7 @@ fn collect_kaggle_startup_notifications_with_paths<FStatus, FDownload>(
     busy_sessions: &std::collections::HashSet<String>,
     mut check_status: FStatus,
     mut run_download: FDownload,
-) -> Vec<(String, String, Vec<PathBuf>)>
+) -> Vec<KaggleNotification>
 where
     FStatus: FnMut(&str) -> String,
     FDownload: FnMut(&str) -> (bool, String),
@@ -782,7 +661,7 @@ where
         .collect();
     files.sort();
 
-    let mut by_session: BTreeMap<String, (Vec<String>, Vec<PathBuf>)> = BTreeMap::new();
+    let mut by_session: BTreeMap<String, Vec<(String, PathBuf, bool)>> = BTreeMap::new();
     for path in files {
         let kind = normalize_kaggle_kind(
             path.file_stem().and_then(|s| s.to_str()).unwrap_or(""),
@@ -790,10 +669,11 @@ where
         if !ALLOWED_KAGGLE_KINDS.contains(&kind.as_str()) {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
+        // Arayüzden aynı iş indiriliyorsa ikinci indirme başlamaz.
+        let Some(_guard) = KaggleKindGuard::try_acquire_path(&path) else {
             continue;
         };
-        let Ok(mut v) = serde_json::from_str::<Value>(&raw) else {
+        let Some(mut v) = read_job(&path) else {
             continue;
         };
         if v.get("notified_at").and_then(|x| x.as_f64()).is_some() {
@@ -834,46 +714,52 @@ where
         {
             continue;
         }
-        if status == "COMPLETE" {
-            let (dl_ok, dl_tail) = run_download(&kind);
-            if mark_job_notified(&path, &mut v)
-                && let Some(sid) = sid_opt
-            {
-                let msg = if dl_ok {
-                    format!(
-                        "[Kaggle GPU İşi Tamamlandı] tür={kind}, kimlik={kimlik}, hedef={hedef}\nÇıktı açılışta otomatik olarak hedef klasöre indirildi:\n{dl_tail}"
-                    )
-                } else {
-                    format!(
-                        "[Kaggle GPU İşi Tamamlandı] tür={kind}, kimlik={kimlik}, hedef={hedef}\nİş Kaggle'da COMPLETE oldu ancak açılıştaki otomatik indirme tamamlanamadı:\n{dl_tail}"
-                    )
-                };
-                let entry = by_session.entry(sid).or_default();
-                entry.0.push(msg);
-                if dl_ok {
-                    entry.1.push(path);
+        let (message, remove) = if status == "COMPLETE" {
+            // Önceki turda indi ama bildirim iletilemediyse yeniden indirilmez.
+            let earlier = v.get("indirme_ozeti").and_then(|x| x.as_str()).map(str::to_string);
+            let (dl_ok, dl_tail) = match earlier {
+                Some(tail) => (true, tail),
+                None => run_download(&kind),
+            };
+            if dl_ok {
+                // `uret.py` inen işin kaydını siler; bildirim ulaşana kadar kayıt burada yaşar.
+                v["indirme_ozeti"] = json!(dl_tail);
+                (format!(
+                    "[Kaggle GPU İşi Tamamlandı] tür={kind}, kimlik={kimlik}, hedef={hedef}\nÇıktı açılışta otomatik olarak hedef klasöre indirildi:\n{dl_tail}"
+                ), true)
+            } else {
+                (format!(
+                    "[Kaggle GPU İşi Tamamlandı] tür={kind}, kimlik={kimlik}, hedef={hedef}\nİş Kaggle'da COMPLETE oldu ancak açılıştaki otomatik indirme tamamlanamadı:\n{dl_tail}"
+                ), false)
+            }
+        } else {
+            (format!("[Kaggle GPU İşi Sonlandı] tür={kind}, kimlik={kimlik}, durum={status}"), true)
+        };
+        match sid_opt {
+            Some(sid) => {
+                if mark_job_notified(&path, &mut v) {
+                    by_session.entry(sid).or_default().push((message, path, remove));
                 }
             }
-        } else if mark_job_notified(&path, &mut v)
-            && let Some(sid) = sid_opt
-        {
-            let msg = format!(
-                "[Kaggle GPU İşi Sonlandı] tür={kind}, kimlik={kimlik}, durum={status}"
-            );
-            let entry = by_session.entry(sid).or_default();
-            entry.0.push(msg);
-            entry.1.push(path);
+            // Haber verilecek sohbet yok: biten işin kaydı silinir, inemeyen iş arayüzde bekler.
+            None if remove => {
+                let _ = fs::remove_file(&path);
+            }
+            None => {
+                mark_job_notified(&path, &mut v);
+            }
         }
     }
 
     by_session
         .into_iter()
-        .map(|(sid, (parts, paths))| {
-            let combined = format!(
+        .map(|(session_id, jobs)| KaggleNotification {
+            session_id,
+            message: format!(
                 "{}\n\nKullanıcıya yukarıdaki Kaggle GPU iş(ler)inin sonucunu kısaca bildir.",
-                parts.join("\n\n")
-            );
-            (sid, combined, paths)
+                jobs.iter().map(|(message, ..)| message.as_str()).collect::<Vec<_>>().join("\n\n")
+            ),
+            jobs: jobs.into_iter().map(|(_, path, remove)| (path, remove)).collect(),
         })
         .collect()
 }
@@ -934,7 +820,7 @@ where
         })
         .collect();
     let session_db = state.paths.session_db.clone();
-    let notifications: Vec<(String, String, Vec<PathBuf>)> = tokio::task::spawn_blocking(move || {
+    let notifications: Vec<KaggleNotification> = tokio::task::spawn_blocking(move || {
         let now_secs = now_unix_secs();
         collect_kaggle_startup_notifications_with_paths(
             &pending_dir,
@@ -960,44 +846,35 @@ where
     };
     let port = actual_web_port().unwrap_or(state.paths.web_port);
     let mut sent = 0usize;
-    for (sid, msg, paths_to_delete) in notifications {
+    for note in notifications {
+        let sid = &note.session_id;
         let is_streaming_now = state
             .active_streams
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&sid)
+            .get(sid)
             .map(|j| j.inner.lock().map(|g| !g.done).unwrap_or(false))
             .unwrap_or(false);
-        if is_streaming_now {
-            continue;
-        }
-        let url = format!(
-            "http://127.0.0.1:{}/api/sessions/{}/send",
-            port, sid
-        );
-        let payload = json!({
-            "content": msg,
-            "web_enabled": false,
-            "reasoning_effort": "low"
-        });
-        let mut req = state.http.post(&url).json(&payload);
-        if let Some(ref tok) = auth_token {
-            req = req.bearer_auth(tok);
-        }
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => {
-                sent += 1;
-                for p in paths_to_delete {
-                    let _ = fs::remove_file(p);
-                }
+        let mut delivered = false;
+        if !is_streaming_now {
+            let url = format!("http://127.0.0.1:{port}/api/sessions/{sid}/send");
+            let payload = json!({
+                "content": note.message,
+                "web_enabled": false,
+                "reasoning_effort": "low"
+            });
+            let mut req = state.http.post(&url).json(&payload);
+            if let Some(ref tok) = auth_token {
+                req = req.bearer_auth(tok);
             }
-            Ok(resp) => {
-                eprintln!("[minus] kaggle bildirim HTTP {} ({sid})", resp.status());
-            }
-            Err(e) => {
-                eprintln!("[minus] kaggle bildirim hatası ({sid}): {e}");
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => delivered = true,
+                Ok(resp) => eprintln!("[minus] kaggle bildirim HTTP {} ({sid})", resp.status()),
+                Err(e) => eprintln!("[minus] kaggle bildirim hatası ({sid}): {e}"),
             }
         }
+        sent += usize::from(delivered);
+        let _ = tokio::task::spawn_blocking(move || settle_kaggle_notification(&note, delivered)).await;
     }
     sent
 }
@@ -1090,6 +967,66 @@ pub(super) fn spawn_kaggle_startup_notifier(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bildirimleri toplar ve hepsini ulaşmış sayar.
+    fn collect_delivered(
+        pending: &Path,
+        db: &Path,
+        now: f64,
+        busy: &std::collections::HashSet<String>,
+        status: impl FnMut(&str) -> String,
+        download: impl FnMut(&str) -> (bool, String),
+    ) -> Vec<(String, String)> {
+        let notes = collect_kaggle_startup_notifications_with_paths(pending, db, now, busy, status, download);
+        notes.iter().for_each(|n| settle_kaggle_notification(n, true));
+        notes.into_iter().map(|n| (n.session_id, n.message)).collect()
+    }
+
+    #[test]
+    fn an_undelivered_result_is_sent_again_without_a_second_download() {
+        let tmp = std::env::temp_dir().join(format!("minus_kaggle_ulasmadi_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let pending = tmp.join("uretim-bekleyen");
+        fs::create_dir_all(&pending).unwrap();
+        let db = make_test_session_db(&tmp, &["s"]);
+        let now = now_unix_secs();
+        let job = pending.join("gorsel.json");
+        let record = json!({ "kimlik": "test/minus-gorsel", "hedef": "h", "zaman": now - 60.0, "session_id": "s" });
+        fs::write(&job, record.to_string()).unwrap();
+        let busy = std::collections::HashSet::new();
+        let mut downloads = 0;
+        // `uret.py` gibi: inince kaydı siler.
+        let mut download = |_: &str| {
+            downloads += 1;
+            fs::remove_file(&job).unwrap();
+            (true, "indi: goblin.png".to_string())
+        };
+        let complete = |_: &str| "COMPLETE".to_string();
+
+        // Arayüzden indirilirken karışılmaz.
+        {
+            let _ui = KaggleKindGuard::try_acquire_path(&job).unwrap();
+            assert!(collect_kaggle_startup_notifications_with_paths(&pending, &db, now, &busy, complete, &mut download).is_empty());
+        }
+        let first = collect_kaggle_startup_notifications_with_paths(&pending, &db, now, &busy, complete, &mut download);
+        assert_eq!(first.len(), 1);
+        assert!(collect_kaggle_startup_notifications_with_paths(&pending, &db, now, &busy, complete, &mut download).is_empty(), "gönderim sürerken ikinci kez toplanmaz");
+        settle_kaggle_notification(&first[0], false);
+        let second = collect_kaggle_startup_notifications_with_paths(&pending, &db, now + 60.0, &busy, complete, &mut download);
+        assert!(second.len() == 1 && second[0].message.contains("goblin.png"), "ulaşmayan bildirim yeniden gönderilir");
+        settle_kaggle_notification(&second[0], true);
+        assert_eq!(downloads, 1);
+        assert!(!job.exists());
+
+        // Durum sorgusu sürerken silinen ya da yerine yenisi gelen kayda eski durum yazılmaz.
+        let mut stale = record.clone();
+        persist_job_status(&job, &mut stale, "RUNNING", "");
+        assert!(!job.exists(), "inen iş bekleyenler listesine geri dönmez");
+        fs::write(&job, json!({ "kimlik": "test/minus-gorsel", "zaman": now }).to_string()).unwrap();
+        persist_job_status(&job, &mut stale, "COMPLETE", "");
+        assert!(read_job(&job).unwrap().get("last_status").is_none(), "yeni iş bitmiş sayılmaz");
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     fn make_test_session_db(dir: &Path, session_ids: &[&str]) -> PathBuf {
         let db_path = dir.join("sessions.db");
@@ -1265,7 +1202,8 @@ mod tests {
         };
 
         // Pass 1: First startup
-        let msgs1 = collect_kaggle_startup_notifications_with(&pending, &db, now, status_fn, dl_fn);
+        let idle = std::collections::HashSet::new();
+        let msgs1 = collect_delivered(&pending, &db, now, &idle, status_fn, dl_fn);
         assert_eq!(msgs1.len(), 2, "Only sess-a (merged) and sess-b should be notified: {msgs1:?}");
         assert_eq!(msgs1[0].0, "sess-a");
         assert!(msgs1[0].1.contains("tür=gorsel") && msgs1[0].1.contains("tür=muzik"));
@@ -1285,7 +1223,7 @@ mod tests {
         assert!(vid_v.get("notified_at").and_then(|x| x.as_f64()).unwrap_or(0.0) > 0.0);
 
         // Pass 2: Second startup (restart) -> MUST produce ZERO notifications (strictly one-time!)
-        let msgs2 = collect_kaggle_startup_notifications_with(&pending, &db, now + 60.0, status_fn, dl_fn);
+        let msgs2 = collect_delivered(&pending, &db, now + 60.0, &idle, status_fn, dl_fn);
         assert!(msgs2.is_empty(), "Second startup must never re-notify: {msgs2:?}");
     }
 
@@ -1350,7 +1288,7 @@ mod tests {
         let mut busy = std::collections::HashSet::new();
         busy.insert("sess-live".to_string());
 
-        let msgs1 = collect_kaggle_startup_notifications_filtered(
+        let msgs1 = collect_delivered(
             &pending,
             &db,
             now,
@@ -1362,7 +1300,7 @@ mod tests {
         assert!(pending.join("gorsel.json").exists(), "Job file must NOT be deleted while session is busy");
 
         busy.clear();
-        let msgs2 = collect_kaggle_startup_notifications_filtered(
+        let msgs2 = collect_delivered(
             &pending,
             &db,
             now + 60.0,
