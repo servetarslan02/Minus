@@ -229,8 +229,13 @@ pub fn run_core_eval_suite() -> EvalReport {
     });
     let anth = minus_agent::cloud::openai_to_anthropic_payload(&sample_openai_req);
     let anth_msgs = anth.get("messages").and_then(|v| v.as_array());
-    let anth_budget = anth.pointer("/thinking/budget_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-    let anth_max = anth.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    // Düşünme bütçesi kullanıcı turunda istenir; araç turunda istenirse Anthropic, geri gönderilmeyen düşünme bölümü
+    // yüzünden isteği reddeder.
+    let mut first_turn = sample_openai_req.clone();
+    first_turn["messages"].as_array_mut().into_iter().for_each(|m| m.truncate(2));
+    let first_turn = minus_agent::cloud::openai_to_anthropic_payload(&first_turn);
+    let anth_budget = first_turn.pointer("/thinking/budget_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let anth_max = first_turn.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
     let merged_tool_results = anth_msgs
         .and_then(|m| m.get(2))
         .and_then(|v| v.get("content"))

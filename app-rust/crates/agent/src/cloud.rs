@@ -106,7 +106,7 @@ pub fn default_model_for(provider: &str) -> &'static str {
     match provider.trim().to_ascii_lowercase().as_str() {
         "gemini" => "gemini-3.5-flash-lite",
         "openai" => "gpt-4o",
-        "anthropic" => "claude-sonnet-4-20250514",
+        "anthropic" => "claude-sonnet-5-6",
         "cloudflare" => "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
         _ => "gpt-4o-mini",
     }
@@ -123,7 +123,8 @@ impl CloudProviderConfig {
 
     pub fn resolved_model(&self) -> String {
         let m = self.model.trim();
-        if m.is_empty() {
+        // Eski sürümlerin hazır ayarı olan bu model kapatıldı; ayar dosyasında kaldıysa her istek 404 alır.
+        if m.is_empty() || m == "claude-sonnet-4-20250514" {
             default_model_for(&self.provider).to_string()
         } else {
             m.to_string()
@@ -380,11 +381,13 @@ pub fn load_cloud_providers_raw_strict(data_dir: &Path) -> Result<Vec<CloudProvi
             Ok(v) if !v.is_empty() => v,
             Ok(_) => seed_defaults(),
             Err(e) => {
-                let backup = p.with_file_name(format!(
-                    "cloud-providers.json.corrupt.{}",
-                    minus_core::now_ms()
-                ));
-                let _ = fs::copy(&p, &backup);
+                // Dosya her durum sorgusunda okunur: aynı bozuk içerik tek yedek bırakır.
+                let mut hash = std::hash::DefaultHasher::new();
+                std::hash::Hash::hash(&raw, &mut hash);
+                let backup = p.with_file_name(format!("cloud-providers.json.corrupt.{:016x}", std::hash::Hasher::finish(&hash)));
+                if !backup.exists() {
+                    let _ = fs::copy(&p, &backup);
+                }
                 return Err(format!(
                     "cloud-providers.json bozuk ({e}); veri kaybını önlemek için yazma durduruldu (yedek: {}).",
                     backup.display()
@@ -584,6 +587,17 @@ pub fn deactivate_all_cloud_providers(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// OpenAI'nin düşünen modelleri (o serisi, GPT-5 ve sonrası) `max_tokens` ile örnekleme ayarlarını reddeder.
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let generation = |rest: &str| rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().ok();
+    model.strip_prefix("gpt-").and_then(generation).is_some_and(|n| n >= 5) || model.strip_prefix('o').and_then(generation).is_some()
+}
+
+/// Sabit düşünme bütçesi isteyen eski Claude modelleri. Yenileri bütçeyi reddeder, yalnızca efor alır.
+fn claude_takes_thinking_budget(model: &str) -> bool {
+    ["claude-3", "-4-0", "-4-1", "-4-5", "-4-2025"].iter().any(|old| model.contains(old))
+}
+
 /// Bulut OpenAI uyumlu uçlar için yerel llama.cpp alanlarını (`cache_prompt`, `chat_template_kwargs`) temizler,
 /// destekleyen modellerde `reasoning_effort` aktarır ve Gemini 3.x için eksik `thought_signature` alanlarını tamamlar.
 pub fn sanitize_openai_cloud_payload(payload: &Value, provider: &str) -> Value {
@@ -604,6 +618,19 @@ pub fn sanitize_openai_cloud_payload(payload: &Value, provider: &str) -> Value {
     if let Some(obj) = out.as_object_mut() {
         obj.remove("cache_prompt");
         obj.remove("chat_template_kwargs");
+        if obj.get("tools").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+            obj.remove("tools");
+            obj.remove("tool_choice");
+        }
+        let openai_reasoning = provider.eq_ignore_ascii_case("openai") && is_openai_reasoning_model(&model_low);
+        if openai_reasoning {
+            if let Some(limit) = obj.remove("max_tokens") {
+                obj.insert("max_completion_tokens".into(), limit);
+            }
+            for key in ["temperature", "top_p", "presence_penalty", "frequency_penalty"] {
+                obj.remove(key);
+            }
+        }
         let is_streaming = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
         let supports_stream_options = is_streaming
             && !provider.eq_ignore_ascii_case("gemini")
@@ -620,16 +647,8 @@ pub fn sanitize_openai_cloud_payload(payload: &Value, provider: &str) -> Value {
             "xhigh" => Some("high"),
             _ => None,
         };
-        if let Some(eff) = mapped_effort {
-            let supports_effort = provider.eq_ignore_ascii_case("gemini")
-                || (provider.eq_ignore_ascii_case("openai")
-                    && (model_low.starts_with("o1")
-                        || model_low.starts_with("o3")
-                        || model_low.starts_with("o4")
-                        || model_low.starts_with("gpt-5")));
-            if supports_effort {
-                obj.insert("reasoning_effort".to_string(), json!(eff));
-            }
+        if let Some(eff) = mapped_effort.filter(|_| provider.eq_ignore_ascii_case("gemini") || openai_reasoning) {
+            obj.insert("reasoning_effort".to_string(), json!(eff));
         }
         if provider.eq_ignore_ascii_case("gemini")
             && let Some(msgs) = obj.get_mut("messages").and_then(|v| v.as_array_mut()) {
@@ -655,12 +674,15 @@ pub fn sanitize_openai_cloud_payload(payload: &Value, provider: &str) -> Value {
     out
 }
 
+/// Anthropic boş ya da yalnızca boşluktan oluşan metni reddeder.
+const EMPTY_TEXT: &str = "…";
+
 /// OpenAI Chat Completions isteğini Anthropic `/v1/messages` biçimine dönüştürür.
 pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
     let model = payload
         .get("model")
         .and_then(|v| v.as_str())
-        .unwrap_or("claude-sonnet-4-20250514");
+        .unwrap_or_else(|| default_model_for("anthropic"));
     let stream = payload.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let effort = payload
         .pointer("/chat_template_kwargs/reasoning_effort")
@@ -669,7 +691,12 @@ pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let uses_budget = claude_takes_thinking_budget(model);
+    // Bütçeli modeller düşünme bölümünü araç sonucuyla birlikte geri ister. Geçmişte saklanmadığı için araç turları
+    // düşünmeden sürer; aksi halde ilk araçtan sonraki istek 400 alır.
+    let in_tool_loop = payload.pointer("/messages").and_then(Value::as_array).and_then(|m| m.last()).is_some_and(|m| m["role"] == "tool");
     let thinking_budget: Option<u64> = match effort.as_str() {
+        _ if !uses_budget || in_tool_loop => None,
         "low" => Some(1024),
         "medium" => Some(2048),
         "high" => Some(4096),
@@ -679,7 +706,7 @@ pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
     let mut max_tokens = payload
         .get("max_tokens")
         .and_then(|v| v.as_u64())
-        .unwrap_or(8192);
+        .unwrap_or(if uses_budget { 8192 } else { 32_000 });
     if let Some(b) = thinking_budget
         && max_tokens <= b {
             max_tokens = b + 4096;
@@ -749,7 +776,7 @@ pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
                 }
                 let mut blocks: Vec<Value> = Vec::new();
                 let txt = extract_text_value(m.get("content"));
-                if !txt.is_empty() {
+                if !txt.trim().is_empty() {
                     blocks.push(json!({ "type": "text", "text": txt }));
                 }
                 if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
@@ -783,7 +810,7 @@ pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
                     }
                 }
                 if blocks.is_empty() {
-                    blocks.push(json!({ "type": "text", "text": " " }));
+                    blocks.push(json!({ "type": "text", "text": EMPTY_TEXT }));
                 }
                 if prev_is_assistant && let Some(last) = anth_msgs.last_mut() {
                     let mut merged = match last.get("content") {
@@ -809,7 +836,7 @@ pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
                         let pt = p.get("type").and_then(|v| v.as_str()).unwrap_or("");
                         if pt == "text" {
                             let t = p.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                            if !t.is_empty() {
+                            if !t.trim().is_empty() {
                                 out_parts.push(json!({ "type": "text", "text": t }));
                             }
                         } else if pt == "image_url" {
@@ -824,14 +851,14 @@ pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
                         }
                     }
                     if out_parts.is_empty() {
-                        out_parts.push(json!({ "type": "text", "text": " " }));
+                        out_parts.push(json!({ "type": "text", "text": EMPTY_TEXT }));
                     }
                     Value::Array(out_parts)
                 }
                 other => {
                     let t = extract_text_value(other);
-                    if t.is_empty() {
-                        json!(" ")
+                    if t.trim().is_empty() {
+                        json!(EMPTY_TEXT)
                     } else {
                         json!(t)
                     }
@@ -881,6 +908,21 @@ pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
     if let Some(budget) = thinking_budget {
         req["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
     }
+    if !uses_budget {
+        let level = match effort.as_str() {
+            "off" | "none" => Some("low"),
+            // "xhigh" Opus 4.7 ile geldi.
+            "xhigh" if model.contains("-4-6") => Some("high"),
+            "low" | "medium" | "high" | "xhigh" => Some(effort.as_str()),
+            _ => None,
+        };
+        if let Some(level) = level {
+            req["output_config"] = json!({ "effort": level });
+            if !matches!(effort.as_str(), "off" | "none") {
+                req["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
+            }
+        }
+    }
     if !sys_parts.is_empty() {
         req["system"] = json!(sys_parts.join("\n\n"));
     }
@@ -898,6 +940,9 @@ pub fn openai_to_anthropic_payload(payload: &Value) -> Value {
             .collect();
         if !anth_tools.is_empty() {
             req["tools"] = Value::Array(anth_tools);
+            if payload["tool_choice"] == "none" {
+                req["tool_choice"] = json!({ "type": "none" });
+            }
         }
     }
     req
@@ -1069,6 +1114,8 @@ fn anthropic_sse_to_openai_stream(upstream: ChatByteStream) -> ChatByteStream {
                 });
                 Some(Bytes::from(format!("data: {chunk}\n\n")))
             }
+            // Uzun düşünmede tek işaret budur; iletilmezse sohbet modeli yanıt vermiyor sayıp keser.
+            "ping" => Some(Bytes::from_static(b": ping\n\n")),
             "message_stop" => {
                 st.message_stop_seen = true;
                 st.done_sent = true;
@@ -1209,6 +1256,29 @@ where
     }
 }
 
+/// Akışın başlaması için beklenen en uzun süre. Akış başladıktan sonra toplam süre sınırı yoktur; sessizliği okuyan
+/// taraf izler.
+const STREAM_START_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 120 });
+
+async fn start_stream<F>(build_req: F, api_key: &str) -> Result<reqwest::Response, CloudStreamError>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    let failed = |status, message| Err(CloudStreamError::new(status, message));
+    let resp = match tokio::time::timeout(STREAM_START_TIMEOUT, send_with_retry(build_req)).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => return failed(None, format!("bağlantı hatası: {}", redact_error_secrets(&e.to_string(), api_key))),
+        Err(_) => return failed(None, format!("bağlantı hatası: {} sn içinde yanıt gelmedi", STREAM_START_TIMEOUT.as_secs())),
+    };
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let body = tokio::time::timeout(Duration::from_secs(20), read_cloud_body_bounded(resp, 1024 * 1024)).await;
+    let body: String = redact_error_secrets(&body.ok().and_then(Result::ok).unwrap_or_default(), api_key).chars().take(400).collect();
+    failed(Some(status.as_u16()), format!("HTTP {status}: {body}"))
+}
+
 /// Seçili bulut sağlayıcıya streaming sohbet isteği gönderir (tüm sağlayıcılar OpenAI SSE akışı döndürür).
 pub async fn send_cloud_chat_stream(
     _http: &Client,
@@ -1245,59 +1315,25 @@ pub async fn send_cloud_chat_stream(
 
     if cfg.provider.eq_ignore_ascii_case("anthropic") {
         let anth_payload = openai_to_anthropic_payload(payload);
-        let resp = send_with_retry(|| {
+        let request = || {
             http.post(format!("{base}/messages"))
                 .header("x-api-key", cfg.api_key.trim())
                 .header("anthropic-version", "2023-06-01")
                 .header(header::ACCEPT, "text/event-stream")
                 .json(&anth_payload)
-                .timeout(Duration::from_secs(120))
-        })
-        .await
-        .map_err(|e| {
-            let safe_err = redact_error_secrets(&e.to_string(), &cfg.api_key);
-            CloudStreamError::new(None, format!("Anthropic bağlantı hatası: {safe_err}"))
-        })?;
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let raw_body = resp.text().await.unwrap_or_default();
-            let body: String = redact_error_secrets(&raw_body, &cfg.api_key)
-                .chars()
-                .take(400)
-                .collect();
-            return Err(CloudStreamError::new(
-                Some(st.as_u16()),
-                format!("Anthropic HTTP {st}: {body}"),
-            ));
-        }
+        };
+        let resp = start_stream(request, &cfg.api_key).await.map_err(|e| CloudStreamError::new(e.status, format!("Anthropic {}", e.message)))?;
         return Ok(anthropic_sse_to_openai_stream(Box::pin(resp.bytes_stream())));
     }
 
     let clean = sanitize_openai_cloud_payload(payload, &cfg.provider);
-    let resp = send_with_retry(|| {
+    let request = || {
         http.post(format!("{base}/chat/completions"))
             .bearer_auth(cfg.api_key.trim())
             .header(header::ACCEPT, "text/event-stream")
             .json(&clean)
-            .timeout(Duration::from_secs(120))
-    })
-    .await
-    .map_err(|e| {
-        let safe_err = redact_error_secrets(&e.to_string(), &cfg.api_key);
-        CloudStreamError::new(None, format!("{} bağlantı hatası: {safe_err}", cfg.name))
-    })?;
-    if !resp.status().is_success() {
-        let st = resp.status();
-        let raw_body = resp.text().await.unwrap_or_default();
-        let body: String = redact_error_secrets(&raw_body, &cfg.api_key)
-            .chars()
-            .take(400)
-            .collect();
-        return Err(CloudStreamError::new(
-            Some(st.as_u16()),
-            format!("{} HTTP {st}: {body}", cfg.name),
-        ));
-    }
+    };
+    let resp = start_stream(request, &cfg.api_key).await.map_err(|e| CloudStreamError::new(e.status, format!("{} {}", cfg.name, e.message)))?;
     Ok(Box::pin(resp.bytes_stream()))
 }
 
@@ -1314,8 +1350,8 @@ pub fn redact_error_secrets(text: &str, api_key: &str) -> String {
     while cursor < out.len() {
         let rest_bytes = out.as_bytes();
         let mut found_pos = None;
-        for i in cursor..=rest_bytes.len().saturating_sub(7) {
-            if out.is_char_boundary(i) && rest_bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ") {
+        for i in cursor..rest_bytes.len() {
+            if out.is_char_boundary(i) && rest_bytes.get(i..i + 7).is_some_and(|word| word.eq_ignore_ascii_case(b"bearer ")) {
                 found_pos = Some(i);
                 break;
             }
@@ -2110,5 +2146,121 @@ mod tests {
         assert!(!clean.contains("pplx-abcdef12345678"));
         assert!(!clean.contains("jvs_abcdef12345678"));
         assert!(!clean.contains("eyJhbGciOiJIUzI1NiJ9"));
+    }
+
+    async fn read_all(mut stream: ChatByteStream) -> Result<String, reqwest::Error> {
+        let mut text = String::new();
+        while let Some(part) = stream.next().await {
+            text.push_str(&String::from_utf8_lossy(&part?));
+        }
+        Ok(text)
+    }
+
+    #[test]
+    fn short_error_texts_are_redacted_without_a_crash() {
+        for text in ["", "a", "ğ", "Error", "bearer", "Bearer "] {
+            assert_eq!(redact_error_secrets(text, ""), text);
+        }
+        assert_eq!(redact_error_secrets("Bearer abcdefgh1", ""), "Bearer [REDACTED]");
+    }
+
+    #[test]
+    fn current_claude_models_think_by_effort() {
+        let ask = |model: &str, effort: &str| openai_to_anthropic_payload(&json!({ "model": model, "reasoning_effort": effort, "messages": [{ "role": "user", "content": "a" }] }));
+        for model in ["claude-sonnet-5-6", "claude-opus-4-8", "claude-haiku-5-5"] {
+            let high = ask(model, "high");
+            assert_eq!((&high["thinking"]["type"], &high["output_config"]["effort"]), (&json!("adaptive"), &json!("high")), "{model}");
+            assert!(high["thinking"].get("budget_tokens").is_none() && high["max_tokens"].as_u64().unwrap() >= 16_000);
+            let off = ask(model, "none");
+            assert!(off.get("thinking").is_none() && off["output_config"]["effort"] == "low", "{off}");
+        }
+        assert_eq!(ask("claude-sonnet-4-6", "xhigh")["output_config"]["effort"], "high");
+        assert_eq!(ask("claude-haiku-4-5", "low")["thinking"], json!({ "type": "enabled", "budget_tokens": 1024 }));
+        assert!(ask("claude-haiku-4-5", "low").get("output_config").is_none());
+    }
+
+    #[test]
+    fn a_tool_round_never_asks_for_thinking_it_cannot_send_back() {
+        let payload = |model: &str| json!({
+            "model": model, "reasoning_effort": "high", "tool_choice": "none",
+            "tools": [{ "type": "function", "function": { "name": "read_file", "parameters": { "type": "object" } } }],
+            "messages": [
+                { "role": "user", "content": "oku" },
+                { "role": "assistant", "content": "\n", "tool_calls": [{ "id": "c1", "function": { "name": "read_file", "arguments": "{}" } }] },
+                { "role": "tool", "tool_call_id": "c1", "content": "içerik" }
+            ]
+        });
+        let old = openai_to_anthropic_payload(&payload("claude-haiku-4-5"));
+        assert!(old.get("thinking").is_none(), "{old}");
+        assert_eq!(old["tool_choice"], json!({ "type": "none" }));
+        assert_eq!(old["messages"][1]["content"].as_array().unwrap().len(), 1, "boşluktan ibaret metin gönderilmez: {old}");
+        assert_eq!(openai_to_anthropic_payload(&payload("claude-sonnet-5-6"))["thinking"]["type"], "adaptive");
+    }
+
+    #[test]
+    fn openai_reasoning_models_get_only_fields_they_accept() {
+        let ask = |model: &str, provider: &str| sanitize_openai_cloud_payload(&json!({ "model": model, "max_tokens": 900, "temperature": 0.3, "tools": [], "tool_choice": "auto", "messages": [] }), provider);
+        for model in ["gpt-5", "gpt-5.2-mini", "o4-mini", "o1"] {
+            let sent = ask(model, "openai");
+            assert_eq!(sent["max_completion_tokens"], 900, "{model}");
+            assert!(["max_tokens", "temperature", "tools", "tool_choice"].iter().all(|k| sent.get(*k).is_none()), "{sent}");
+        }
+        for (model, provider) in [("gpt-4o", "openai"), ("gpt-5", "custom"), ("olmo-2", "openai")] {
+            let sent = ask(model, provider);
+            assert!(sent["max_tokens"] == 900 && sent["temperature"] == 0.3, "{sent}");
+        }
+    }
+
+    #[test]
+    fn the_retired_preset_model_is_replaced() {
+        let mut cfg = seed_defaults().into_iter().find(|c| c.provider == "anthropic").unwrap();
+        cfg.model = "claude-sonnet-4-20250514".into();
+        assert_eq!(cfg.resolved_model(), default_model_for("anthropic"));
+        assert_ne!(cfg.resolved_model(), "claude-sonnet-4-20250514");
+        cfg.model = "claude-opus-4-8".into();
+        assert_eq!(cfg.resolved_model(), "claude-opus-4-8");
+    }
+
+    #[test]
+    fn a_broken_settings_file_is_backed_up_once() {
+        let dir = std::env::temp_dir().join(format!("minus_cloud_backup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(cloud_providers_path(&dir), "[{ bozuk").unwrap();
+        for _ in 0..5 {
+            load_cloud_providers(&dir);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "dosya ve tek yedeği");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_long_answer_is_not_cut_and_a_silent_server_is_not_waited_for() {
+        let slow = || async {
+            axum::body::Body::from_stream(stream::unfold(0, |i| async move {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                (i < 5).then(|| (Ok::<_, std::io::Error>(format!("data: {i}\n\n")), i + 1))
+            }))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = seed_defaults().remove(1);
+        (cfg.provider, cfg.api_key) = ("custom".into(), "deneme-anahtari".into());
+        cfg.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, axum::Router::new().fallback(slow)).await });
+        let stream = send_cloud_chat_stream(&Client::new(), &cfg, &json!({ "messages": [] })).await.unwrap();
+        assert!(read_all(stream).await.unwrap().ends_with("data: 4\n\n"), "toplam süre sınırı yanıtı kesmez");
+
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        cfg.base_url = format!("http://{}/v1", silent.local_addr().unwrap());
+        let error = send_cloud_chat_stream(&Client::new(), &cfg, &json!({ "messages": [] })).await.err().unwrap();
+        assert!(error.message.contains("içinde yanıt gelmedi"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn claude_keep_alives_reach_the_reader() {
+        let sse = "event: ping\ndata: {\"type\": \"ping\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let stream = anthropic_sse_to_openai_stream(Box::pin(stream::iter([Ok(Bytes::from(sse))])));
+        assert_eq!(read_all(stream).await.unwrap(), ": ping\n\ndata: [DONE]\n\n");
     }
 }

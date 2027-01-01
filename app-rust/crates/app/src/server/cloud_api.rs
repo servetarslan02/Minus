@@ -411,7 +411,7 @@ pub(super) async fn api_cloud_providers_test(
     let model = cfg.resolved_model();
     let ping_payload = json!({
         "model": model,
-        "max_tokens": 16,
+        "max_tokens": 512,
         "temperature": 0.0,
         "messages": [{ "role": "user", "content": "Reply with OK only." }]
     });
