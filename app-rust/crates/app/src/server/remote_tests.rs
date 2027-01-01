@@ -335,6 +335,17 @@ async fn a_dangerous_call_runs_only_after_a_yes_on_the_computer() {
     let sent = ask(json!([write("sessiz.txt")])).await.unwrap().text().await.unwrap();
     assert!(sent.contains("süresinde onaylanmadı") && crate::v4::remote_gate::waiting().is_empty(), "{sent}");
 
+    // Soru beklerken telefonun düzeyi indirilirse geç gelen evet onu geri yükseltmez.
+    let id = global_auth_config().read().unwrap().list_keys()[0]["id"].as_str().unwrap().to_string();
+    let device = format!("/api/remote/devices/{id}");
+    let (sent, ()) = tokio::join!(async { ask(json!([write("inen.txt")])).await.unwrap().text().await.unwrap() }, async {
+        let q = bed.question().await;
+        assert_eq!(body(bed.pc(Method::POST, &device).json(&json!({ "level": "sohbet" }))).await.0, 200);
+        bed.answer(&q, true).await;
+    });
+    assert!(sent.contains("erişimi kesildi"), "{sent}");
+    assert_eq!(body(bed.pc(Method::POST, &device).json(&json!({ "level": "onayli" }))).await.0, 200);
+
     // Soru beklerken telefon iptal edilirse geç gelen evet işe yaramaz.
     let ((), ()) = tokio::join!(
         async {
@@ -344,13 +355,12 @@ async fn a_dangerous_call_runs_only_after_a_yes_on_the_computer() {
         },
         async {
             let q = bed.question().await;
-            let id = global_auth_config().read().unwrap().list_keys()[0]["id"].as_str().unwrap().to_string();
-            assert_eq!(body(bed.pc(Method::POST, &format!("/api/remote/devices/{id}")).json(&json!({ "revoke": true }))).await.0, 200);
+            assert_eq!(body(bed.pc(Method::POST, &device).json(&json!({ "revoke": true }))).await.0, 200);
             bed.answer(&q, true).await;
         }
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
-    for name in ["hayir1.txt", "hayir2.txt", "sessiz.txt", "iptal.txt"] {
+    for name in ["hayir1.txt", "hayir2.txt", "sessiz.txt", "inen.txt", "iptal.txt"] {
         assert!(!to(name).exists(), "{name}");
     }
 }
@@ -474,6 +484,35 @@ async fn cutting_off_ends_streams_turns_and_keys_at_once() {
     assert!(RemoteAuthConfig::load(&bed.state.paths.data_dir.join("auth.json")).api_keys.len() <= 2);
     shut(&bed.state, false).await.unwrap();
     assert_eq!(RemoteAuthConfig::load(&bed.state.paths.data_dir.join("auth.json")), RemoteAuthConfig::default());
+}
+
+/// Gerçek PowerShell gerekir; Wine'ınki komutu çalıştırmadan döner ve sınama "komut başlamadı" diye kalır.
+#[tokio::test]
+async fn cutting_off_stops_an_approved_command_that_is_running() {
+    let bed = bed("komut").await;
+    let key = bed.device(Level::Approve).await;
+    let sid = bed.session().await;
+    let folder = session_sandbox_dir(&bed.state.paths.root, &sid).unwrap();
+    let text = call("powershell", json!({ "command": "Set-Content basladi.txt x; ping -n 5 127.0.0.1; Set-Content bitti.txt x" }));
+    let sending = async {
+        if let Ok(r) = bed.phone(&key, Method::POST, &send_path(&sid)).json(&json!({ "content": text })).send().await {
+            let _ = r.text().await;
+        }
+    };
+    tokio::join!(sending, async {
+        let q = bed.question().await;
+        bed.answer(&q, true).await;
+        for _ in 0..100 {
+            if folder.join("basladi.txt").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(folder.join("basladi.txt").exists(), "komut başlamadı");
+        assert_eq!(body(bed.pc(Method::POST, "/api/remote/cut")).await.0, 200);
+    });
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(!folder.join("bitti.txt").exists(), "komut kesildikten sonra da sürdü");
 }
 
 #[tokio::test]

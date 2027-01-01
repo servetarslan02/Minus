@@ -363,7 +363,7 @@ fn judge(method: &Method, route: Option<&str>, headers: &HeaderMap, peer: Option
     let deny = |status: StatusCode, code: &'static str, why: &str| Err(refuse(status, code, why));
     let host = text(headers, header::HOST).unwrap_or("");
     let host_only = extract_host_only(host);
-    if host_only.is_empty() {
+    if host_only.is_empty() || headers.get_all(header::HOST).iter().count() != 1 {
         return deny(StatusCode::FORBIDDEN, "host", "Geçersiz veya boş Host başlığı.");
     }
     let caller = caller_of(peer, &host_only, headers);
@@ -863,6 +863,7 @@ mod tests {
             for host in ["", "127.0.0.1@evil.example", "[::1]junk", "127.0.0.1:abc", "127.0.0.1:"] {
                 assert_eq!(ask(&config, HERE, "GET /api/sessions", &[("host", host)]), 403, "{host}");
             }
+            assert_eq!(ask(&config, HERE, "GET /api/sessions", &[("host", "127.0.0.1:8765"), ("host", "evil.example")]), 403, "iki Host");
         }
     }
 
