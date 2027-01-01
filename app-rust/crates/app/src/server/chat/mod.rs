@@ -143,6 +143,21 @@ pub(super) async fn api_send_message(
     AxumPath(sid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
+    start_turn(&state, &sid, &body, TurnStart::ReplaceActive).await.map_or_else(|refused| refused, pipe_job_response)
+}
+
+/// Sohbette süren bir tur varken yeni turun ne yapacağı.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TurnStart {
+    /// Kullanıcının mesajı süren turu keser.
+    ReplaceActive,
+    /// Kendiliğinden başlayan tur (biten arka plan işi, zamanlanmış görev) kimseyi kesmez; 409 alır.
+    OnlyIfIdle,
+}
+
+/// Sohbette yeni bir tur başlatır; başlatılamazsa nedeni yanıt olarak döner.
+pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, start: TurnStart) -> Result<Arc<StreamJob>, Response> {
+    let (state, sid) = (state.clone(), sid.to_string());
     let sid_t = sid.trim();
     if sid_t.is_empty()
         || sid_t.len() > 128
@@ -151,7 +166,7 @@ pub(super) async fn api_send_message(
         || sid_t.contains('\\')
         || sid_t.chars().any(|c| c.is_control())
     {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Geçersiz oturum kimliği" }))).into_response();
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "Geçersiz oturum kimliği" }))).into_response());
     }
     // Sıkıştırma sürüyorsa hemen 409 dönmek yerine sıkıştırmanın bitmesini bekle (en fazla 90 sn).
     if is_session_compacting(&sid) {
@@ -160,11 +175,11 @@ pub(super) async fn api_send_message(
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
         if is_session_compacting(&sid) {
-            return (
+            return Err((
                 StatusCode::CONFLICT,
                 Json(json!({ "error": "Oturum bağlamı şu an sıkıştırılıyor; birkaç saniye bekleyin." })),
             )
-                .into_response();
+                .into_response());
         }
     }
     let content = body
@@ -198,10 +213,10 @@ pub(super) async fn api_send_message(
         _ => default_reasoning_effort(&state, &active_model),
     };
     if content.is_empty() && image_data_url.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Mesaj boş" }))).into_response();
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "Mesaj boş" }))).into_response());
     }
     if let Err(err) = validate_image_data_url(&image_data_url) {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response());
     }
     let cloud_active = minus_agent::cloud::get_active_cloud_provider(&state.paths.data_dir).is_some();
     let (strata_up, llama_up) = {
@@ -217,11 +232,11 @@ pub(super) async fn api_send_message(
         is_local_model_booting(&state) || tokio::task::spawn_blocking(move || engine_watch::revive(&st)).await.unwrap_or(false)
     };
     if !(cloud_active || strata_up || llama_up || booting_local_model) {
-        return (
+        return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "Çalışan model yok. Strata'yı açın ya da Modeller'den bir yerel veya bulut model başlatın." })),
         )
-            .into_response();
+            .into_response());
     }
 
     let agent_name = body
@@ -245,15 +260,18 @@ pub(super) async fn api_send_message(
         let mut map = state.active_streams.lock().unwrap_or_else(|e| e.into_inner());
         // TOCTOU koruması: active_streams kilidi altındayken compaction durumunu yeniden doğrula.
         if is_session_compacting(&sid) {
-            return (
+            return Err((
                 StatusCode::CONFLICT,
                 Json(json!({ "ok": false, "error": "Oturum bağlamı şu an sıkıştırılıyor; birkaç saniye bekleyin." })),
             )
-                .into_response();
+                .into_response());
         }
         let prev = map.get(&sid).cloned();
         if let Some(ref p) = prev {
             let mut pg = p.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !pg.done && start == TurnStart::OnlyIfIdle {
+                return Err((StatusCode::CONFLICT, Json(json!({ "ok": false, "error": "Sohbette süren bir yanıt var." }))).into_response());
+            }
             if !pg.done {
                 pg.cancelled = true;
                 p.notify.notify_waiters();
@@ -1279,58 +1297,13 @@ pub(super) async fn api_send_message(
                 map.remove(&sid_bg);
             }
         }
-        let trailing_recalls = crate::server::bg_jobs::take_pending_bg_recalls(&sid_bg);
-        let session_alive = if !trailing_recalls.is_empty() {
-            let sess_db = state_bg.paths.session_db.clone();
-            let sid_chk = sid_bg.clone();
-            tokio::task::spawn_blocking(move || session_exists_in_db(&sess_db, &sid_chk))
-                .await
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        if !trailing_recalls.is_empty() && session_alive {
-            let port = crate::server::actual_web_port().unwrap_or(state_bg.paths.web_port);
-            let url = format!(
-                "http://127.0.0.1:{}/api/sessions/{}/send",
-                port, sid_bg
-            );
-            let http = state_bg.http.clone();
-            let combined_recall = trailing_recalls.join("\n\n");
-            let payload = json!({
-                "content": combined_recall,
-                "web_enabled": false,
-                "reasoning_effort": "low"
-            });
-            let auth_token = {
-                let cfg = crate::v4::auth_mw::global_auth_config()
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
-                if cfg.enabled {
-                    cfg.api_keys.iter().find(|k| !k.trim().is_empty()).cloned()
-                } else {
-                    None
-                }
-            };
-            tokio::spawn(async move {
-                let mut req = http.post(&url).json(&payload);
-                if let Some(tok) = auth_token {
-                    req = req.bearer_auth(tok);
-                }
-                match req.send().await {
-                    Ok(resp) if !resp.status().is_success() => {
-                        eprintln!("[minus] trailing recall HTTP {}: {url}", resp.status());
-                    }
-                    Err(e) => {
-                        eprintln!("[minus] trailing recall hatası ({url}): {e}");
-                    }
-                    _ => {}
-                }
-            });
+        // Kullanıcının durdurduğu tur kendiliğinden yeniden başlamaz; bekleyen haberler sonraki mesajla gider.
+        if !job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled {
+            crate::server::bg_jobs::wake_with_pending_recalls(&state_bg, &sid_bg);
         }
     });
 
-    pipe_job_response(job)
+    Ok(job)
 }
 
 /// `messages` sonundaki mesaj zaten `role: "user"` ise metni içine birleştirir (string veya multimodal dizi);

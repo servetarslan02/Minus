@@ -1,45 +1,51 @@
+//! Arka planda süren komutlar: `run_background_job` ile açılanlar ve süresi dolup arka plana alınan kabuk komutları.
+//! Her işi bir izleyici bekler; bitince sonucu sohbete kendisi ulaştırır.
+
 use super::*;
 use std::io::Read;
-use std::process::Child;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::process::{Child, ExitStatus};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, LazyLock, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Instant;
 
 const MAX_BG_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_BG_JOBS_RETAINED: usize = 48;
 const MAX_CONCURRENT_BG_JOBS: usize = 8;
 const MAX_BG_RECALLS_PER_SESSION: usize = 16;
 const MAX_BG_RECALL_SESSIONS: usize = 64;
+const RECALL_OUTPUT_CHARS: usize = 4000;
+const POLL: Duration = Duration::from_millis(100);
+/// Süreç çıktıktan sonra borularda kalan çıktının beklenme süresi. Alt süreç boruyu açık tutabilir, o yüzden sınırlıdır.
+const DRAIN: Duration = Duration::from_secs(2);
+const MAX_HELD_LINE_BYTES: usize = 4096;
 
-static ACTIVE_BG_SLOTS: AtomicUsize = AtomicUsize::new(0);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Running,
+    Done,
+    Failed,
+    Killed,
+}
 
-struct BgSlotGuard;
-
-impl BgSlotGuard {
-    fn try_acquire(limit: usize) -> Option<Self> {
-        ACTIVE_BG_SLOTS
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-                if cur < limit {
-                    Some(cur + 1)
-                } else {
-                    None
-                }
-            })
-            .ok()
-            .map(|_| Self)
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Killed => "killed",
+        }
     }
 }
 
-impl Drop for BgSlotGuard {
-    fn drop(&mut self) {
-        ACTIVE_BG_SLOTS.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// Tek arka plan işinin süreçlerini birlikte durdurmak için.
-fn job_for(child: &Child) -> Option<Job> {
-    let job = Job::new().ok()?;
-    job.assign(child).ok()?;
-    Some(job)
+struct JobState {
+    status: Status,
+    exit_code: Option<i32>,
+    finished_ms: Option<i64>,
+    child: Option<Child>,
+    /// İşin bütün süreçlerini birlikte durdurmak için.
+    processes: Option<Job>,
 }
 
 struct BgJob {
@@ -49,29 +55,230 @@ struct BgJob {
     pid: u32,
     started_ms: i64,
     session_id: Option<String>,
-    recall_notified: Mutex<bool>,
-    finished_ms: Mutex<Option<i64>>,
-    status: Mutex<String>,
-    exit_code: Mutex<Option<i32>>,
     output: Arc<Mutex<String>>,
-    child: Mutex<Option<Child>>,
-    job_handle: Mutex<Option<Job>>,
-    slot_guard: Mutex<Option<BgSlotGuard>>,
+    state: Mutex<JobState>,
+    finished: Condvar,
 }
 
-static BG_JOBS: OnceLock<Mutex<HashMap<String, Arc<BgJob>>>> = OnceLock::new();
-static BG_RECALLS: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
-static BG_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+static BG_JOBS: LazyLock<Mutex<HashMap<String, Arc<BgJob>>>> = LazyLock::new(Mutex::default);
+static BG_RECALLS: LazyLock<Mutex<HashMap<String, Vec<String>>>> = LazyLock::new(Mutex::default);
 static BG_RECALL_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Kimlik açılışa özgüdür: eski sohbetteki `job_…` yeniden başlatmadan sonra başka bir işi göstermez.
+fn next_job_id() -> String {
+    static OPENED: LazyLock<String> = LazyLock::new(|| {
+        let mut n = (now_ms() / 1000).unsigned_abs() % 36_u64.pow(4);
+        let mut tag = String::new();
+        for _ in 0..4 {
+            tag.push(char::from_digit((n % 36) as u32, 36).unwrap_or('0'));
+            n /= 36;
+        }
+        tag
+    });
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    format!("job_{}_{}", *OPENED, SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+impl BgJob {
+    /// Açılmış süreci kaydeder ve izlemeye alır. `readers`, çıktıyı `output` içine yazan iş parçacıklarıdır.
+    #[allow(clippy::too_many_arguments)]
+    fn track(state: Option<&Arc<AppState>>, sid: Option<&str>, command: &str, cwd: &Path, child: Child, output: Arc<Mutex<String>>, readers: Vec<JoinHandle<()>>, started_ms: i64) -> Arc<Self> {
+        let processes = Job::new().ok().filter(|job| job.assign(&child).is_ok());
+        let job = Arc::new(Self {
+            id: next_job_id(),
+            command: command.to_string(),
+            cwd: cwd.display().to_string(),
+            pid: child.id(),
+            started_ms,
+            session_id: sid.map(String::from),
+            output,
+            state: Mutex::new(JobState { status: Status::Running, exit_code: None, finished_ms: None, child: Some(child), processes }),
+            finished: Condvar::new(),
+        });
+        {
+            let mut jobs = locked(&BG_JOBS);
+            prune_finished_jobs(&mut jobs);
+            jobs.insert(job.id.clone(), job.clone());
+        }
+        let (watched, state) = (job.clone(), state.cloned());
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        std::thread::spawn(move || {
+            let Some(exit) = watched.wait_exit() else { return };
+            let exited_ms = now_ms();
+            let deadline = Instant::now() + DRAIN;
+            while Instant::now() < deadline && !readers.iter().all(JoinHandle::is_finished) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if watched.finish(exit, exited_ms)
+                && let (Some(state), Some(sid), Some(runtime)) = (state, watched.session_id.as_deref(), runtime)
+            {
+                deliver_recall(&state, &runtime, sid, watched.recall_message());
+            }
+        });
+        job
+    }
+
+    /// Süreç kendiliğinden çıkınca döner; iş durdurulduysa `None`.
+    fn wait_exit(&self) -> Option<Option<ExitStatus>> {
+        loop {
+            {
+                let mut s = locked(&self.state);
+                match s.child.as_mut()?.try_wait() {
+                    Ok(Some(exit)) => return Some(Some(exit)),
+                    Ok(None) => {}
+                    Err(_) => return Some(None),
+                }
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    fn finish(&self, exit: Option<ExitStatus>, exited_ms: i64) -> bool {
+        let mut s = locked(&self.state);
+        if s.status != Status::Running {
+            return false;
+        }
+        s.exit_code = exit.and_then(|e| e.code());
+        s.status = if s.exit_code == Some(0) { Status::Done } else { Status::Failed };
+        s.finished_ms = Some(exited_ms);
+        (s.child, s.processes) = (None, None);
+        self.finished.notify_all();
+        true
+    }
+
+    /// Çalışan işi süreç ağacıyla durdurur. Bitmiş işin sonucu değişmez ve `false` döner.
+    fn stop(&self) -> bool {
+        let (child, processes) = {
+            let mut s = locked(&self.state);
+            if s.status != Status::Running {
+                return false;
+            }
+            s.status = Status::Killed;
+            s.finished_ms = Some(now_ms());
+            self.finished.notify_all();
+            (s.child.take(), s.processes.take())
+        };
+        // Ağaç, kök süreç yaşarken yürünür; kök önce ölürse alt süreçlere ulaşılamaz.
+        if let Some(mut child) = child {
+            minus_core::kill_process_tree(&mut child);
+        }
+        if let Some(processes) = processes {
+            processes.terminate();
+        }
+        true
+    }
+
+    fn is_running(&self) -> bool {
+        locked(&self.state).status == Status::Running
+    }
+
+    fn output_tail(&self, max_chars: usize) -> String {
+        tail_utf8_chars(locked(&self.output).trim_end(), max_chars)
+    }
+
+    /// Her görünümde bulunan alanlar.
+    fn summary(&self) -> Map<String, Value> {
+        let s = locked(&self.state);
+        let elapsed = s.finished_ms.unwrap_or_else(now_ms).saturating_sub(self.started_ms).max(0);
+        let Value::Object(map) = json!({
+            "job_id": self.id,
+            "pid": self.pid,
+            "status": s.status.as_str(),
+            "exit_code": s.exit_code,
+            "elapsed_ms": elapsed,
+            "cwd": self.cwd,
+            "command": self.command,
+        }) else {
+            unreachable!()
+        };
+        map
+    }
+
+    fn recall_message(&self) -> String {
+        let s = self.summary();
+        let code = s["exit_code"].as_i64().map_or_else(|| "yok".to_string(), |c| c.to_string());
+        format!(
+            "[Arka Plan İşi Tamamlandı: {}] durum={}, çıkış={code}, süre={}ms\nKomut: {}\nÇıktı:\n{}",
+            self.id,
+            s["status"].as_str().unwrap_or_default(),
+            s["elapsed_ms"],
+            self.command,
+            self.output_tail(RECALL_OUTPUT_CHARS)
+        )
+    }
+}
+
+fn find_job(id: &str) -> Option<Arc<BgJob>> {
+    locked(&BG_JOBS).get(id.trim()).cloned()
+}
+
+/// Bütün işler, başlama sırasıyla.
+fn all_jobs() -> Vec<Arc<BgJob>> {
+    let mut jobs: Vec<Arc<BgJob>> = locked(&BG_JOBS).values().cloned().collect();
+    jobs.sort_by(|a, b| (a.started_ms, a.id.len(), &a.id).cmp(&(b.started_ms, b.id.len(), &b.id)));
+    jobs
+}
+
+fn prune_finished_jobs(jobs: &mut HashMap<String, Arc<BgJob>>) {
+    while jobs.len() >= MAX_BG_JOBS_RETAINED {
+        let Some(oldest) = jobs.values().filter(|j| !j.is_running()).min_by_key(|j| j.started_ms).map(|j| j.id.clone()) else { return };
+        jobs.remove(&oldest);
+    }
+}
+
+pub(super) fn kill_all_bg_jobs() {
+    for job in all_jobs() {
+        job.stop();
+    }
+}
+
+/// Verilen işi süreç ağacıyla birlikte durdurur; böyle çalışan bir iş yoksa `false`.
+pub(crate) fn stop_bg_job_by_id(job_id: &str) -> bool {
+    find_job(job_id).is_some_and(|job| job.stop())
+}
+
+pub(super) fn bg_telemetry_snapshot() -> (usize, u64, Vec<Value>) {
+    let jobs = all_jobs();
+    let running = jobs.iter().filter(|j| j.is_running()).count();
+    let list = jobs
+        .iter()
+        .map(|j| {
+            let s = j.summary();
+            json!({ "job_id": j.id, "status": s["status"], "started_ms": j.started_ms, "elapsed_ms": s["elapsed_ms"], "exit_code": s["exit_code"] })
+        })
+        .collect();
+    (running, BG_RECALL_SEQ.load(Ordering::Relaxed), list)
+}
+
+/// Arayüzdeki "Arka plan görevleri" listesi: çalışanlar önce, sonra en yeni başlayan.
+pub(crate) fn list_bg_jobs_for_ui() -> Vec<Value> {
+    let (running, finished): (Vec<_>, Vec<_>) = all_jobs().into_iter().rev().partition(|j| j.is_running());
+    running
+        .into_iter()
+        .chain(finished)
+        .map(|j| {
+            let mut s = j.summary();
+            s.extend([
+                ("id".to_string(), json!(j.id)),
+                ("tool_name".to_string(), json!("run_background_job")),
+                ("started_at_ms".to_string(), json!(j.started_ms)),
+                ("source".to_string(), json!("bg_job")),
+            ]);
+            Value::Object(s)
+        })
+        .collect()
+}
+
 pub(super) fn clear_pending_bg_recalls(sid: &str) {
-    if sid.is_empty() {
-        return;
-    }
-    if let Some(m) = BG_RECALLS.get() {
-        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
-        g.remove(sid);
-    }
+    locked(&BG_RECALLS).remove(sid);
+}
+
+pub(super) fn take_pending_bg_recalls(sid: &str) -> Vec<String> {
+    locked(&BG_RECALLS).remove(sid).unwrap_or_default()
 }
 
 fn push_bg_recall_capped(map: &mut HashMap<String, Vec<String>>, sid: &str, msg: String) {
@@ -82,741 +289,332 @@ fn push_bg_recall_capped(map: &mut HashMap<String, Vec<String>>, sid: &str, msg:
         map.remove(&evict_key);
     }
     let entry = map.entry(sid.to_string()).or_default();
-    if entry.len() >= MAX_BG_RECALLS_PER_SESSION {
-        let excess = entry.len() + 1 - MAX_BG_RECALLS_PER_SESSION;
-        entry.drain(..excess);
-    }
     entry.push(msg);
+    let excess = entry.len().saturating_sub(MAX_BG_RECALLS_PER_SESSION);
+    entry.drain(..excess);
 }
 
-fn terminate_job_process(job: &BgJob) {
-    // Ağaç, kök süreç yaşarken yürünür; kök önce ölürse alt süreçlere ulaşılamaz.
-    if let Ok(mut cg) = job.child.lock()
-        && let Some(mut ch) = cg.take()
-    {
-        minus_core::kill_process_tree(&mut ch);
+/// Haberi sohbetin bekleyenlerine ekler; sohbette yanıt sürüyorsa `true` döner ve haberi o tur alır.
+/// Kilit sırası (açık akışlar, sonra bekleyenler) biten turla yarışta haberin sahipsiz kalmasını önler.
+fn leave_for_active_turn(state: &AppState, sid: &str, messages: Vec<String>) -> bool {
+    let streams = locked(&state.active_streams);
+    let mut pending = locked(&BG_RECALLS);
+    for message in messages {
+        push_bg_recall_capped(&mut pending, sid, message);
     }
-    if let Ok(mut jg) = job.job_handle.lock()
-        && let Some(jh) = jg.take()
-    {
-        jh.terminate();
-    }
-    if let Ok(mut sg) = job.slot_guard.lock() {
-        let _ = sg.take();
+    streams.get(sid).is_some_and(|turn| !locked(&turn.inner).done)
+}
+
+fn deliver_recall(state: &Arc<AppState>, runtime: &tokio::runtime::Handle, sid: &str, message: String) {
+    let _runtime = runtime.enter();
+    let taken_by_turn = leave_for_active_turn(state, sid, vec![message]);
+    BG_RECALL_SEQ.fetch_add(1, Ordering::Relaxed);
+    if !taken_by_turn {
+        wake_with_pending_recalls(state, sid);
     }
 }
 
-pub(super) fn kill_all_bg_jobs() {
-    if let Some(m) = BG_JOBS.get() {
-        let jobs: Vec<Arc<BgJob>> = m.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
-        for job in jobs {
-            *job.recall_notified.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            *job.status.lock().unwrap_or_else(|e| e.into_inner()) = "killed".to_string();
-            *job.finished_ms.lock().unwrap_or_else(|e| e.into_inner()) = Some(now_ms());
-            terminate_job_process(&job);
+/// Bekleyen haberler için sohbette yeni bir tur başlatır. Kullanıcının süren turu kesilmez; çalışan model yoksa
+/// haberler bir sonraki mesajla birlikte gider.
+pub(super) fn wake_with_pending_recalls(state: &Arc<AppState>, sid: &str) {
+    if !locked(&BG_RECALLS).contains_key(sid) {
+        return;
+    }
+    let (state, sid) = (state.clone(), sid.to_string());
+    tokio::spawn(async move {
+        loop {
+            let (db, id) = (state.paths.session_db.clone(), sid.clone());
+            if !tokio::task::spawn_blocking(move || session_exists_in_db(&db, &id)).await.unwrap_or(false) {
+                clear_pending_bg_recalls(&sid);
+                return;
+            }
+            let messages = take_pending_bg_recalls(&sid);
+            if messages.is_empty() {
+                return;
+            }
+            let body = json!({ "content": messages.join("\n\n"), "web_enabled": false, "reasoning_effort": "low" });
+            let Err(refused) = start_turn(&state, &sid, &body, TurnStart::OnlyIfIdle).await else { return };
+            let taken_by_turn = leave_for_active_turn(&state, &sid, messages);
+            if taken_by_turn || refused.status() != StatusCode::CONFLICT {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-    }
-}
-
-pub(super) fn bg_telemetry_snapshot() -> (usize, u64, Vec<Value>) {
-    let jobs: Vec<Arc<BgJob>> = jobs_map()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .cloned()
-        .collect();
-    let mut running = 0usize;
-    let mut list = Vec::with_capacity(jobs.len());
-    for j in jobs {
-        refresh_job_status(&j);
-        let st = j.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if st == "running" {
-            running += 1;
-        }
-        let exit_code = *j.exit_code.lock().unwrap_or_else(|e| e.into_inner());
-        let end_ms = j
-            .finished_ms
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .unwrap_or_else(now_ms);
-        let elapsed_ms = end_ms.saturating_sub(j.started_ms).max(0);
-        list.push(json!({
-            "job_id": j.id,
-            "status": st,
-            "started_ms": j.started_ms,
-            "elapsed_ms": elapsed_ms,
-            "exit_code": exit_code
-        }));
-    }
-    (running, BG_RECALL_SEQ.load(Ordering::Relaxed), list)
-}
-
-/// UI'daki "Arka plan görevleri" paneli için gerçek arka plan işlerini döndürür.
-pub(crate) fn list_bg_jobs_for_ui() -> Vec<Value> {
-    let jobs: Vec<Arc<BgJob>> = jobs_map()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .cloned()
-        .collect();
-    let mut list = Vec::with_capacity(jobs.len());
-    for j in jobs {
-        refresh_job_status(&j);
-        let st = j.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let exit_code = *j.exit_code.lock().unwrap_or_else(|e| e.into_inner());
-        let end_ms = j
-            .finished_ms
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .unwrap_or_else(now_ms);
-        let elapsed_ms = end_ms.saturating_sub(j.started_ms).max(0);
-        list.push(json!({
-            "id": j.id,
-            "job_id": j.id,
-            "tool_name": "run_background_job",
-            "command": j.command,
-            "cwd": j.cwd,
-            "pid": j.pid,
-            "status": st,
-            "started_at_ms": j.started_ms,
-            "elapsed_ms": elapsed_ms,
-            "exit_code": exit_code,
-            "source": "bg_job"
-        }));
-    }
-    list.sort_by(|a, b| {
-        let ar = if a.get("status").and_then(|v| v.as_str()) == Some("running") { 1 } else { 0 };
-        let br = if b.get("status").and_then(|v| v.as_str()) == Some("running") { 1 } else { 0 };
-        br.cmp(&ar).then_with(|| {
-            let at = a.get("started_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-            let bt = b.get("started_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-            bt.cmp(&at)
-        })
     });
-    list
-}
-
-/// Verilen job_id'ye ait arka plan işini süreç ağacıyla birlikte durdurur.
-pub(crate) fn stop_bg_job_by_id(job_id: &str) -> bool {
-    let trimmed = job_id.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let job_opt = {
-        let map = jobs_map().lock().unwrap_or_else(|e| e.into_inner());
-        map.get(trimmed).cloned()
-    };
-    let Some(job) = job_opt else {
-        return false;
-    };
-    *job.recall_notified.lock().unwrap_or_else(|e| e.into_inner()) = true;
-    *job.status.lock().unwrap_or_else(|e| e.into_inner()) = "killed".to_string();
-    *job.finished_ms.lock().unwrap_or_else(|e| e.into_inner()) = Some(now_ms());
-    terminate_job_process(&job);
-    true
-}
-
-fn jobs_map() -> &'static Mutex<HashMap<String, Arc<BgJob>>> {
-    BG_JOBS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn recalls_map() -> &'static Mutex<HashMap<String, Vec<String>>> {
-    BG_RECALLS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub(super) fn take_pending_bg_recalls(sid: &str) -> Vec<String> {
-    let mut map = recalls_map().lock().unwrap_or_else(|e| e.into_inner());
-    map.remove(sid).unwrap_or_default()
 }
 
 pub(super) fn append_shared_output(buf: &Arc<Mutex<String>>, chunk: &str) {
     if chunk.is_empty() {
         return;
     }
-    let mut out = buf.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = locked(buf);
     out.push_str(chunk);
     if out.len() > MAX_BG_OUTPUT_BYTES {
         let mut cut = out.len() - MAX_BG_OUTPUT_BYTES;
-        while cut < out.len() && !out.is_char_boundary(cut) {
+        while !out.is_char_boundary(cut) {
             cut += 1;
         }
         out.drain(..cut);
     }
 }
 
-fn append_job_output(job: &BgJob, chunk: &str) {
-    append_shared_output(&job.output, chunk);
-}
-
-fn decode_utf8_streaming(pending: &mut Vec<u8>, chunk: &[u8], eof: bool) -> String {
-    pending.extend_from_slice(chunk);
-    let mut out = String::new();
-    loop {
-        match std::str::from_utf8(pending) {
-            Ok(valid) => {
-                out.push_str(valid);
-                pending.clear();
-                break;
-            }
-            Err(err) => {
-                let valid_up_to = err.valid_up_to();
-                if valid_up_to > 0 {
-                    if let Ok(s) = std::str::from_utf8(&pending[..valid_up_to]) {
-                        out.push_str(s);
-                    }
-                    pending.drain(..valid_up_to);
-                }
-                if let Some(err_len) = err.error_len() {
-                    out.push('\u{FFFD}');
-                    pending.drain(..err_len);
-                } else {
-                    if eof && !pending.is_empty() {
-                        out.push('\u{FFFD}');
-                        pending.clear();
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    out
-}
-
-fn spawn_pipe_reader<R: Read + Send + 'static>(mut reader: R, job: Arc<BgJob>, is_stderr: bool) {
+/// stderr satır satır ayıklanır: PowerShell'in hata süsü parça sınırında bölünürse tanınmaz.
+fn spawn_pipe_reader<R: Read + Send + 'static>(mut reader: R, output: Arc<Mutex<String>>, is_stderr: bool) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        let mut pending = Vec::new();
-        let mut first_err = true;
+        let mut buf = [0u8; 8192];
+        let (mut undecoded, mut held, mut labeled) = (Vec::new(), String::new(), false);
         loop {
-            match reader.read(&mut buf) {
-                Ok(0) => {
-                    let tail = decode_utf8_streaming(&mut pending, &[], true);
-                    if !tail.is_empty() {
-                        if is_stderr {
-                            let cleaned = hooks::strip_ps_error_noise(&tail);
-                            if !cleaned.trim().is_empty() {
-                                if first_err {
-                                    append_job_output(&job, "\n[STDERR]\n");
-                                }
-                                append_job_output(&job, &cleaned);
-                            }
-                        } else {
-                            append_job_output(&job, &tail);
-                        }
+            let n = match reader.read(&mut buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                read => read.unwrap_or(0),
+            };
+            let text = decode_ps_utf8_streaming(&mut undecoded, &buf[..n], n == 0);
+            if is_stderr {
+                held.push_str(&text);
+                let ready = if n == 0 || held.len() > MAX_HELD_LINE_BYTES { held.len() } else { held.rfind('\n').map_or(0, |i| i + 1) };
+                let lines: String = held.drain(..ready).collect();
+                let cleaned = hooks::strip_ps_error_noise(&lines);
+                if !cleaned.trim().is_empty() {
+                    if !std::mem::replace(&mut labeled, true) {
+                        append_shared_output(&output, "\n[STDERR]\n");
                     }
-                    break;
+                    append_shared_output(&output, cleaned.trim_end());
+                    append_shared_output(&output, "\n");
                 }
-                Ok(n) => {
-                    let text = decode_utf8_streaming(&mut pending, &buf[..n], false);
-                    if text.is_empty() {
-                        continue;
-                    }
-                    if is_stderr {
-                        let cleaned = hooks::strip_ps_error_noise(&text);
-                        if !cleaned.trim().is_empty() {
-                            if first_err {
-                                append_job_output(&job, "\n[STDERR]\n");
-                                first_err = false;
-                            }
-                            append_job_output(&job, &cleaned);
-                        }
-                    } else {
-                        append_job_output(&job, &text);
-                    }
-                }
-                Err(_) => break,
+            } else {
+                append_shared_output(&output, &text);
+            }
+            if n == 0 {
+                return;
             }
         }
-    });
-}
-
-fn refresh_job_status(job: &BgJob) {
-    let mut child_guard = job.child.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(child) = child_guard.as_mut()
-        && let Ok(Some(exit_status)) = child.try_wait() {
-            let code = exit_status.code();
-            *job.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = code;
-            *job.finished_ms.lock().unwrap_or_else(|e| e.into_inner()) = Some(now_ms());
-            let mut st = job.status.lock().unwrap_or_else(|e| e.into_inner());
-            if *st != "killed" {
-                *st = if code == Some(0) {
-                    "done".to_string()
-                } else {
-                    "failed".to_string()
-                };
-            }
-            *child_guard = None;
-            if let Ok(mut sg) = job.slot_guard.lock() {
-                let _ = sg.take();
-            }
-            if let Ok(mut jg) = job.job_handle.lock() {
-                let _ = jg.take();
-            }
-        }
-}
-
-/// Bitmiş ancak henüz sorgulanmamış arka plan işlerini tarayıp slot ve Job handle'larını serbest bırakır.
-fn reap_finished_bg_jobs() {
-    let jobs: Vec<Arc<BgJob>> = jobs_map()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .cloned()
-        .collect();
-    for job in jobs {
-        refresh_job_status(&job);
-    }
+    })
 }
 
 fn tail_utf8_chars(s: &str, max_chars: usize) -> String {
-    let total = s.chars().count();
-    if total <= max_chars {
+    let Some((start, _)) = s.char_indices().rev().nth(max_chars.saturating_sub(1)).filter(|(start, _)| *start > 0) else {
         return s.to_string();
-    }
-    let skip = total - max_chars;
-    let tail: String = s.chars().skip(skip).collect();
-    format!("...[önceki {} karakter kırpıldı]...\n{}", skip, tail)
+    };
+    format!("...[önceki {} karakter kırpıldı]...\n{}", s[..start].chars().count(), &s[start..])
 }
 
-fn prune_finished_jobs(map: &mut HashMap<String, Arc<BgJob>>) {
-    if map.len() <= MAX_BG_JOBS_RETAINED {
-        return;
-    }
-    let mut finished: Vec<(String, i64)> = map
-        .iter()
-        .filter_map(|(id, j)| {
-            let st = j.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if st != "running" {
-                Some((id.clone(), j.started_ms))
-            } else {
-                None
-            }
-        })
-        .collect();
-    finished.sort_by_key(|(_, ts)| *ts);
-    let to_remove = map.len().saturating_sub(MAX_BG_JOBS_RETAINED);
-    for (id, _) in finished.into_iter().take(to_remove) {
-        map.remove(&id);
-    }
-}
-
-fn spawn_completion_watcher(job: Arc<BgJob>, state_opt: Option<Arc<AppState>>) {
-    let Some(sid) = job.session_id.clone() else { return };
-    let Some(state) = state_opt else { return };
-    let rt_handle = tokio::runtime::Handle::try_current().ok();
-    std::thread::spawn(move || {
-        loop {
-            refresh_job_status(&job);
-            let st = job.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if st != "running" {
-                if st == "killed" {
-                    return;
-                }
-                let mut notified = job.recall_notified.lock().unwrap_or_else(|e| e.into_inner());
-                if *notified {
-                    return;
-                }
-                *notified = true;
-                drop(notified);
-
-                std::thread::sleep(Duration::from_millis(120));
-                let exit_code = *job.exit_code.lock().unwrap_or_else(|e| e.into_inner());
-                let end_ms = job
-                    .finished_ms
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .unwrap_or_else(now_ms);
-                let elapsed_ms = end_ms.saturating_sub(job.started_ms).max(0);
-                let raw_out = job.output.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let tail = tail_utf8_chars(raw_out.trim_end(), 4000);
-                let recall_msg = format!(
-                    "[Arka Plan İşi Tamamlandı: {}] durum={}, çıkış={:?}, süre={}ms\nKomut: {}\nÇıktı:\n{}",
-                    job.id, st, exit_code, elapsed_ms, job.command, tail
-                );
-
-                // Atomik kilit sırası (active_streams -> BG_RECALLS) ile kayıp recall yarışını önle.
-                let pushed_to_active = {
-                    let streams = state.active_streams.lock().unwrap_or_else(|e| e.into_inner());
-                    let is_streaming_now = streams
-                        .get(&sid)
-                        .map(|j| j.inner.lock().map(|g| !g.done).unwrap_or(false))
-                        .unwrap_or(false);
-                    if is_streaming_now {
-                        let mut rmap = recalls_map().lock().unwrap_or_else(|e| e.into_inner());
-                        push_bg_recall_capped(&mut rmap, &sid, recall_msg.clone());
-                        BG_RECALL_SEQ.fetch_add(1, Ordering::Relaxed);
-                        true
-                    } else {
-                        false
-                    }
-                };
-
-                if !pushed_to_active {
-                    // Silinmiş oturuma recall gönderip hayalet oturum oluşturma.
-                    if !session_exists_in_db(&state.paths.session_db, &sid) {
-                        return;
-                    }
-                    BG_RECALL_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let port = crate::server::actual_web_port().unwrap_or(state.paths.web_port);
-                    let url = format!("http://127.0.0.1:{port}/api/sessions/{sid}/send");
-                    let http = state.http.clone();
-                    let internal_tok = crate::v4::auth_mw::internal_recall_token();
-                    let payload = json!({
-                        "content": recall_msg,
-                        "web_enabled": false,
-                        "reasoning_effort": "low"
-                    });
-                    let send_req = async move {
-                        let _ = http
-                            .post(&url)
-                            .header(crate::v4::auth_mw::INTERNAL_RECALL_HEADER, internal_tok)
-                            .json(&payload)
-                            .send()
-                            .await;
-                    };
-                    if let Some(ref handle) = rt_handle {
-                        handle.spawn(send_req);
-                    } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        handle.spawn(send_req);
-                    } else if let Ok(rt) = tokio::runtime::Runtime::new() {
-                        rt.block_on(send_req);
-                    }
-                }
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-    });
-}
-
+/// Süresi dolan kabuk komutunu arka plan işine çevirir; süreç kesilmez.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn promote_child_to_bg_job(
-    state_opt: Option<&Arc<AppState>>,
+    state: Option<&Arc<AppState>>,
     sid: Option<&str>,
-    cmd_str: &str,
+    command: &str,
     cwd: &Path,
     child: Child,
-    shared_output: Arc<Mutex<String>>,
+    output: Arc<Mutex<String>>,
+    readers: Vec<JoinHandle<()>>,
     started_ms: i64,
 ) -> (String, u32) {
-    let pid = child.id();
-    let per_job = job_for(&child);
-    let seq = BG_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
-    let job_id = format!("job_{seq}");
-    let job = Arc::new(BgJob {
-        id: job_id.clone(),
-        command: cmd_str.to_string(),
-        cwd: cwd.display().to_string(),
-        pid,
-        started_ms,
-        session_id: sid.map(String::from),
-        recall_notified: Mutex::new(false),
-        finished_ms: Mutex::new(None),
-        status: Mutex::new("running".to_string()),
-        exit_code: Mutex::new(None),
-        output: shared_output,
-        child: Mutex::new(Some(child)),
-        job_handle: Mutex::new(per_job),
-        slot_guard: Mutex::new(None),
-    });
-    // Pipe okuyucuları zaten başlatılmış olabilir; yoksa al ve bağla
-    {
-        let mut cg = job.child.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ch) = cg.as_mut() {
-            if let Some(out_r) = ch.stdout.take() {
-                spawn_pipe_reader(out_r, job.clone(), false);
-            }
-            if let Some(err_r) = ch.stderr.take() {
-                spawn_pipe_reader(err_r, job.clone(), true);
-            }
-        }
-    }
-    let mut map = jobs_map().lock().unwrap_or_else(|e| e.into_inner());
-    prune_finished_jobs(&mut map);
-    map.insert(job_id.clone(), job.clone());
-    drop(map);
-    spawn_completion_watcher(job, state_opt.cloned());
-    (job_id, pid)
+    let job = BgJob::track(state, sid, command, cwd, child, output, readers, started_ms);
+    (job.id.clone(), job.pid)
 }
 
-pub(super) fn try_exec_bg_job_tool(state: &AppState, name: &str, args: &Value) -> Option<String> {
-    try_exec_bg_job_tool_with_ctx(None, Some(state), None, name, args)
+fn start_job(state_arc: Option<&Arc<AppState>>, state: &AppState, sid: Option<&str>, args: &Value) -> Result<Arc<BgJob>, String> {
+    let command = text_arg(args, &["command", "cmd"]).ok_or("command gerekli")?;
+    guard::check_command(command).map_err(|reason| format!("Güvenlik engeli: {reason}"))?;
+    let cwd = resolve_command_cwd(state, sid, args)?;
+    // Sayım ile kayıt arasında başka iş açılmasın.
+    static STARTING: Mutex<()> = Mutex::new(());
+    let _starting = locked(&STARTING);
+    if all_jobs().iter().filter(|j| j.is_running()).count() >= MAX_CONCURRENT_BG_JOBS {
+        return Err(format!(
+            "Eşzamanlı arka plan işi sınırına ({MAX_CONCURRENT_BG_JOBS}) ulaşıldı; önce bitenleri bekleyin veya stop_background_job ile durdurun."
+        ));
+    }
+    let mut child = super::shell_host::command(command, &cwd, sid).spawn().map_err(|e| format!("Başlatma hatası: {e}"))?;
+    // Sıra önemlidir: önce uygulamanın işi, sonra bu işin kendi alt işi. Ters sırada alt iş
+    // uygulamanınkinin üstü olur ve kapatılınca bütün süreçleri götürür.
+    let _ = minus_core::assign_child_to_global_job(&child);
+    let output = Arc::new(Mutex::new(String::new()));
+    let readers = [
+        child.stdout.take().map(|pipe| spawn_pipe_reader(pipe, output.clone(), false)),
+        child.stderr.take().map(|pipe| spawn_pipe_reader(pipe, output.clone(), true)),
+    ];
+    Ok(BgJob::track(state_arc, sid, command, &cwd, child, output, readers.into_iter().flatten().collect(), now_ms()))
 }
 
-pub(super) fn try_exec_bg_job_tool_with_ctx(
-    state_arc: Option<&Arc<AppState>>,
-    state_ref: Option<&AppState>,
-    sid: Option<&str>,
-    name: &str,
-    args: &Value,
-) -> Option<String> {
-    let state = state_arc.map(|a| a.as_ref()).or(state_ref)?;
-    match name {
-        "run_background_job" => {
-            let cmd_str = args
-                .get("command")
-                .or_else(|| args.get("cmd"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            if cmd_str.is_empty() {
-                return Some(json!({ "ok": false, "error": "command gerekli" }).to_string());
-            }
-            if let Err(reason) = guard::check_command(cmd_str) {
-                return Some(json!({ "ok": false, "error": format!("Güvenlik engeli: {reason}") }).to_string());
-            }
-            let slot_guard = match BgSlotGuard::try_acquire(MAX_CONCURRENT_BG_JOBS) {
-                Some(g) => g,
-                None => {
-                    // Bitmiş ama view/list çağrılmadığı için slotunu tutan işleri süpür ve tekrar dene.
-                    reap_finished_bg_jobs();
-                    let Some(g) = BgSlotGuard::try_acquire(MAX_CONCURRENT_BG_JOBS) else {
-                        return Some(
-                            json!({
-                                "ok": false,
-                                "error": format!("Eşzamanlı arka plan işi sınırına ({MAX_CONCURRENT_BG_JOBS}) ulaşıldı; önce bitenleri bekleyin veya stop_background_job ile durdurun.")
-                            })
-                            .to_string(),
-                        );
-                    };
-                    g
-                }
-            };
-            let cwd = match resolve_command_cwd(state, sid, args) {
-                Ok(p) => p,
-                Err(e) => return Some(json!({ "ok": false, "error": e }).to_string()),
-            };
+fn text_arg<'a>(args: &'a Value, names: &[&str]) -> Option<&'a str> {
+    names.iter().find_map(|name| args.get(name)?.as_str()).map(str::trim).filter(|s| !s.is_empty())
+}
 
-            let mut cmd = super::shell_host::command(cmd_str, &cwd, sid);
+fn job_arg(args: &Value) -> Result<Arc<BgJob>, String> {
+    let id = text_arg(args, &["job_id", "id"]).ok_or("job_id gerekli")?;
+    find_job(id).ok_or_else(|| format!("Arka plan işi bulunamadı: {id}"))
+}
 
-            match cmd.spawn() {
-                Ok(mut child) => {
-                    // Sıra önemlidir: önce uygulamanın işi, sonra bu işin kendi alt işi. Ters sırada alt iş
-                    // uygulamanınkinin üstü olur ve kapatılınca bütün süreçleri götürür.
-                    let _ = minus_core::assign_child_to_global_job(&child);
-                    let per_job = job_for(&child);
-                    let pid = child.id();
-                    let seq = BG_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let job_id = format!("job_{seq}");
-                    let stdout_pipe = child.stdout.take();
-                    let stderr_pipe = child.stderr.take();
-                    let job = Arc::new(BgJob {
-                        id: job_id.clone(),
-                        command: cmd_str.to_string(),
-                        cwd: cwd.display().to_string(),
-                        pid,
-                        started_ms: now_ms(),
-                        session_id: sid.map(String::from),
-                        recall_notified: Mutex::new(false),
-                        finished_ms: Mutex::new(None),
-                        status: Mutex::new("running".to_string()),
-                        exit_code: Mutex::new(None),
-                        output: Arc::new(Mutex::new(String::new())),
-                        child: Mutex::new(Some(child)),
-                        job_handle: Mutex::new(per_job),
-                        slot_guard: Mutex::new(Some(slot_guard)),
-                    });
-                    if let Some(out_r) = stdout_pipe {
-                        spawn_pipe_reader(out_r, job.clone(), false);
-                    }
-                    if let Some(err_r) = stderr_pipe {
-                        spawn_pipe_reader(err_r, job.clone(), true);
-                    }
-                    let mut map = jobs_map().lock().unwrap_or_else(|e| e.into_inner());
-                    prune_finished_jobs(&mut map);
-                    map.insert(job_id.clone(), job.clone());
-                    drop(map);
-                    spawn_completion_watcher(job, state_arc.cloned());
-                    Some(
-                        json!({
-                            "ok": true,
-                            "job_id": job_id,
-                            "pid": pid,
-                            "status": "running",
-                            "recall": sid.is_some(),
-                            "cwd": cwd.display().to_string(),
-                            "command": cmd_str
-                        })
-                        .to_string(),
-                    )
-                }
-                Err(e) => Some(json!({ "ok": false, "error": format!("Başlatma hatası: {e}") }).to_string()),
-            }
-        }
-        "view_background_job" => {
-            let job_id = args
-                .get("job_id")
-                .or_else(|| args.get("id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            if job_id.is_empty() {
-                return Some(json!({ "ok": false, "error": "job_id gerekli" }).to_string());
-            }
-            let wait_ms = args
-                .get("wait_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                .min(10_000);
-            let tail_chars = args
-                .get("tail_chars")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(8000)
-                .clamp(500, 32_000) as usize;
+fn start_report(state_arc: Option<&Arc<AppState>>, state: &AppState, sid: Option<&str>, args: &Value) -> Result<Value, String> {
+    let job = start_job(state_arc, state, sid, args)?;
+    Ok(json!({ "ok": true, "job_id": job.id, "pid": job.pid, "status": "running", "recall": state_arc.is_some() && sid.is_some(), "cwd": job.cwd, "command": job.command }))
+}
 
-            let job_opt = {
-                let map = jobs_map().lock().unwrap_or_else(|e| e.into_inner());
-                map.get(job_id).cloned()
-            };
-            let Some(job) = job_opt else {
-                return Some(json!({ "ok": false, "error": format!("Arka plan işi bulunamadı: {job_id}") }).to_string());
-            };
+fn view_report(args: &Value) -> Result<Value, String> {
+    let job = job_arg(args)?;
+    let wait_ms = args.get("wait_ms").and_then(Value::as_u64).unwrap_or(0).min(10_000);
+    let tail_chars = args.get("tail_chars").and_then(Value::as_u64).unwrap_or(8000).clamp(500, 32_000) as usize;
+    drop(job.finished.wait_timeout_while(locked(&job.state), Duration::from_millis(wait_ms), |s| s.status == Status::Running));
+    let mut report = job.summary();
+    report.insert("ok".to_string(), json!(true));
+    report.insert("output".to_string(), json!(job.output_tail(tail_chars)));
+    Ok(Value::Object(report))
+}
 
-            if wait_ms > 0 {
-                let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
-                while std::time::Instant::now() < deadline {
-                    refresh_job_status(&job);
-                    if *job.status.lock().unwrap_or_else(|e| e.into_inner()) != "running" {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-            refresh_job_status(&job);
+fn list_report() -> Value {
+    let jobs: Vec<Value> = all_jobs()
+        .iter()
+        .map(|job| {
+            let mut s = job.summary();
+            s.insert("command".to_string(), json!(truncate_utf8_chars(&job.command, 200)));
+            Value::Object(s)
+        })
+        .collect();
+    json!({ "ok": true, "count": jobs.len(), "jobs": jobs })
+}
 
-            let status = job.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let exit_code = *job.exit_code.lock().unwrap_or_else(|e| e.into_inner());
-            let end_ms = job
-                .finished_ms
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .unwrap_or_else(now_ms);
-            let elapsed_ms = end_ms.saturating_sub(job.started_ms).max(0);
-            let out_raw = job.output.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let output = tail_utf8_chars(out_raw.trim_end(), tail_chars);
-
-            Some(
-                json!({
-                    "ok": true,
-                    "job_id": job.id,
-                    "pid": job.pid,
-                    "status": status,
-                    "exit_code": exit_code,
-                    "elapsed_ms": elapsed_ms,
-                    "cwd": job.cwd,
-                    "command": job.command,
-                    "output": output
-                })
-                .to_string(),
-            )
-        }
-        "list_background_jobs" => {
-            let jobs: Vec<Arc<BgJob>> = {
-                let map = jobs_map().lock().unwrap_or_else(|e| e.into_inner());
-                map.values().cloned().collect()
-            };
-            let mut items: Vec<Value> = Vec::with_capacity(jobs.len());
-            for job in jobs {
-                refresh_job_status(&job);
-                let status = job.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let exit_code = *job.exit_code.lock().unwrap_or_else(|e| e.into_inner());
-                let end_ms = job
-                    .finished_ms
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .unwrap_or_else(now_ms);
-                items.push(json!({
-                    "job_id": job.id,
-                    "pid": job.pid,
-                    "status": status,
-                    "exit_code": exit_code,
-                    "elapsed_ms": end_ms.saturating_sub(job.started_ms).max(0),
-                    "cwd": job.cwd,
-                    "command": truncate_utf8_chars(&job.command, 200)
-                }));
-            }
-            items.sort_by(|a, b| {
-                let sa = a.get("job_id").and_then(|v| v.as_str()).unwrap_or("");
-                let sb = b.get("job_id").and_then(|v| v.as_str()).unwrap_or("");
-                sa.cmp(sb)
-            });
-            Some(
-                json!({
-                    "ok": true,
-                    "count": items.len(),
-                    "jobs": items
-                })
-                .to_string(),
-            )
-        }
-        "stop_background_job" | "kill_background_job" => {
-            let job_id = args
-                .get("job_id")
-                .or_else(|| args.get("id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            if job_id.is_empty() {
-                return Some(json!({ "ok": false, "error": "job_id gerekli" }).to_string());
-            }
-            let job_opt = {
-                let map = jobs_map().lock().unwrap_or_else(|e| e.into_inner());
-                map.get(job_id).cloned()
-            };
-            let Some(job) = job_opt else {
-                return Some(json!({ "ok": false, "error": format!("Arka plan işi bulunamadı: {job_id}") }).to_string());
-            };
-
-            let pid = job.pid;
-            *job.recall_notified.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            *job.status.lock().unwrap_or_else(|e| e.into_inner()) = "killed".to_string();
-            *job.finished_ms.lock().unwrap_or_else(|e| e.into_inner()) = Some(now_ms());
-            terminate_job_process(&job);
-
-            Some(
-                json!({
-                    "ok": true,
-                    "job_id": job.id,
-                    "pid": pid,
-                    "status": "killed"
-                })
-                .to_string(),
-            )
-        }
-        _ => None,
+fn stop_report(args: &Value) -> Result<Value, String> {
+    let job = job_arg(args)?;
+    let stopped = job.stop();
+    let mut report = json!({ "ok": true, "job_id": job.id, "pid": job.pid, "status": job.summary()["status"] });
+    if !stopped {
+        report["note"] = json!("İş zaten bitmişti; durdurulacak süreç yok.");
     }
+    Ok(report)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) fn try_exec_bg_job_tool(state: &AppState, name: &str, args: &Value) -> Option<String> {
+    run_bg_job_tool(None, state, None, name, args).map(|result| result.unwrap_or_else(|e| e))
+}
+
+/// Arka plan işi araçları; ad bunlardan biri değilse `None`. Hata da modele aynı JSON biçiminde gider.
+pub(super) fn run_bg_job_tool(state_arc: Option<&Arc<AppState>>, state: &AppState, sid: Option<&str>, name: &str, args: &Value) -> Option<Result<String, String>> {
+    let report = match name {
+        "run_background_job" => start_report(state_arc, state, sid, args),
+        "view_background_job" => view_report(args),
+        "list_background_jobs" => Ok(list_report()),
+        "stop_background_job" | "kill_background_job" => stop_report(args),
+        _ => return None,
+    };
+    Some(report.map(|v| v.to_string()).map_err(|e| json!({ "ok": false, "error": e }).to_string()))
+}
+
+#[cfg(test)]
+pub(super) mod tests {
     use super::*;
+    use crate::server::tests::{bg_job_test_lock, make_test_state};
+
+    pub(in crate::server) struct TestDirGuard(pub PathBuf);
+    impl Drop for TestDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Her isteğe `delay` sonra `answer` diyen sahte modele bağlı uygulama ve modele giden istekler.
+    pub(in crate::server) async fn app_with_model(tag: &str, delay: Duration, answer: &'static str) -> (Arc<AppState>, TestDirGuard, Arc<Mutex<Vec<Value>>>) {
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let requests = seen.clone();
+        let model = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |Json(body): Json<Value>| {
+                locked(&requests).push(body);
+                async move {
+                    tokio::time::sleep(delay).await;
+                    let text = json!({ "choices": [{ "delta": { "content": answer }, "finish_reason": null }] });
+                    let sse = format!("data: {text}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n");
+                    ([(header::CONTENT_TYPE, "text/event-stream")], sse)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, model).await });
+        let (base, dir) = make_test_state(tag);
+        let mut paths = base.paths.clone();
+        paths.strata_port = port;
+        let state = Arc::new(AppState {
+            paths,
+            http: Client::new(),
+            metrics_lock: Mutex::new(()),
+            supervisor: ProcessSupervisor::new(),
+            active_streams: Mutex::new(HashMap::new()),
+            live_metrics: Mutex::new(LiveMetrics::default()),
+        });
+        (state, TestDirGuard(dir), seen)
+    }
+
+    async fn new_session(state: &Arc<AppState>) -> String {
+        let created = api_create_session(State(state.clone())).await;
+        let bytes = axum::body::to_bytes(created.into_body(), 64 * 1024).await.unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()["id"].as_str().unwrap().to_string()
+    }
+
+    pub(in crate::server) async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if check() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("beklenen olmadı: {what}");
+    }
+
+    fn saved_text(state: &AppState, sid: &str) -> String {
+        let conn = open_sqlite_ro(&state.paths.session_db).unwrap();
+        let mut rows = conn.prepare("SELECT message_json FROM session_items WHERE session_id = ?1 ORDER BY position").unwrap();
+        let all: Vec<String> = rows.query_map([sid], |r| r.get(0)).unwrap().flatten().collect();
+        all.join("\n")
+    }
+
+    /// Kabuk kurmadan gerçek bir süreci iş olarak izler.
+    fn run_cmd(script: &str) -> Arc<BgJob> {
+        let mut child = Command::new("cmd.exe").args(["/d", "/c", script]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let output = Arc::new(Mutex::new(String::new()));
+        let reader = spawn_pipe_reader(child.stdout.take().unwrap(), output.clone(), false);
+        BgJob::track(None, None, script, Path::new("."), child, output, vec![reader], now_ms())
+    }
+
+    fn wait_done(job: &BgJob) -> Value {
+        view_report(&json!({ "job_id": job.id, "wait_ms": 10_000 })).unwrap()
+    }
+
+    const LONG: &str = "ping -n 60 127.0.0.1 > nul";
 
     #[test]
-    fn decode_utf8_streaming_preserves_split_multibyte_chars() {
-        let s = "Türkçe şğüöçı karakter testi";
-        let bytes = s.as_bytes();
-        let mut pending = Vec::new();
-        let mut out = String::new();
-        // Split every 3 bytes (cuts right through 2-byte UTF-8 chars)
-        for chunk in bytes.chunks(3) {
-            out.push_str(&decode_utf8_streaming(&mut pending, chunk, false));
-        }
-        out.push_str(&decode_utf8_streaming(&mut pending, &[], true));
-        assert_eq!(out, s);
+    fn the_result_is_complete_and_survives_a_late_stop() {
+        let _serial = locked(bg_job_test_lock());
+        let job = run_cmd("(for /l %i in (1,1,3000) do @echo satir %i) & exit /b 3");
+        let report = wait_done(&job);
+        assert_eq!((&report["status"], &report["exit_code"]), (&json!("failed"), &json!(3)));
+        assert!(report["output"].as_str().unwrap().ends_with("satir 3000"), "son satır eksik");
+        let finished = locked(&job.state).finished_ms;
+        assert!(!stop_bg_job_by_id(&job.id), "biten iş durdurulamaz");
+        let late = stop_report(&json!({ "job_id": job.id })).unwrap();
+        assert_eq!(late["status"], "failed");
+        assert_eq!(locked(&job.state).finished_ms, finished);
     }
 
     #[test]
-    fn bg_recall_cap_and_slot_guard_enforce_limits() {
-        let mut map = HashMap::new();
-        for i in 0..25 {
-            push_bg_recall_capped(&mut map, "s1", format!("m{i}"));
+    fn stopping_ends_the_process_and_releases_the_slot() {
+        let _serial = locked(bg_job_test_lock());
+        assert!(!stop_bg_job_by_id("") && !stop_bg_job_by_id("yok"));
+        kill_all_bg_jobs();
+        let jobs: Vec<_> = (0..MAX_CONCURRENT_BG_JOBS).map(|_| run_cmd(LONG)).collect();
+        let (state, dir) = make_test_state("bg_slots");
+        let _dir = TestDirGuard(dir);
+        let refused = run_bg_job_tool(None, &state, None, "run_background_job", &json!({ "command": "echo 1" })).unwrap();
+        assert!(refused.unwrap_err().contains("sınırına"), "zaman aşımıyla arka plana alınan işler de sayılır");
+        let listed = list_bg_jobs_for_ui();
+        assert_eq!((&listed[0]["status"], &listed[0]["source"]), (&json!("running"), &json!("bg_job")));
+        for job in &jobs {
+            assert!(stop_bg_job_by_id(&job.id));
         }
-        assert_eq!(map["s1"].len(), MAX_BG_RECALLS_PER_SESSION);
-        assert_eq!(map["s1"].first().unwrap(), "m9");
-
-        let g1 = BgSlotGuard::try_acquire(1).expect("first slot");
-        assert!(BgSlotGuard::try_acquire(1).is_none());
-        drop(g1);
-        assert!(BgSlotGuard::try_acquire(1).is_some());
+        assert_eq!(bg_telemetry_snapshot().0, 0);
+        assert_eq!(wait_done(&jobs[0])["status"], "killed");
     }
 
     /// Kabuğun başlattığı asıl süreç (sunucu, izleyici) durdurma sonrası ayakta kalmamalı.
@@ -840,52 +638,106 @@ mod tests {
     }
 
     #[test]
-    fn ui_list_and_stop_bg_job_kills_real_process_and_handles_missing_id() {
-        #[cfg(windows)]
-        use std::os::windows::process::CommandExt;
+    fn waiting_on_a_job_returns_as_soon_as_it_ends() {
+        let _serial = locked(bg_job_test_lock());
+        let job = run_cmd("ping -n 2 127.0.0.1 > nul");
+        let started = Instant::now();
+        assert_eq!(wait_done(&job)["status"], "done");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    }
 
-        let _serial = crate::server::tests::bg_job_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-        assert!(!stop_bg_job_by_id(""));
-        assert!(!stop_bg_job_by_id("bg-does-not-exist-99999"));
+    #[test]
+    fn jobs_are_listed_in_start_order_with_ids_unique_to_this_run() {
+        let _serial = locked(bg_job_test_lock());
+        let ids: Vec<String> = (0..12).map(|_| run_cmd("exit").id.clone()).collect();
+        let listed: Vec<String> = list_report()["jobs"].as_array().unwrap().iter().map(|j| j["job_id"].as_str().unwrap().to_string()).filter(|id| ids.contains(id)).collect();
+        assert_eq!(listed, ids);
+        assert!(ids[0].matches('_').count() == 2, "yeniden açılışta `job_1` başka işi gösterirdi: {}", ids[0]);
+    }
 
-        let child = {
-            #[cfg(windows)]
-            {
-                let mut c = Command::new("powershell");
-                c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"]);
-                c.creation_flags(0x0800_0000);
-                c.spawn().expect("spawn powershell sleep")
+    #[test]
+    fn stderr_is_cleaned_by_line_even_when_it_arrives_in_pieces() {
+        struct Pieces(Vec<&'static [u8]>);
+        impl Read for Pieces {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                let piece = self.0.remove(0);
+                buf[..piece.len()].copy_from_slice(piece);
+                Ok(piece.len())
             }
-            #[cfg(not(windows))]
-            {
-                Command::new("sleep").arg("30").spawn().expect("spawn sleep")
-            }
-        };
-        let (job_id, _pid) = promote_child_to_bg_job(
-            None,
-            None,
-            "Start-Sleep -Seconds 30",
-            Path::new("."),
-            child,
-            Arc::new(Mutex::new(String::new())),
-            now_ms(),
-        );
+        }
+        let output = Arc::new(Mutex::new(String::new()));
+        let text = "Dosya bulunamad\u{131}\r\n    + Category";
+        let (a, b) = text.as_bytes().split_at(15);
+        let pieces = Pieces(vec![a, b, b"Info          : ObjectNotFound\r\n    + FullyQualified", b"ErrorId : PathNotFound\r\n", b"son"]);
+        spawn_pipe_reader(pieces, output.clone(), true).join().unwrap();
+        assert_eq!(*locked(&output), "\n[STDERR]\nDosya bulunamadı\nson\n");
+    }
 
-        let listed = list_bg_jobs_for_ui();
-        let found = listed
-            .iter()
-            .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(job_id.as_str()))
-            .expect("job must appear in list_bg_jobs_for_ui");
-        assert_eq!(found.get("status").and_then(|x| x.as_str()), Some("running"));
-        assert_eq!(found.get("source").and_then(|x| x.as_str()), Some("bg_job"));
+    #[test]
+    fn long_output_keeps_its_end() {
+        assert_eq!(tail_utf8_chars("şğüö", 4), "şğüö");
+        assert_eq!(tail_utf8_chars("abcşğ", 2), "...[önceki 3 karakter kırpıldı]...\nşğ");
+        let output = Arc::new(Mutex::new(String::new()));
+        for _ in 0..3 {
+            append_shared_output(&output, &"ğ".repeat(MAX_BG_OUTPUT_BYTES / 4));
+        }
+        append_shared_output(&output, "son");
+        assert!(locked(&output).len() <= MAX_BG_OUTPUT_BYTES && locked(&output).ends_with("ğson"));
+    }
 
-        assert!(stop_bg_job_by_id(&job_id));
+    #[test]
+    fn pending_recalls_are_capped_per_session() {
+        let mut map = HashMap::new();
+        for i in 0..25 {
+            push_bg_recall_capped(&mut map, "s1", format!("m{i}"));
+        }
+        assert_eq!((map["s1"].len(), map["s1"][0].as_str()), (MAX_BG_RECALLS_PER_SESSION, "m9"));
+    }
 
-        let listed_after = list_bg_jobs_for_ui();
-        let after = listed_after
-            .iter()
-            .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(job_id.as_str()))
-            .expect("stopped job record exists");
-        assert_eq!(after.get("status").and_then(|x| x.as_str()), Some("killed"));
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_finished_job_wakes_the_chat_without_cutting_the_user_off() {
+        let (state, _dir, seen) = app_with_model("bg_recall_busy", Duration::from_millis(900), "tamam").await;
+        let sid = new_session(&state).await;
+        let user_turn = start_turn(&state, &sid, &json!({ "content": "uzun soru" }), TurnStart::ReplaceActive).await.ok().unwrap();
+        let refused = start_turn(&state, &sid, &json!({ "content": "araya giren" }), TurnStart::OnlyIfIdle).await.err().unwrap();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        eventually("istek modele gitti", || !locked(&seen).is_empty()).await;
+        deliver_recall(&state, &tokio::runtime::Handle::current(), &sid, "[Arka Plan İşi Tamamlandı: job_x] derleme bitti".into());
+        eventually("haber modele ulaştı", || locked(&seen).iter().any(|r| r["messages"].to_string().contains("derleme bitti"))).await;
+        assert!(!locked(&user_turn.inner).cancelled, "kullanıcının turu kesildi");
+        eventually("iki yanıt da kaydedildi", || saved_text(&state, &sid).contains("uzun soru") && saved_text(&state, &sid).matches("tamam\"").count() >= 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn news_waits_for_the_next_message_when_there_is_no_model_or_the_user_stopped() {
+        let (state, dir) = make_test_state("bg_recall_offline");
+        let _dir = TestDirGuard(dir);
+        let sid = new_session(&state).await;
+        deliver_recall(&state, &tokio::runtime::Handle::current(), &sid, "haber".into());
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(take_pending_bg_recalls(&sid), ["haber"], "model yokken haber kayboldu");
+
+        let (state, _dir, seen) = app_with_model("bg_recall_stopped", Duration::from_secs(5), "tamam").await;
+        let sid = new_session(&state).await;
+        let turn = start_turn(&state, &sid, &json!({ "content": "soru" }), TurnStart::ReplaceActive).await.ok().unwrap();
+        eventually("istek modele gitti", || !locked(&seen).is_empty()).await;
+        deliver_recall(&state, &tokio::runtime::Handle::current(), &sid, "haber".into());
+        locked(&turn.inner).cancelled = true;
+        turn.notify.notify_waiters();
+        eventually("tur kapandı", || locked(&turn.inner).done && !locked(&state.active_streams).contains_key(&sid)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(locked(&state.active_streams).is_empty(), "durdurulan sohbet kendiliğinden yeniden başladı");
+        assert_eq!(take_pending_bg_recalls(&sid), ["haber"]);
+    }
+
+    #[tokio::test]
+    async fn news_for_a_deleted_chat_is_dropped() {
+        let (state, _dir, seen) = app_with_model("bg_recall_deleted", Duration::ZERO, "tamam").await;
+        deliver_recall(&state, &tokio::runtime::Handle::current(), "silinmis", "haber".into());
+        eventually("bekleyen silindi", || !locked(&BG_RECALLS).contains_key("silinmis")).await;
+        assert!(locked(&seen).is_empty() && !session_exists_in_db(&state.paths.session_db, "silinmis"));
     }
 }
