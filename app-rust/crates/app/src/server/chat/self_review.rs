@@ -85,6 +85,8 @@ struct Run {
     command: String,
     exit_code: Option<i64>,
     failed: bool,
+    /// Arka planda sürüyor: aracın "başarılı" demesi yalnızca işin başladığını gösterir.
+    background: bool,
     tail: String,
     step: usize,
 }
@@ -150,7 +152,8 @@ impl TurnLog {
             let failed = meta["is_error"] == json!(true);
             let goal = target(args);
             if matches!(tool.as_str(), "powershell" | "run_background_job") {
-                let run = Run { command: goal, exit_code: meta["exit_code"].as_i64(), failed, tail: tail_of(text, if failed { 400 } else { 160 }), step: self.step };
+                let background = !failed && (tool == "run_background_job" || text.contains("arka plan işine ("));
+                let run = Run { command: goal, exit_code: meta["exit_code"].as_i64(), failed, background, tail: tail_of(text, if failed { 400 } else { 160 }), step: self.step };
                 self.runs.push(run);
                 continue;
             }
@@ -259,11 +262,15 @@ impl TurnLog {
             out.push_str(&format!("- ({skipped} earlier ones left out)\n"));
         }
         for run in &self.runs[skipped..] {
+            if run.background {
+                out.push_str(&format!("- `{}` -> started in the background, its result is not known here\n", clip_middle(&run.command.replace('\n', " "), 200)));
+                continue;
+            }
             let result = match (run.exit_code, run.failed) {
                 (Some(0), false) => "exit code 0".to_string(),
                 (Some(code), _) => format!("exit code {code}, FAILED"),
                 (None, true) => "FAILED".to_string(),
-                (None, false) => "no exit code, it may still be running".to_string(),
+                (None, false) => "no exit code".to_string(),
             };
             out.push_str(&format!("- `{}` -> {result}: {}\n", clip_middle(&run.command.replace('\n', " "), 200), run.tail));
         }

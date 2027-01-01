@@ -103,6 +103,16 @@ fn code_that_was_never_run_is_pointed_out() {
 }
 
 #[test]
+fn a_started_background_job_is_not_a_result() {
+    let mut log = TurnLog::default();
+    step(&mut log, "run_background_job", json!({ "command": "npm run build" }), ("{\"ok\":true}", Some(0), false), None);
+    step(&mut log, "powershell", json!({ "command": "cargo test" }), ("Komut 60 sn sınırını aştığı için iptal edilmeden arka plan işine (job_2) dönüştürüldü (PID: 1).", Some(0), false), None);
+    let note = log.note("derle", &[], &[]);
+    assert_eq!(note.matches("result is not known here").count(), 2, "{note}");
+    assert!(!note.contains("exit code 0"), "{note}");
+}
+
+#[test]
 fn note_stays_small_for_large_work() {
     let dir = folder("buyuk");
     let mut log = TurnLog::default();
