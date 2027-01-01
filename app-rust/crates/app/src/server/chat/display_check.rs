@@ -4,14 +4,23 @@
 //! Sorun varsa modele ne yapacağını söyleyen kısa bir ileti döner; model çağrısı ve ekran kartı gerekmez.
 
 use crate::server::media_api::{ext_of, locate, media_type};
-use crate::server::with_db_write;
+use crate::server::{AppState, with_db_write};
 use rusqlite::params;
+use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::Path;
 
 const MAX_ITEMS: usize = 40;
 const CHARTS: [&str; 12] = ["bar", "column", "hbar", "line", "area", "pie", "donut", "doughnut", "scatter", "stacked", "point", "horizontal"];
+
+/// `Draft::settle` sonucu.
+pub(super) struct Settled {
+    /// Ekrandaki metin değiştiyse arayüze gidecek olay.
+    pub(super) event: Option<Value>,
+    /// Arada araç çalışmadıysa satır geçmişten çıkar; son yanıtın başına gelecek metin budur.
+    pub(super) head: Option<String>,
+}
 
 /// Yanıtta gösterilmek istenen tek şey: `![Ad](yol)` ya da chart, compare, gallery bloğu.
 #[derive(Clone, Debug)]
@@ -26,7 +35,7 @@ struct Shown {
 
 /// Görünmeyen içerik yüzünden modele geri gönderilen yanıt.
 pub(super) struct Draft {
-    pub(super) text: String,
+    text: String,
     /// Modele giden ileti.
     pub(super) message: String,
     shown: Vec<Shown>,
@@ -54,7 +63,7 @@ impl Draft {
     /// Model düzeltmeyi yazdıktan sonra ilk yanıttan kalması gereken metin. `later` ondan sonra yazdıklarıdır.
     /// Yerine çalışanı gelen bozuk içerik çıkarılır, yerine bir şey gelmeyen kalır. Model yanıtı baştan yazdıysa ilk
     /// yanıtın tamamı gereksizdir ve boş metin döner.
-    pub(super) fn mended(&self, root: &Path, sid: &str, later: &str) -> String {
+    fn mended(&self, root: &Path, sid: &str, later: &str) -> String {
         let works = |s: &&Shown| s.problems.is_empty();
         let already: Vec<&str> = self.shown.iter().filter(works).map(|s| s.name.as_str()).collect();
         let later_shown = find_shown(root, sid, later);
@@ -87,8 +96,32 @@ impl Draft {
         if cut.is_empty() { self.text.clone() } else { without(&self.text, cut) }
     }
 
+    /// Geri gönderilen yanıtı, `history` içindeki satırını ve diskteki kaydını son hâline getirir. `last` modelin ondan
+    /// sonraki son sözüdür; düzeltme yarım kaldıysa (`finished` yanlış) ilk yanıta dokunulmaz.
+    pub(super) async fn settle(self, state: &AppState, sid: &str, history: &mut Vec<Value>, row: usize, last: &str, finished: bool) -> Settled {
+        let said = history[row + 1..].iter().filter(|m| m["role"] == "assistant").filter_map(|m| m["content"].as_str());
+        let later = said.chain([last]).filter(|t| !t.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
+        let fixed = finished && !later.is_empty();
+        let alone = row + 1 == history.len();
+        let (root, db, sid, before) = (state.paths.root.clone(), state.paths.session_db.clone(), sid.to_string(), self.text.clone());
+        let text = tokio::task::spawn_blocking(move || {
+            let text = if fixed { self.mended(&root, &sid, &later) } else { self.text.clone() };
+            self.settle_row(&db, &sid, if alone { "" } else { &text });
+            text
+        })
+        .await
+        .unwrap_or_else(|_| before.clone());
+        if alone || text.is_empty() {
+            history.remove(row);
+        } else {
+            history[row]["content"] = json!(text);
+        }
+        let event = (text != before).then(|| json!({ "type": "answer_mended", "from": before, "to": text }));
+        Settled { event, head: alone.then_some(text) }
+    }
+
     /// Yanıt geri gönderilirken kaydedilen satırı son hâline getirir; boş metin satırı siler.
-    pub(super) fn settle_row(&self, session_db: &Path, sid: &str, text: &str) {
+    fn settle_row(&self, session_db: &Path, sid: &str, text: &str) {
         let settled = with_db_write(session_db, |conn| {
             let row = "id = (SELECT id FROM session_items WHERE session_id = ?1 AND json_extract(message_json, '$.role') = 'assistant'
                        AND json_extract(message_json, '$.tool_calls') IS NULL AND json_extract(message_json, '$.content') = ?2 ORDER BY position DESC LIMIT 1)";

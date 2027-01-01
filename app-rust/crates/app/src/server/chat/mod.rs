@@ -1028,38 +1028,17 @@ pub(super) async fn api_send_message(
         let mut saved_text = assistant_to_save.clone();
         if let Some((row, draft)) = returned_draft {
             let finished = !was_cancelled && !had_stream_error && !sent_stopped;
-            let later: Vec<&str> = db_tool_history[row + 1..]
-                .iter()
-                .filter(|m| m["role"] == "assistant")
-                .filter_map(|m| m["content"].as_str())
-                .chain([assistant_to_save.as_str()])
-                .filter(|t| !t.trim().is_empty())
-                .collect();
-            let later = finished.then(|| later.join("\n\n")).filter(|t| !t.is_empty());
-            let alone = row + 1 == db_tool_history.len();
-            let (root, db, sid) = (state_bg.paths.root.clone(), state_bg.paths.session_db.clone(), sid_bg.clone());
-            let settled = tokio::task::spawn_blocking(move || {
-                let text = later.map_or_else(|| draft.text.clone(), |later| draft.mended(&root, &sid, &later));
-                draft.settle_row(&db, &sid, if alone { "" } else { &text });
-                (draft, text)
-            })
-            .await;
-            if let Ok((draft, text)) = settled {
-                if text != draft.text {
-                    push(Bytes::from(format!("data: {}\n\n", json!({ "type": "answer_mended", "from": draft.text, "to": text }))));
-                }
-                if alone && assistant_to_save.trim().is_empty() {
+            let message = draft.message.clone();
+            let settled = draft.settle(&state_bg, &sid_bg, &mut db_tool_history, row, &assistant_to_save, finished).await;
+            if let Some(ev) = settled.event {
+                push(Bytes::from(format!("data: {ev}\n\n")));
+            }
+            if let Some(head) = settled.head {
+                if assistant_to_save.trim().is_empty() {
                     // Karşılıksız kalan uyarı geçmişte kalmaz; geçerli olan ilk yanıttır.
-                    messages.pop_if(|m| m["role"] == "user" && m["content"] == json!(draft.message));
+                    messages.pop_if(|m| m["role"] == "user" && m["content"] == json!(message));
                 }
-                if alone {
-                    db_tool_history.remove(row);
-                    saved_text = [text.as_str(), assistant_to_save.trim()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
-                } else if text.is_empty() {
-                    db_tool_history.remove(row);
-                } else {
-                    db_tool_history[row]["content"] = json!(text);
-                }
+                saved_text = [head.as_str(), assistant_to_save.trim()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
             }
         }
         let concurrent_active = state_bg
