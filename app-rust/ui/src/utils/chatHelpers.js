@@ -196,27 +196,6 @@ export function parsePartialJsonFields(raw) {
 }
 
 // Yardımcı: Araç çağrısını id veya isme göre yerinde güncelle (tekrar kart oluşmaz)
-export function summarizeToolArgs(args) {
-  if (!args) return "";
-  const parsed = parsePartialJsonFields(args);
-  if (parsed && typeof parsed === "object") {
-    if (parsed.command || parsed.cmd) {
-      return String(parsed.command || parsed.cmd).replace(/\s+/g, " ").trim().slice(0, 72);
-    }
-    if (parsed.path || parsed.file_path) {
-      const raw = String(parsed.path || parsed.file_path).trim();
-      return raw.split(/[\\/]/).pop() || raw.slice(0, 72);
-    }
-    const candidate = parsed.url || parsed.query || parsed.pattern || parsed.tool || parsed.name || parsed.title || "";
-    if (candidate) {
-      return String(candidate).replace(/\s+/g, " ").trim().slice(0, 72);
-    }
-  }
-  const s = String(args).replace(/\s+/g, " ").trim();
-  if (s.startsWith("{")) return "";
-  return s.slice(0, 72);
-}
-
 // Sunucunun kendi yazdığı geçici kimlik. Gerçek kimlikler de `call_<zaman>_<sıra>` olabilir; tur ve sıra sayısı kısadır.
 const PLACEHOLDER_CALL_ID = /^call_\d{1,4}_t?\d{1,3}$/;
 

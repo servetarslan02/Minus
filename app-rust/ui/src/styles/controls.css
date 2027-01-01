@@ -318,36 +318,11 @@ input[type="radio"] {
     transform: translateY(0);
   }
 }
-@keyframes modalIn {
-  from {
-    opacity: 0;
-    transform: scale(0.985) translateY(6px);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1) translateY(0);
-  }
-}
-.animate-fade-up {
-  animation: fadeInUp 0.18s ease both;
-}
-.animate-modal-in {
-  animation: modalIn 0.18s ease both;
-}
 
 @media (prefers-reduced-motion: reduce) {
-  .mark[data-busy],
-  .animate-fade-up,
-  .animate-modal-in {
+  .mark[data-busy] {
     animation: none;
   }
-}
-
-/* Açılan menü ve küçük pencere */
-.glass-panel {
-  border: 1px solid var(--border-strong);
-  background: var(--bg-popover);
-  box-shadow: var(--shadow-popover);
 }
 
 details > summary {
