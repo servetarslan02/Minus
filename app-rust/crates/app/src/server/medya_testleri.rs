@@ -107,3 +107,18 @@ async fn a_short_name_is_found_in_the_chats_own_folder() {
     assert!(info("grafik.png", "baska").await["error"].as_str().unwrap().contains("bulunamadı"));
     assert_eq!(info("../../../config.json", "abc-1").await["ok"], false);
 }
+
+#[tokio::test]
+async fn a_written_page_runs_in_its_own_closed_box() {
+    let site = Site::start("medya_onizleme").await;
+    let url = format!("{}/api/preview", site.base);
+    let made = Client::new().post(&url).json(&json!({ "html": "<script>document.body.textContent='çalıştı'</script>" })).send().await.unwrap().json::<Value>().await.unwrap();
+    let page = Client::new().get(&url).query(&[("id", made["id"].as_str().unwrap())]).send().await.unwrap();
+    let policy = page.headers()[h::CONTENT_SECURITY_POLICY].to_str().unwrap().to_string();
+    // Betik çalışır ama kökeni, interneti ve uygulamanın uçları yoktur.
+    assert!(policy.starts_with("sandbox allow-scripts;") && policy.contains("script-src 'unsafe-inline'"));
+    assert!(policy.contains("default-src 'none'") && policy.contains("connect-src 'none'") && !policy.contains("allow-same-origin"));
+    assert!(page.text().await.unwrap().contains("çalıştı"));
+    assert_eq!(Client::new().get(&url).query(&[("id", "yok")]).send().await.unwrap().status(), Code::NOT_FOUND);
+    assert_eq!(Client::new().post(&url).json(&json!({ "html": " " })).send().await.unwrap().status(), Code::BAD_REQUEST);
+}

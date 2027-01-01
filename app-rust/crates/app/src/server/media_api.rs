@@ -228,6 +228,37 @@ fn byte_range(spec: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> {
     if start >= len { Err(()) } else { Ok(Some((start, end))) }
 }
 
+const MAX_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PREVIEWS: usize = 24;
+static PREVIEWS: Mutex<std::collections::VecDeque<(String, String)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// Modelin yazdığı sayfayı önizleme için bellekte tutar, adresini döner. Arayüzün içine gömülen sayfa (srcdoc) arayüzün
+/// betik yasağını da devralır ve çalışmaz; ayrı adresten gelen sayfa aşağıdaki kendi kapalı politikasıyla çalışır.
+pub(super) async fn api_preview_create(Json(body): Json<Value>) -> Response {
+    let html = body["html"].as_str().unwrap_or_default();
+    if html.trim().is_empty() || html.len() > MAX_PREVIEW_BYTES {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Önizleme boş ya da 4 MB'tan büyük." }))).into_response();
+    }
+    let id = format!("{:016x}{:x}", std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), html), now_ms());
+    let mut all = PREVIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    while all.len() >= MAX_PREVIEWS {
+        all.pop_front();
+    }
+    all.push_back((id.clone(), html.to_string()));
+    Json(json!({ "ok": true, "id": id })).into_response()
+}
+
+pub(super) async fn api_preview_page(Query(q): Query<HashMap<String, String>>) -> Response {
+    let id = q.get("id").map(String::as_str).unwrap_or_default();
+    let html = PREVIEWS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| k == id).map(|(_, v)| v.clone());
+    let Some(html) = html else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "Önizlemenin süresi doldu; yeniden çalıştır." }))).into_response();
+    };
+    // `sandbox`: sayfanın kökeni yoktur; uygulamanın verisine, çerezine ve uçlarına ulaşamaz. İnternet de kapalıdır.
+    let policy = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store"), (header::CONTENT_SECURITY_POLICY, policy)], html).into_response()
+}
+
 pub(super) async fn api_local_image(state: State<Arc<AppState>>, headers: HeaderMap, query: Query<HashMap<String, String>>) -> Response {
     serve(state, headers, query, true).await
 }

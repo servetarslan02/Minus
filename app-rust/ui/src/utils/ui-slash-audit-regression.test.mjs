@@ -78,8 +78,9 @@ test("Tablo yalnız yerel uçtan okur, satırı sınırlar, aynı adlı sütunla
 test("HTML kendiliğinden çalışmaz, uzak dosya kendiliğinden yüklenmez", () => {
   const card = read("../components/media/CodeCard.jsx");
   assert.ok(card.includes("const [live, setLive] = useState(false);"));
-  assert.ok(card.includes('sandbox="allow-scripts" referrerPolicy="no-referrer"'));
-  assert.ok(!card.includes("allow-same-origin"));
+  const frame = read("../components/media/WebFrame.jsx");
+  assert.ok(frame.includes('sandbox="allow-scripts" referrerPolicy="no-referrer"'));
+  assert.ok(!card.includes("<iframe") && !frame.includes("allow-same-origin"));
   // Uzak resim düğmeye basılmadan istenmez: davranışı gosterim.test.mjs sınar.
 });
 

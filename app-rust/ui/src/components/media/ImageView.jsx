@@ -1,18 +1,13 @@
 import React, { useRef, useState } from "react";
 import { Globe, ImageOff, Maximize2 } from "lucide-react";
 import { PanelButton } from "../SidePanel.jsx";
-import { fetchLocal, useFile } from "./files.js";
+import { useFile } from "./files.js";
 import Lightbox from "./Lightbox.jsx";
 import { CopyButton, FileMenu, MediaError } from "./MediaCard.jsx";
 import { copyImage } from "../../utils/clipboard.js";
 import { basenameOf } from "../../utils/media.js";
 
 const MAX_HEIGHT = 440;
-
-const copyFrom = (src) => async () => {
-  const r = src.startsWith("data:") ? await fetch(src) : await fetchLocal(src);
-  await copyImage(await r.blob());
-};
 
 /** Resmin kendisi. Ölçüsü baştan bilindiği için yüklenirken yer ayrılır, tıklayınca büyür. */
 export function Picture({ src, name, path = "", width, height, caption = "", tile = false, menu, onError, note }) {
@@ -43,7 +38,7 @@ export function Picture({ src, name, path = "", width, height, caption = "", til
         </button>
         <span className="media-over">
           {note}
-          {!/^https?:/i.test(src) && <CopyButton label="Resmi kopyala" copy={copyFrom(src)} />}
+          {!/^https?:/i.test(src) && <CopyButton label="Resmi kopyala" copy={() => copyImage(src)} />}
           <PanelButton icon={Maximize2} label="Büyüt" iconClassName="!w-3.5 !h-3.5" onClick={() => setZoom(true)} />
           {menu}
         </span>

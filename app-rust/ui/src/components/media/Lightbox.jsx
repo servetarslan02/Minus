@@ -101,7 +101,7 @@ export default function Lightbox({ from, onClose }) {
             <span className="media-actions">
               <PanelButton icon={Minus} label="Uzaklaştır (−)" disabled={view.scale <= 1} onClick={() => zoom(1 / 1.5)} />
               <PanelButton icon={Plus} label="Yakınlaştır (+)" onClick={() => zoom(1.5)} />
-              {!/^https?:/i.test(shot.src) && <CopyButton key={at} label="Resmi kopyala" copy={async () => copyImage(await (await fetch(shot.src)).blob())} />}
+              {!/^https?:/i.test(shot.src) && <CopyButton key={at} label="Resmi kopyala" copy={() => copyImage(shot.src)} />}
               {shot.path && <PanelButton icon={FolderOpen} label="Klasörde göster" onClick={() => revealFile(shot.path).catch(() => {})} />}
               <Dialog.Close asChild>
                 <PanelButton icon={X} label="Kapat (Esc)" />

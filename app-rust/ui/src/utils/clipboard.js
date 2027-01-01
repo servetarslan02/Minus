@@ -18,15 +18,16 @@ export async function copyText(text) {
   }
 }
 
-export async function copyImage(blob) {
-  let png = blob;
-  if (blob.type !== "image/png") {
-    const bitmap = await createImageBitmap(blob);
-    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-    canvas.getContext("2d").drawImage(bitmap, 0, 0);
-    bitmap.close?.();
-    png = await canvas.convertToBlob({ type: "image/png" });
-  }
+/** Ekrandaki resmi PNG olarak panoya koyar. Resim öğesiyle okunur: SVG de olur, içerik politikası `fetch(data:)`'yı engeller. */
+export async function copyImage(src) {
+  const img = new Image();
+  img.src = src;
+  await img.decode();
+  const canvas = document.createElement("canvas");
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  canvas.getContext("2d").drawImage(img, 0, 0);
+  const png = await new Promise((ok, no) => canvas.toBlob((b) => (b ? ok(b) : no(new Error("Resim çok büyük"))), "image/png"));
   await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
 }
 

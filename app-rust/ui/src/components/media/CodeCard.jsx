@@ -1,11 +1,12 @@
-import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useMemo, useState } from "react";
 import { AppWindow, Code2, Eye, FileDiff, ListTree, PanelRight, Shapes, TextWrap } from "lucide-react";
 import CodeView from "../chat/CodeView.jsx";
 import { CsvBlock } from "../DataTableCard.jsx";
 import { PanelButton } from "../SidePanel.jsx";
 import { CompareView, Gallery, Picture } from "./ImageView.jsx";
 import MediaCard, { CopyButton, MediaState } from "./MediaCard.jsx";
-import { injectSrcDocCsp, svgImage } from "../../utils/safeHtml.js";
+import WebFrame from "./WebFrame.jsx";
+import { svgImage } from "../../utils/safeHtml.js";
 import { detectPrismLang } from "../../utils/codeTheme.js";
 import { readDiff, readImageList } from "../../utils/codeBlocks.js";
 
@@ -54,26 +55,6 @@ function Diff({ text, theme }) {
       <div className="media-code-body"><CodeView rows={rows.lines} lang={lang} theme={theme} signs /></div>
     </MediaCard>
   );
-}
-
-/** Yazdığı sayfa, uygulamaya ve internete erişemeyen kapalı bir çerçevede çalışır; boyunu kendisi bildirir. */
-function WebFrame({ html, theme }) {
-  const frame = useRef(null);
-  const [height, setHeight] = useState(260);
-  const doc = useMemo(() => {
-    const dark = theme !== "light";
-    const page = /<html[\s>]|<!doctype/i.test(html) ? html : `<!doctype html><html><head><meta charset="utf-8"><style>html{color-scheme:${dark ? "dark" : "light"}}body{margin:0;padding:16px;font-family:system-ui,sans-serif;background:${dark ? "#101216" : "#ffffff"};color:${dark ? "#eceef2" : "#16161a"}}</style></head><body>${html}</body></html>`;
-    return `${injectSrcDocCsp(page)}<script>(()=>{const tell=()=>parent.postMessage({minusHeight:Math.ceil(Math.max(document.body?document.body.scrollHeight:0,document.documentElement.getBoundingClientRect().height))},"*");new ResizeObserver(tell).observe(document.documentElement);addEventListener("load",tell);tell()})()</script>`;
-  }, [html, theme]);
-  useEffect(() => {
-    const on = (e) => {
-      const h = e.data?.minusHeight;
-      if (e.source === frame.current?.contentWindow && Number.isFinite(h)) setHeight(Math.min(640, Math.max(80, h)));
-    };
-    window.addEventListener("message", on);
-    return () => window.removeEventListener("message", on);
-  }, []);
-  return <iframe ref={frame} srcDoc={doc} title="Canlı önizleme" sandbox="allow-scripts" referrerPolicy="no-referrer" className="media-frame" style={{ height }} data-testid="inline-web-preview" />;
 }
 
 function Html({ text, lang, theme, onPreview }) {

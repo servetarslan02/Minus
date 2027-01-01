@@ -3,6 +3,7 @@ import { Check, Copy, RotateCcw } from "lucide-react";
 import { Tabs } from "radix-ui";
 import CodeView from "./chat/CodeView.jsx";
 import SidePanel, { PanelButton } from "./SidePanel.jsx";
+import WebFrame from "./media/WebFrame.jsx";
 import { detectPrismLang } from "../utils/codeTheme.js";
 import { injectSrcDocCsp } from "../utils/safeHtml.js";
 
@@ -22,17 +23,7 @@ function buildSrcDoc(lang, code, theme) {
     </style></head><body>${code}</body></html>`);
   }
 
-  if (lang === "mermaid") {
-    return "";
-  }
-
-  const trimmed = String(code || "").trimStart().toLowerCase();
-  if (trimmed.startsWith("<!doctype") || trimmed.startsWith("<html")) {
-    return injectSrcDocCsp(code);
-  }
-  return injectSrcDocCsp(`<!doctype html><html><head><meta charset="utf-8"><style>
-    html,body{margin:0;padding:16px;min-height:100%;box-sizing:border-box;background:${bg};color:${fg};font-family:system-ui,sans-serif;}
-  </style></head><body>${code}</body></html>`);
+  return "";
 }
 
 export default function ArtifactDrawer({ artifact, theme = "dark", width, onWidthWanted, onClose }) {
@@ -104,6 +95,8 @@ export default function ArtifactDrawer({ artifact, theme = "dark", width, onWidt
                 <MermaidBlock key={`mermaid-${reloadKey}`} code={artifact.code} />
               </Suspense>
             </div>
+          ) : artifact.lang !== "svg" ? (
+            <WebFrame key={`html-${reloadKey}`} html={artifact.code} theme={theme} fill />
           ) : (
             <iframe
               key={`${artifact.lang}-${reloadKey}`}

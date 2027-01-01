@@ -84,7 +84,7 @@ export default function Model3DViewer({ path, alt = "", full = false }) {
       return undefined;
     })().catch((e) => {
       if (stop.signal.aborted) return;
-      setError(/JSON|Unexpected|Unsupported|magic|format|offset|length|bounds/i.test(e?.message || "") ? "Model dosyası bozuk ya da yarım yazılmış." : e?.message || "Model açılamadı.");
+      setError(/JSON|Unexpected|Unsupported|magic|format|offset|length|bounds/i.test(e?.message || "") ? "Model dosyası bozuk ya da yarım yazılmış." : String(e?.message || "Model açılamadı.").slice(0, 160));
       setState("bad");
     });
     return () => {

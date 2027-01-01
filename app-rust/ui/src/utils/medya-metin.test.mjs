@@ -77,3 +77,13 @@ test("tür, adres ve ölçüler", () => {
   assert.deepEqual(zoomAt(v, 0.1), { scale: 1, x: 0, y: 0 });
   assert.equal(keepInside({ scale: 2, x: -900, y: 50 }, { w: 400, h: 400 }, { w: 400, h: 100 }).x, -200);
 });
+
+test("3B dosyanın içine gömülü doku ve veri, içerik politikasının kapattığı fetch(data:/blob:) ile okunmaz", async () => {
+  const { readFileSync } = await import("node:fs");
+  const scene = readFileSync(new URL("../components/media/scene3d.js", import.meta.url), "utf8");
+  const page = readFileSync(new URL("../../index.html", import.meta.url), "utf8");
+  const connect = /connect-src ([^;]*);/.exec(page)[1];
+  assert.ok(!/blob:|data:/.test(connect), "politika gevşetilmedi");
+  assert.ok(scene.includes(".register((parser) => insideFiles(parser, manager))"));
+  for (const f of ["media/ImageView.jsx", "media/Lightbox.jsx"]) assert.ok(!/fetch\((src|shot\.src)\)/.test(readFileSync(new URL(`../components/${f}`, import.meta.url), "utf8")), f);
+});

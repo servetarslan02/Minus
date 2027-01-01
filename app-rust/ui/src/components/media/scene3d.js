@@ -16,7 +16,7 @@ export async function readModel(data, ext, part, onMissing = () => {}) {
   const group = new THREE.Group();
   if (ext === "glb" || ext === "gltf") {
     const [{ GLTFLoader }, { MeshoptDecoder }] = await Promise.all([import("three/examples/jsm/loaders/GLTFLoader.js"), import("three/examples/jsm/libs/meshopt_decoder.module.js")]);
-    const loader = new GLTFLoader(manager).setMeshoptDecoder(MeshoptDecoder);
+    const loader = new GLTFLoader(manager).setMeshoptDecoder(MeshoptDecoder).register((parser) => insideFiles(parser, manager));
     const draco = await dracoFor(data, manager);
     if (draco) loader.setDRACOLoader(draco);
     try {
@@ -69,6 +69,24 @@ export async function readModel(data, ext, part, onMissing = () => {}) {
     return { root: group, clips: [], unit: "mm" };
   }
   throw new Error(`.${ext} biçimi burada açılamıyor.`);
+}
+
+/** İçerik politikası `fetch`'in data: ve blob: adreslerini açmasına izin vermez; gömülü doku ve veri başka yoldan okunur. */
+function insideFiles(parser, manager) {
+  parser.textureLoader = new THREE.TextureLoader(manager);
+  const files = parser.fileLoader;
+  const far = files.load.bind(files);
+  files.load = (url, onLoad, onProgress, onError) => {
+    const inside = /^data:[^,]*;base64,(.*)$/s.exec(url);
+    if (!inside) return far(url, onLoad, onProgress, onError);
+    try {
+      onLoad(Uint8Array.from(atob(inside[1]), (c) => c.charCodeAt(0)).buffer);
+    } catch (e) {
+      onError(e);
+    }
+    return undefined;
+  };
+  return { name: "MINUS_INSIDE_FILES" };
 }
 
 const safeDecode = (s) => {
