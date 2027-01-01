@@ -532,6 +532,13 @@ async fn forged_headers_plain_network_and_odd_requests() {
         let got = bed.pc(Method::POST, "/api/remote/pair/start").header(name, value).send().await.unwrap();
         assert!(matches!(got.status().as_u16(), 401 | 403), "{name}: {value}");
     }
+    // Tarayıcıya verilen çerez betikten okunmaz, başka siteden gitmez, şifresiz yoldan gitmez ve yalnızca okur.
+    let first = bed.phone(&key, Method::GET, "/api/sessions").send().await.unwrap();
+    let cookie = first.headers()["set-cookie"].to_str().unwrap().to_string();
+    assert!(cookie.contains("HttpOnly; SameSite=Strict; Secure") && !cookie.contains(&key), "{cookie}");
+    let cookie = cookie.split(';').next().unwrap();
+    assert_eq!(body(bed.phone("", Method::GET, "/api/sessions").header("cookie", cookie)).await.0, 200);
+    assert_eq!(body(bed.phone("", Method::POST, &send_path(&sid)).header("cookie", cookie).json(&json!({ "content": "selam" }))).await.0, 401);
     let send = |req: RequestBuilder| body(req.header("x-api-key", &key).json(&json!({ "content": "selam" })));
     assert_eq!(body(from_lan(Method::GET, "/api/sessions").header("x-api-key", &key)).await.0, 200);
     let (status, why) = send(from_lan(Method::POST, &send_path(&sid)).header("x-forwarded-proto", "https")).await;
