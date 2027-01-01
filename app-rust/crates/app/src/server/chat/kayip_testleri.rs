@@ -207,6 +207,7 @@ async fn old_chats_are_searched_and_recently_used_ones_stay_on_top() {
         for i in 0..600 {
             tx.execute("INSERT INTO sessions (id, created_at, title) VALUES (?1, ?2, ?3)", params![format!("yeni{i}"), format!("2026-06-01T{:02}:{:02}:00Z", i / 60, i % 60), format!("Sohbet {i}")])?;
         }
+        tx.execute("INSERT INTO session_items (session_id, position, item_type, message_json) SELECT id, 0, 'message', '{}' FROM sessions WHERE id LIKE 'yeni%'", [])?;
         tx.execute("INSERT INTO sessions (id, created_at, title) VALUES ('eski', '2025-01-01T00:00:00Z', 'IĞDIR planı')", [])?;
         tx.execute("INSERT INTO session_items (session_id, position, item_type, message_json, usage_json) VALUES ('eski', 0, 'message', '{}', ?1)", params![json!({ "updated_at_ms": now_ms() }).to_string()])?;
         tx.commit()

@@ -147,7 +147,7 @@ async fn turn_context(state: &Arc<AppState>, sid: &str, content: &str, recall: b
     let rag_vectors = if recall { tokio::time::timeout(RAG_VECTOR_PATIENCE, rag.query_vectors(&safe_query)).await.unwrap_or_default() } else { Vec::new() };
     let todos_path = session_todos_path(state, Some(sid));
     let paths = state.paths.clone();
-    let content = content.to_string();
+    let (content, chat) = (content.to_string(), sid.to_string());
     tokio::task::spawn_blocking(move || {
         let workspace = paths.root.to_string_lossy();
         let mut parts: Vec<String> = Vec::new();
@@ -165,6 +165,8 @@ async fn turn_context(state: &Arc<AppState>, sid: &str, content: &str, recall: b
             parts.push(rag_context(&rag, &content, &rag_vectors));
             parts.push(minus_memory::recall_similar_episodic_run(&paths.memory_db, &workspace, &content).unwrap_or_default());
         }
+        let previous = GenerationRunStore::new(&paths.data_dir).load_latest_checkpoint(&chat);
+        parts.push(previous.as_ref().and_then(minus_agent::context::unfinished_run_note).unwrap_or_default());
         parts.push(todos::format_plan_context(&todos::load_todos(&todos_path)));
         parts.retain(|p| !p.is_empty());
         parts.join("\n\n")
@@ -179,7 +181,7 @@ async fn turn_context(state: &Arc<AppState>, sid: &str, content: &str, recall: b
 /// Sohbetin klasörü ve oturum başı hafızası. Geçmişte zaten varsa yeniden yazılmaz; sıkıştırma onu özetlediyse geri gelir.
 async fn session_info(state: &Arc<AppState>, sid: &str, history: &[Value]) -> String {
     let root = &state.paths.root;
-    let folder = session_sandbox_dir(root, sid).unwrap_or_else(|| root.join("calismalar").join("genel"));
+    let folder = session_workspace(state, Some(sid));
     let line = format!("Session folder: `{}`", folder.display());
     let known = history_mentions(history, &line);
     let (session_db, chat) = (state.paths.session_db.clone(), sid.to_string());

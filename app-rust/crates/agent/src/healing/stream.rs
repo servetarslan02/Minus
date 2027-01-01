@@ -643,6 +643,7 @@ fn is_write_or_edit_tool(canon: &str) -> bool {
             | "create_directory"
             | "powershell"
             | "note_write"
+            | "note_delete"
             | "memory_add"
             | "manage_todos"
     )

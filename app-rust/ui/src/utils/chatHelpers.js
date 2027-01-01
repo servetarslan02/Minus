@@ -455,3 +455,18 @@ export function summarizeToolGroup(items) {
     runningBlock,
   };
 }
+
+/**
+ * Dalda kaynaktan gelen mesajlar: `inherited` kaçı kaynaktan, `folded` kaçı katlı durur. Kaynaktan gelen son soru ve
+ * yanıtı açık kalır ki dalın nereden sürdüğü görünsün.
+ */
+export function branchParts(messages, branch) {
+  if (!branch?.items) return { inherited: 0, folded: 0 };
+  let inherited = 0;
+  while (inherited < messages.length && Number.isInteger(messages[inherited].dbPosition) && messages[inherited].dbPosition < branch.items) inherited += 1;
+  const lastAsked = messages.slice(0, inherited).findLastIndex((m) => m.role === "user");
+  return { inherited, folded: Math.max(0, lastAsked) };
+}
+
+/** Sohbetin görünen adı; ilk mesajı yazılmamış dal kaynağının adıyla görünür. */
+export const sessionTitle = (s) => s?.title || (s?.branch?.title ? `Dal: ${s.branch.title}` : "Yeni görüşme");

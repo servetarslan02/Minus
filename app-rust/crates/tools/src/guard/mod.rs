@@ -10,7 +10,7 @@ use paths::{name_matches, Place};
 use shell::{is_flag, lower, Call, Shell, BUILT, PRINTERS, UNKNOWN};
 
 const EVAL: &str = "Güvenlik guard: dinamik kod değerlendirme (IEX / Invoke-Expression / Invoke-Command / ScriptBlock::Create / dinamik çağrı) engellendi. Komutu doğrudan yaz.";
-const SECRET: &str = "Güvenlik guard: korumalı sır veya kimlik doğrulama dosyasına kabuk erişimi engellendi.";
+const SECRET: &str = "Güvenlik guard: korumalı sır dosyası engellendi: Minus'un data klasöründeki auth.json (giriş ayarı), cloud-providers.json ve embed-config.json (API anahtarları) okunmaz ve değiştirilmez. Bu ayarları kullanıcı Minus'un Ayarlar ekranından yapar; başka yoldan deneme.";
 
 /// Minus'un `data` klasöründeki sır dosyaları.
 const SECRET_FILES: &[&str] = &["auth.json", "cloud-providers.json", "embed-config.json"];

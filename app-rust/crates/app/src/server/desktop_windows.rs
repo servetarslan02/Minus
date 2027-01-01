@@ -1,6 +1,6 @@
 //! `desktop_native.rs` içindeki araçların Windows çağrıları.
 use super::*;
-use crate::server::agent_mcp_bridge::{open_explorer_window_windows, parse_key_combo_vks, resolve_safe_mcp_output_path, win_native::{self, WinInfo}, MCP_IMAGE_SEQ};
+use crate::server::agent_mcp_bridge::{FileHome, open_explorer_window_windows, parse_key_combo_vks, resolve_safe_mcp_output_path, win_native::{self, WinInfo}, MCP_IMAGE_SEQ};
 use std::time::Instant;
 use windows::core::{w, BOOL, HSTRING};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
@@ -87,32 +87,32 @@ impl From<String> for Fail {
 
 type Step = Result<Done, Fail>;
 
-pub(in crate::server) fn run(root: &std::path::Path, caller: &Caller, tool: &str, args: &Value, has_terminator: bool) -> Option<String> {
+pub(in crate::server) fn run(home: &FileHome, caller: &Caller, tool: &str, args: &Value, has_terminator: bool) -> Option<String> {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     *WHO.lock().unwrap_or_else(|e| e.into_inner()) = Some(caller.clone());
     // Ölçekli ekranda (%125, %150) bütün koordinatlar gerçek piksel olsun.
     let old_dpi = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let out = answer(root, tool, args, has_terminator);
+    let out = answer(home, tool, args, has_terminator);
     if !old_dpi.0.is_null() {
         unsafe { SetThreadDpiAwarenessContext(old_dpi) };
     }
     out
 }
 
-fn answer(root: &std::path::Path, tool: &str, args: &Value, has_terminator: bool) -> Option<String> {
+fn answer(home: &FileHome, tool: &str, args: &Value, has_terminator: bool) -> Option<String> {
     if tool == "capture_screenshot" {
-        return Some(capture(root, args).unwrap_or_else(|e| format!("Hata: {e}")));
+        return Some(capture(home, args).unwrap_or_else(|e| format!("Hata: {e}")));
     }
     if tool == "execute_sequence" {
-        return Some(sequence(root, args));
+        return Some(sequence(home, args));
     }
     let started = Instant::now();
     let since = seen(|s| s.at.elapsed());
     match perform(tool, args, true) {
         Ok(done) if !done.acts => Some(done.text),
-        Ok(done) => Some(finish(root, done, started, since)),
+        Ok(done) => Some(finish(home, done, started, since)),
         Err(Fail::Unknown) => (!has_terminator).then(|| format!("Hata: '{tool}' masaüstü aracı yok. Kullanılabilenler: capture_screenshot, get_window_tree, get_applications_and_windows_list, open_application, activate_element, click_element, type_into_element, set_value, press_key_global, scroll_element, mouse_drag, wait_for_element, wait_for_change, set_coordinate_scale, execute_sequence.")),
-        Err(Fail::Moved) => Some(match show_monitor(root, None) {
+        Err(Fail::Moved) => Some(match show_monitor(home, None) {
             Ok(picture) => format!("Tıklanmadı: bu yer, sana gösterilen görüntüden sonra değişmiş. Yeni görüntüye göre karar ver.\n\n{picture}"),
             Err(e) => format!("Hata: hedef değişmiş, tıklanmadı; yeni görüntü alınamadı: {e}"),
         }),
@@ -226,7 +226,7 @@ fn scale_text(view: View) -> String {
     format!("Koordinatlar bu resme göre: sol üst (0, 0), sağ alt ({}, {}).", view.max.0, view.max.1)
 }
 
-fn save_picture(root: &std::path::Path, frame: &Frame, whole: bool) -> Result<(std::path::PathBuf, u32, u32), String> {
+fn save_picture(home: &FileHome, frame: &Frame, whole: bool) -> Result<(std::path::PathBuf, u32, u32), String> {
     let (w, h) = (frame.area.w as u32, frame.area.h as u32);
     let rgb: Vec<u8> = frame.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
     let full = image::RgbImage::from_raw(w, h, rgb).ok_or("Görüntü boyu tutarsız.")?;
@@ -239,7 +239,7 @@ fn save_picture(root: &std::path::Path, frame: &Frame, whole: bool) -> Result<(s
         image::imageops::resize(&full, pw, ph, image::imageops::FilterType::Triangle)
     };
     let seq = MCP_IMAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = resolve_safe_mcp_output_path(root, None, format!("ekran_{}_{seq}.png", minus_core::now_ms()))?;
+    let path = resolve_safe_mcp_output_path(home, None, format!("ekran_{}_{seq}.png", minus_core::now_ms()))?;
     write_png(&path, &small)?;
     Ok((path, pw, ph))
 }
@@ -253,22 +253,22 @@ fn write_png(path: &std::path::Path, img: &image::RgbImage) -> Result<(), String
 }
 
 /// Görüntüyü modele gösterilecek bağlantıyla döner ve koordinatların artık ona göre okunacağını kaydeder.
-fn show(root: &std::path::Path, frame: Frame, whole: bool) -> Result<String, String> {
-    let (path, _, _) = save_picture(root, &frame, whole)?;
+fn show(home: &FileHome, frame: Frame, whole: bool) -> Result<String, String> {
+    let (path, _, _) = save_picture(home, &frame, whole)?;
     let scale = scale_text(view_of(frame.area));
     set_seen(Seen { area: frame.area, frame: Some(frame), at: Instant::now(), refused: false });
     Ok(format!("{scale}\n![{SCREEN_IMAGE_LABEL}]({})", path.display()))
 }
 
-fn show_monitor(root: &std::path::Path, frame: Option<Frame>) -> Result<String, String> {
+fn show_monitor(home: &FileHome, frame: Option<Frame>) -> Result<String, String> {
     let frame = match frame {
         Some(f) => f,
         None => grab(monitor_around(view()?.area)?)?,
     };
-    show(root, frame, true)
+    show(home, frame, true)
 }
 
-fn capture(root: &std::path::Path, args: &Value) -> Result<String, String> {
+fn capture(home: &FileHome, args: &Value) -> Result<String, String> {
     let all = monitors();
     let src = args.get("region").filter(|v| v.is_object()).unwrap_or(args);
     let size = number(src.get("width").or_else(|| src.get("w"))).zip(number(src.get("height").or_else(|| src.get("h"))));
@@ -291,13 +291,13 @@ fn capture(root: &std::path::Path, args: &Value) -> Result<String, String> {
     let mut saved = String::new();
     if let Some(path) = text_arg(args, &["output_path", "save_path", "path"]) {
         // Kişi dosyayı istediyse tam boy kaydedilir; modele yine küçük resim gider.
-        let path = resolve_safe_mcp_output_path(root, Some(path), "ekran.png".into())?;
+        let path = resolve_safe_mcp_output_path(home, Some(path), "ekran.png".into())?;
         win_native::encode_bgra_to_png_wic(&path, frame.area.w as u32, frame.area.h as u32, &frame.bgra)?;
         saved = format!(" Tam boy kopya: {}.", path.display());
     }
     let size = format!("{}x{}", frame.area.w, frame.area.h);
     let more = if whole && all.len() > 1 { format!(" {} ekran var, ötekiler için monitor: 1-{}.", all.len(), all.len()) } else { String::new() };
-    Ok(format!("{what} ({size} piksel).{more}{saved}\n\n{}", show(root, frame, whole)?))
+    Ok(format!("{what} ({size} piksel).{more}{saved}\n\n{}", show(home, frame, whole)?))
 }
 
 /// Minus'un kendi penceresinin görünen parçaları (öndeyse hiçbiri). Sohbet yazı akıtırken sürekli değişir; bu, yapılan
@@ -373,15 +373,15 @@ fn change_text(change: Option<(Area, Duration)>, screen: View, waited: Duration)
     }
 }
 
-fn finish(root: &std::path::Path, done: Done, started: Instant, since: Option<Duration>) -> String {
+fn finish(home: &FileHome, done: Done, started: Instant, since: Option<Duration>) -> String {
     let result = (|| -> Result<String, String> {
-        let Some(before) = done.before else { return Ok(format!("\n\n{}", show_monitor(root, Some(grab(front_monitor()?)?))?)) };
+        let Some(before) = done.before else { return Ok(format!("\n\n{}", show_monitor(home, Some(grab(front_monitor()?)?))?)) };
         let screen = before.area;
         let (now, change) = settle(before, started, done.point, FIRST_CHANGE)?;
         let text = change_text(change, view_of(screen), started.elapsed());
         // İşlem başka ekranda pencere açtıysa onu göster.
         let now = if change.is_none() && front_monitor()? != screen { None } else { Some(now) };
-        Ok(format!("{text}\n\n{}", show_monitor(root, now)?))
+        Ok(format!("{text}\n\n{}", show_monitor(home, now)?))
     })();
     let ago = since.filter(|d| d.as_secs() >= 3).map(|d| format!(" (önceki görüntüden {} sn sonra)", d.as_secs())).unwrap_or_default();
     match result {
@@ -391,7 +391,7 @@ fn finish(root: &std::path::Path, done: Done, started: Instant, since: Option<Du
 }
 
 /// Adımları tek turda sırayla yapar; ilk hatada durur ve hangi adımda kaldığını söyler.
-fn sequence(root: &std::path::Path, args: &Value) -> String {
+fn sequence(home: &FileHome, args: &Value) -> String {
     let steps = ["steps", "items", "actions"].iter().find_map(|k| args.get(*k)?.as_array()).cloned().unwrap_or_default();
     if steps.is_empty() {
         return "Hata: execute_sequence için steps: [{tool, args}] gerekli.".to_string();
@@ -428,7 +428,7 @@ fn sequence(root: &std::path::Path, args: &Value) -> String {
         }
     }
     std::thread::sleep(Duration::from_millis(150));
-    let picture = show_monitor(root, None).unwrap_or_else(|e| format!("Görüntü alınamadı: {e}"));
+    let picture = show_monitor(home, None).unwrap_or_else(|e| format!("Görüntü alınamadı: {e}"));
     let done = lines.join("\n");
     match failed {
         Some(e) => format!("Hata: {e}\nYapılan adımlar:\n{done}\n\n{picture}"),

@@ -412,16 +412,14 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
             })
             .await;
         }
-        let session_goal = {
-            let db_p = state_bg.paths.session_db.clone();
-            let sid_g = sid_bg.clone();
-            let txt_g = content.clone();
+        let run_request = {
+            let (data_dir, sid, text) = (state_bg.paths.data_dir.clone(), sid_bg.clone(), content_bg.clone());
             tokio::task::spawn_blocking(move || {
-                upsert_session_goal_for_turn(&db_p, &sid_g, &txt_g)
+                let previous = GenerationRunStore::new(&data_dir).load_latest_checkpoint(&sid);
+                minus_agent::context::run_request(&text, previous.as_ref())
             })
             .await
-            .ok()
-            .flatten()
+            .unwrap_or_default()
         };
         let prep = prepare_chat_context(
             &state_bg,
@@ -728,7 +726,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                     "model": request_model,
                     "messages": messages.len(),
                     "context_len": round_prompt_tok,
-                    "goal_summary": session_goal.as_ref().map(|g| g.goal_summary.as_str()).unwrap_or(""),
+                    "request": run_request,
                     "completed_rounds": completed_rounds,
                     "last_tool": last_tool_name,
                     "mutated_paths": mutated_list
@@ -1419,7 +1417,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                 "model": request_model,
                 "messages": messages.len(),
                 "tool_calls": total_tool_calls,
-                "goal_summary": session_goal.as_ref().map(|g| g.goal_summary.as_str()).unwrap_or(""),
+                "request": run_request,
                 "completed_rounds": completed_rounds,
                 "last_tool": last_tool_name,
                 "mutated_paths": mutated_list
@@ -1461,11 +1459,7 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
         if !was_cancelled && !had_stream_error && total_tool_calls >= 2 && !turn_tools_used.is_empty() {
             let ep_db = state_bg.paths.memory_db.clone();
             let ep_ws = state_bg.paths.root.to_string_lossy().to_string();
-            let ep_goal = session_goal
-                .as_ref()
-                .map(|g| g.goal_summary.clone())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| content_bg.chars().take(280).collect());
+            let ep_goal = run_request.clone();
             let ep_tools = turn_tools_used.clone();
             let ep_lessons: String = saved_text.trim().chars().take(500).collect();
             tokio::task::spawn_blocking(move || {

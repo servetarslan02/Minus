@@ -113,9 +113,7 @@ test("main.jsx provides RootErrorBoundary and minus:live-error global dispatch",
   assert.ok(mainSrc.includes('new CustomEvent("minus:live-error"'));
 });
 
-test("CommandPalette and ChatOutline use Turkish locale-aware case folding", () => {
-  const outlineSrc = read("../components/chat/ChatOutline.jsx");
+test("CommandPalette uses Turkish locale-aware case folding", () => {
   assert.ok(cmdPaletteSrc.includes('import { foldTr } from "../utils/chatHelpers.js"'));
   assert.equal(foldTr("IŞIK İzmir ÇAĞRI"), foldTr("ışık izmir çağrı"));
-  assert.ok(outlineSrc.includes('toLocaleLowerCase("tr-TR")'));
 });

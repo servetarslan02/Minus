@@ -197,7 +197,8 @@ pub(super) fn sandbox_category_for_file(filename: &str) -> &'static str {
 pub(super) fn resolve_fs_tool_path(state: &AppState, sid: Option<&str>, p_str: &str, is_write: bool) -> PathBuf {
     let target = std::path::PathBuf::from(p_str);
     if target.is_absolute() {
-        return target;
+        let chat = sid.filter(|_| is_write && !target.exists()).and_then(|s| session_sandbox_dir(&state.paths.root, s));
+        return chat.and_then(|folder| agent_mcp_bridge::into_chat_folder(&state.paths.root, &folder, &target)).unwrap_or(target);
     }
     let in_ws = session_workspace(state, sid).join(&target);
     // Yalnızca adı verilen yeni dosya türüne göre alt klasöre konur; kökte zaten varsa yerinde kalır.
@@ -986,7 +987,19 @@ fn similar_paths(missing: &Path, workspace: &Path) -> String {
         let exact = (!name.contains(['*', '?', '[', '{'])).then(|| minus_tools::search::find_files(workspace, Path::new(""), &format!("**/{name}"), 3, protected_path_filter()).ok()).flatten();
         found = exact.unwrap_or_default().lines().filter_map(|l| l.split_once('\t')).map(|(p, _)| p.to_string()).collect();
     }
-    if found.is_empty() { ". find_files ile ara.".into() } else { format!(". Bunu mu aradın: {}", found.join(", ")) }
+    if !found.is_empty() {
+        return format!(". Bunu mu aradın: {}", found.join(", "));
+    }
+    // Yakın ad yok: var olan en yakın klasörde ne olduğu söylenir ki model bir sonraki adı da tahmin etmesin.
+    const SHOWN: usize = 30;
+    let listing = missing.ancestors().skip(1).find(|p| p.is_dir()).filter(|p| p.parent().is_some()).and_then(|dir| {
+        let mut names: Vec<String> = fs::read_dir(dir).ok()?.flatten().take(2_000).filter(|e| !is_protected_windows_path(&e.path())).map(|e| e.file_name().to_string_lossy().to_string() + if e.path().is_dir() { "/" } else { "" }).collect();
+        names.sort();
+        let more = names.len().saturating_sub(SHOWN);
+        names.truncate(SHOWN);
+        (!names.is_empty()).then(|| format!(". {} içinde olanlar: {}{}", shown(dir), names.join(", "), if more > 0 { format!(" ve {more} tane daha") } else { String::new() }))
+    });
+    listing.unwrap_or_default() + ". Adı tahmin etme, find_files ile ara."
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {

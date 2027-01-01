@@ -5,7 +5,7 @@ import { createApplyEventBatch } from "./sseEventBatch.js";
 import { classifyTerminalLine } from "./codeTheme.js";
 import { extractSessionFileChanges } from "./floatingDockLayout.js";
 import { clampMarks, collectFileChanges, lineDiff, newestFirst, toolDiffRows } from "./fileChanges.js";
-import { chatTotals, describeRun, describeTool, terminalLines, toolRuns, visitedPages } from "./toolActivity.js";
+import { describeRun, describeTool, terminalLines, toolRuns, visitedPages } from "./toolActivity.js";
 
 const tool = (name, args, extra = {}) => ({ type: "tool", id: `${name}-${JSON.stringify(args)}`, name, args: JSON.stringify(args), done: true, result: "", ...extra });
 const turn = (...blocks) => [{ role: "assistant", blocks }];
@@ -128,7 +128,7 @@ test("sunucunun ölçtüğü dosya değişikliği akıştan karta geçer", () =>
   let messages = [{ role: "assistant", live: true, blocks: [], meta: {} }];
   const apply = createApplyEventBatch({
     sid: "s", startTs: 1, turnMeta: {}, turnRef: { current: { decoded: 0, reasonTokens: 0 } }, autoSpeakRef: { current: false },
-    setMessages: (f) => (messages = f(messages)), setTokenMeta() {}, setSessionCtxById() {}, setBrowserOpen() {}, setBrowserRefreshTick() {},
+    setMessages: (f) => (messages = f(messages)), setSessionCtxById() {}, setBrowserOpen() {}, setBrowserRefreshTick() {},
   });
   apply([
     { type: "tool_call", tool_call: { id: "x", function: { name: "powershell", arguments: '{"command":"del a.txt"}' } } },
@@ -165,6 +165,5 @@ test("okunan sayfalar bir kez ve en sonki önde yazar; hatalı ve adressiz çağ
     ] },
   ];
   assert.deepEqual(visitedPages(messages).map((p) => [p.site, p.path]), [["ornek.com", "yazı"], ["rust-lang.org", ""]]);
-  assert.deepEqual(chatTotals(messages), { asked: 1, tools: 6, workedMs: 1500 });
   assert.deepEqual(visitedPages(undefined), []);
 });

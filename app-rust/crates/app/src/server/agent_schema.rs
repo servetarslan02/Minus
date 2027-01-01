@@ -555,7 +555,7 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "powershell",
-                "description": "Runs a PowerShell command: builds, tests, git, package managers, system commands. Not for reading, searching, listing or editing files; use read_file, search_files, find_files, list_directory, edit_file, write_file. Commands longer than 60 s become a background job automatically and you are notified when they finish.",
+                "description": format!("Runs a {} command: builds, tests, git, package managers, system commands. Not for reading, searching, listing or editing files; use read_file, search_files, find_files, list_directory, edit_file, write_file. Commands longer than 60 s become a background job automatically and you are notified when they finish.", shell_host::dialect()),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -960,6 +960,6 @@ mod schema_tests {
         ] {
             assert!(text.contains(name), "{name} şemadan düşmüş");
         }
-        assert!(text.chars().count() < 12_000, "{} harf", text.chars().count());
+        assert!(text.chars().count() < 12_200, "{} harf", text.chars().count());
     }
 }

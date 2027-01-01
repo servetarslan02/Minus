@@ -6,17 +6,8 @@ import { Button } from "../ui.jsx";
 import { EASE_OUT_EXPO } from "../MotionPrimitives.jsx";
 import { CopyBtn } from "./ChatWidgets.jsx";
 
-export default function UserMessageBubble({ m, idx, ctx }) {
-  const {
-    editingIdx,
-    editDraft,
-    setEditDraft,
-    saveEditAndResend,
-    cancelEditMessage,
-    streaming,
-    startEditMessage,
-    rewindMessage,
-  } = ctx;
+/** `editDraft` yalnız düzenlenen mesaja verilir. */
+const UserMessageBubble = React.memo(function UserMessageBubble({ m, idx, editing, editDraft, streaming, setEditDraft, saveEditAndResend, cancelEditMessage, startEditMessage, rewindMessage }) {
 
   return (
     <motion.div
@@ -26,7 +17,7 @@ export default function UserMessageBubble({ m, idx, ctx }) {
       transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
       className="relative flex flex-col items-end group min-w-0"
     >
-      {editingIdx === idx ? (
+      {editing ? (
         <div className="w-full max-w-[92%] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3.5 space-y-2.5">
           <textarea
             autoFocus
@@ -40,11 +31,11 @@ export default function UserMessageBubble({ m, idx, ctx }) {
               }
             }}
             rows={Math.min(8, Math.max(2, editDraft.split("\n").length + 1))}
-            className="ui-input w-full resize-y rounded-xl px-3.5 py-2.5 text-[14px] leading-relaxed"
+            className="ui-input w-full resize-y rounded-xl px-3.5 py-2.5 text-[15px] leading-relaxed"
           />
           <div className="flex items-center justify-end gap-2">
             <span className="text-[12px] text-[var(--text-muted)] mr-auto">
-              Bu mesajdan sonrası yenilenecek · Ctrl+Enter gönderir
+              Bu mesajdan sonrası yenilenir. Ctrl+Enter gönderir.
             </span>
             <Button size="xs" variant="ghost" onClick={cancelEditMessage} className="!h-8 !rounded-xl">
               İptal
@@ -62,7 +53,7 @@ export default function UserMessageBubble({ m, idx, ctx }) {
         </div>
       ) : (
         <>
-          <div className="max-w-[82%] rounded-[18px] bg-[var(--user-bubble-bg)] border border-[var(--border-subtle)] px-4 py-2.5 text-[var(--text-primary)] text-[14px] leading-[1.6] whitespace-pre-wrap break-words">
+          <div className="max-w-[82%] rounded-[18px] bg-[var(--user-bubble-bg)] border border-[var(--border-subtle)] px-4 py-2.5 text-[var(--text-primary)] text-[15px] leading-[1.6] whitespace-pre-wrap break-words">
             {m.image && <Picture src={m.image} name="Ekli resim" />}
             {m.content}
           </div>
@@ -98,4 +89,6 @@ export default function UserMessageBubble({ m, idx, ctx }) {
       )}
     </motion.div>
   );
-}
+});
+
+export default UserMessageBubble;

@@ -92,6 +92,7 @@ async fn serve(headless: bool, ready: &Sender<Result<String, StartError>>) -> Re
         active_streams: Mutex::new(HashMap::new()),
         live_metrics: Mutex::new(LiveMetrics::default()),
     });
+    sessions::forget_unused_sessions(&state.paths.session_db);
     background::spawn_all(&state);
     let app = build_api_router(state).into_make_service_with_connect_info::<SocketAddr>();
 

@@ -273,7 +273,7 @@ pub(super) fn app_names(name: &str) -> Vec<String> {
 }
 
 #[cfg(not(windows))]
-pub(super) fn run(_root: &std::path::Path, _who: &Caller, _tool: &str, _args: &Value, _has_terminator: bool) -> Option<String> {
+pub(super) fn run(_home: &agent_mcp_bridge::FileHome, _who: &Caller, _tool: &str, _args: &Value, _has_terminator: bool) -> Option<String> {
     None
 }
 

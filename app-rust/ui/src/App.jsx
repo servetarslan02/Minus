@@ -411,7 +411,6 @@ export default function App() {
   const [streaming, setStreaming] = useState(false);
   const [runningSessionIds, setRunningSessionIds] = useState([]);
   const [completedUnreadIds, setCompletedUnreadIds] = useState([]);
-  const [tokenMeta, setTokenMeta] = useState("");
   const [modelPopOpen, setModelPopOpen] = useState(false);
   const [svcPopOpen, setSvcPopOpen] = useState(false);
   const [slashOpen, setSlashOpen] = useState(false);
@@ -621,7 +620,7 @@ export default function App() {
   } = useSessionActions({
     sessionId, setSessionId, sessions, setSessions,
     messages, setMessages, setInput, setAttachUrl, setAttachedDocs, onMessagesCut,
-    setTokenMeta, streaming, setStreaming, setEditingIdx, setEditDraft,
+    streaming, setStreaming, setEditingIdx, setEditDraft,
     setRenamingId, setRenameDraft, setModelSwitching,
     setSessionCtxById, setLatestCheckpoint, setQueuedItems, setAtOpen,
     abortRef, streamingRef, activeSessionRef, atBottomRef, inputRef,
@@ -649,7 +648,7 @@ export default function App() {
     status,
     input, setInput, attachUrl, setAttachUrl, attachedDocs, setAttachedDocs,
     streaming, setStreaming, sessionId, setSessionId, setSessions,
-    messages, setMessages, setTokenMeta, setSessionCtxById, setQueuedItems,
+    messages, setMessages, setSessionCtxById, setQueuedItems, setLatestCheckpoint,
     setBrowserOpen, setBrowserRefreshTick, setSlashOpen, setAtOpen,
     setTodos,
     effort,
@@ -879,7 +878,7 @@ export default function App() {
         copyFolds(sid, res.id);
         await loadSessions();
         await openSession(res.id);
-        toast(`Yeni sohbet dalı açıldı: ${res.title || "[Dal]"}`);
+        setTimeout(() => inputRef.current?.focus(), 40);
       } else {
         toast(res?.error || "Dallandırma başarısız.", "err");
       }
@@ -888,23 +887,11 @@ export default function App() {
     }
   };
 
-  const handleResumeCheckpoint = useCallback(async () => {
-    const sid = activeSessionRef.current || sessionId;
-    if (!sid || streamingRef.current) return;
-    try {
-      const res = await api(`/api/sessions/${encodeURIComponent(sid)}/resume`, {
-        method: "POST",
-      });
-      if (res?.ok && res?.resume_prompt) {
-        setLatestCheckpoint(null);
-        sendMessageRef.current?.(res.resume_prompt);
-      } else {
-        toast?.(res?.error || "Checkpoint devam ettirilemedi.", "err");
-      }
-    } catch (e) {
-      toast?.(e?.message || "Checkpoint devam ettirilemedi.", "err");
-    }
-  }, [sessionId, toast]);
+  const resumeRun = () => {
+    if (!sessionId || streamingRef.current) return;
+    setLatestCheckpoint(null);
+    sendMessageRef.current?.("Kaldığın yerden devam et.");
+  };
 
   const actions = useStableActions({
     activateModel, attachAnyFile, attachImageFile, cancelEditMessage, cancelQueuedPrompt,
@@ -927,7 +914,7 @@ export default function App() {
     setEditDraft, setInput, setModelPopOpen, setPreviewArtifact, setRenameDraft, setSbFilter, setSbOpen,
     setSbSearch, setSlashIdx, setSlashOpen, setSvcPopOpen, setTheme, showScrollDown, slashIdx,
     slashNavByKeyRef, slashOpen, slashPopRef, slots, starredCount, status, strataUp, strataUpdating: strataUpdate.active, showStrataUpdate: strataUpdate.show, streaming,
-    svcPopOpen, svcPopRef, theme, tokenMeta, visibleSessions,
+    svcPopOpen, svcPopRef, theme, visibleSessions,
   }), [
     actions,
     activeCtx, activeEngineLabel, activeMissing, activeModel, activeSession, modelReady, archivedCount,
@@ -937,7 +924,7 @@ export default function App() {
     modelPopOpen, modelsData, modelUp, overviewOpen, previewArtifact, queuedItems, renameDraft,
     renamingId, reviewOpen, runningSessionIds, sbFilter, sbOpen, sbPeek, sbSearch, sessionId, sessions, setSbOpen,
     showScrollDown, slashIdx, slashOpen, slots, starredCount, status, strataUp, strataUpdate.active, strataUpdate.show, streaming, svcPopOpen,
-    theme, tokenMeta, visibleSessions,
+    theme, visibleSessions,
   ]);
   return (
     <div className="flex h-dvh w-screen app-glass-bg text-[var(--text-primary)] overflow-hidden">
@@ -993,7 +980,7 @@ export default function App() {
         {(() => {
           const home = messages.length === 0;
           const canvasW = viewportW - (sbOpen ? SIDEBAR_PX : 8) - 10;
-          const overviewVisible = overviewOpen && !home && !rightDrawerOpen && canvasW >= 760;
+          const overviewVisible = overviewOpen && !rightDrawerOpen && canvasW >= 760;
           // Açık güncelleme kartı mesaj kutusunun sağındaki sütuna girer, sohbet sola kayar; genel bakış da aynı sütundadır.
           const cardInColumn = strataUpdate.wanted && !strataUpdate.mini && !rightDrawerOpen && canvasW >= 900;
           const sideColumn = overviewVisible || cardInColumn;
@@ -1041,11 +1028,8 @@ export default function App() {
                       todos={todos}
                       streaming={streaming}
                       fileSummary={fileSummary}
-                      character={character}
-                      goalSummary={activeSession?.goal_summary || ""}
-                      goalConstraints={activeSession?.constraints || []}
                       latestCheckpoint={latestCheckpoint}
-                      onResumeCheckpoint={handleResumeCheckpoint}
+                      onResume={resumeRun}
                       onOpenReview={(focusPath = null) => openReviewPanel(focusPath)}
                       onClearTodos={clearAllTodos}
                       onAcceptAllChanges={onAcceptOrDismissDiff}

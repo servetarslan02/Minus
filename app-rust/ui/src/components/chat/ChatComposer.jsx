@@ -1,5 +1,5 @@
 import ComposerPopups from "./ComposerPopups.jsx";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Plus, ArrowRight, ArrowDown, Square, X, Mic, MicOff, Paperclip, Globe, Video, ChevronDown, ChevronRight } from "lucide-react";
 import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
@@ -89,7 +89,7 @@ function ModelList({ models, activeModel, onPick }) {
 }
 
 export default function ChatComposer({ ctx, padClassName = "", corner = null }) {
-  const { activateModel, activeCtx, activeModel, atFiles, atIdx, atOpen, attachAnyFile, attachedDocs, attachImageFile, attachUrl, character, characterBusy, compacting, pickCharacter, currentSessionCtx, effort, enqueuePrompt, fileRef, filteredCommands, input, inputRef, listening, liveMetrics, loadModels, messages, modelLoading, modelPopOpen, modelPopRef, modelsData, openStudio, pickWorkspaceFile, runBuiltinSlashCommand, runCompactSession, scrollToBottom, sendMessage, sessionId, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setEffort, setInput, setModelPopOpen, setSlashIdx, setSlashOpen, setSvcPopOpen, showScrollDown, slashIdx, slashNavByKeyRef, slashOpen, slots, stopStream, streaming, toast, toggleMic, tokenMeta } = ctx;
+  const { activateModel, activeCtx, activeModel, atFiles, atIdx, atOpen, attachAnyFile, attachedDocs, attachImageFile, attachUrl, character, characterBusy, compacting, pickCharacter, currentSessionCtx, effort, enqueuePrompt, fileRef, filteredCommands, input, inputRef, listening, liveMetrics, loadModels, messages, modelLoading, modelPopOpen, modelPopRef, modelsData, openStudio, pickWorkspaceFile, runBuiltinSlashCommand, runCompactSession, scrollToBottom, sendMessage, sessionId, setAtIdx, setAtOpen, setAtQuery, setAttachedDocs, setAttachUrl, setEffort, setInput, setModelPopOpen, setSlashIdx, setSlashOpen, setSvcPopOpen, showScrollDown, slashIdx, slashNavByKeyRef, slashOpen, slots, stopStream, streaming, toast, toggleMic } = ctx;
   const queueMode = Boolean(streaming || compacting || modelLoading);
   const [storedHistory, setStoredHistory] = useState(() => loadInputHistory());
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
@@ -107,6 +107,25 @@ export default function ChatComposer({ ctx, padClassName = "", corner = null }) 
     window.addEventListener("pointerdown", onDown);
     return () => window.removeEventListener("pointerdown", onDown);
   }, [plusMenuOpen]);
+
+  // Kutunun boyu hep içindeki metinden çıkar; metin nereden gelirse gelsin (yazma, geri alma, geçmiş, ses).
+  useLayoutEffect(() => {
+    const box = inputRef.current;
+    if (!box) return undefined;
+    const fit = () => {
+      box.style.height = "auto";
+      box.style.height = `${Math.min(220, box.scrollHeight)}px`;
+    };
+    fit();
+    let width = box.clientWidth;
+    const seen = new ResizeObserver(() => {
+      if (box.clientWidth === width) return;
+      width = box.clientWidth;
+      fit();
+    });
+    seen.observe(box);
+    return () => seen.disconnect();
+  }, [input, inputRef]);
 
   const recordSentPrompt = (txt) => {
     if (String(txt || "").trim()) {
@@ -257,8 +276,6 @@ export default function ChatComposer({ ctx, padClassName = "", corner = null }) 
                   const val = e.target.value;
                   historyNavRef.current = { cursor: -1, draft: "" };
                   setInput(val);
-                  e.target.style.height = "auto";
-                  e.target.style.height = Math.min(220, e.target.scrollHeight) + "px";
                   const isSlash = val.startsWith("/") && !val.includes(" ");
                   setSlashOpen(isSlash);
                   if (isSlash) {
@@ -363,8 +380,6 @@ export default function ChatComposer({ ctx, padClassName = "", corner = null }) 
                         setInput(res.nextInput);
                         requestAnimationFrame(() => {
                           if (!inputRef.current) return;
-                          inputRef.current.style.height = "auto";
-                          inputRef.current.style.height = Math.min(220, inputRef.current.scrollHeight) + "px";
                           const pos = res.nextInput.length;
                           inputRef.current.setSelectionRange(pos, pos);
                         });
@@ -384,8 +399,6 @@ export default function ChatComposer({ ctx, padClassName = "", corner = null }) 
                         setInput(res.nextInput);
                         requestAnimationFrame(() => {
                           if (!inputRef.current) return;
-                          inputRef.current.style.height = "auto";
-                          inputRef.current.style.height = Math.min(220, inputRef.current.scrollHeight) + "px";
                           const pos = res.nextInput.length;
                           inputRef.current.setSelectionRange(pos, pos);
                         });
@@ -676,11 +689,6 @@ export default function ChatComposer({ ctx, padClassName = "", corner = null }) 
               </div>
             </div>
 
-            {tokenMeta && (
-              <div className="text-center text-[11px] text-[var(--text-muted)] mt-1.5">
-                {tokenMeta}
-              </div>
-            )}
           </div>
          </div>
         </div>

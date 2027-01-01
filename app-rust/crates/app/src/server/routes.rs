@@ -12,7 +12,6 @@ pub(super) fn build_api_router(state: Arc<AppState>) -> Router {
                 .route("/api/sessions/{id}/character", get(characters::api_session_character).post(characters::api_set_session_character))
                 .route("/api/sessions/{id}/sandbox", get(api_session_sandbox))
                 .route("/api/sessions/{id}/checkpoint", get(api_session_checkpoint))
-                .route("/api/sessions/{id}/resume", post(api_resume_session))
                 .route("/api/sessions/{id}/send", post(api_send_message))
                 .route("/api/sessions/{id}/stream", get(api_stream_reattach))
                 .route("/api/sessions/{id}/stop", post(api_stop_stream))

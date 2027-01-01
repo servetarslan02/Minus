@@ -175,7 +175,7 @@ async fn list_once(state: &AppState, ns: &str) -> Result<(), String> {
 }
 
 /// Ajanın MCP çağrısı; hatada doğru çağrı biçimini ekler.
-pub(super) async fn call(state: &Arc<AppState>, ns: &str, tool: &str, args: &Value) -> Result<Value, String> {
+pub(super) async fn call(state: &Arc<AppState>, chat: Option<&str>, ns: &str, tool: &str, args: &Value) -> Result<Value, String> {
     if permission_mode(state, ns).is_none() {
         // Minus'un kendi ad alanları ve tanınmayan sunucular.
         return dispatch_universal_tool(state, ns, tool, args).await;
@@ -183,12 +183,12 @@ pub(super) async fn call(state: &Arc<AppState>, ns: &str, tool: &str, args: &Val
     if !ns.eq_ignore_ascii_case("unity") {
         list_once(state, ns).await?;
     }
-    let (result, root) = (invoke(state, ns, tool, args).await, state.paths.root.clone());
+    let (result, home) = (invoke(state, ns, tool, args).await, FileHome::new(&state.paths.root, chat));
     let text = match result {
         // Modele görselin base64'ü değil, kaydedildiği yer verilir.
         Ok(v) if v.get("content").is_some_and(Value::is_array) => {
             let label = format!("{ns} görseli");
-            tokio::task::spawn_blocking(move || Ok(json!({ "text": mcp_content_text(&root, &v, None, "mcp", &label) }))).await.unwrap_or_else(|e| Err(format!("MCP görev hatası: {e}")))
+            tokio::task::spawn_blocking(move || Ok(json!({ "text": mcp_content_text(&home, &v, None, "mcp", &label) }))).await.unwrap_or_else(|e| Err(format!("MCP görev hatası: {e}")))
         }
         other => other,
     };
@@ -232,9 +232,9 @@ mod tests {
         }
         assert!(check_http_permission(&state, McpPermissionMode::AlwaysAsk, "uzak", "rag_search").await.is_err());
 
-        let answer = call(&state, "uzak", "notes_list", &json!({ "_gizli": 1 })).await.unwrap();
+        let answer = call(&state, None, "uzak", "notes_list", &json!({ "_gizli": 1 })).await.unwrap();
         assert!(answer["text"].is_string(), "{answer}");
-        let error = call(&state, "uzak", "olmayan", &json!({})).await.unwrap_err();
+        let error = call(&state, None, "uzak", "olmayan", &json!({})).await.unwrap_err();
         assert!(error.contains("Bilinmeyen MCP aracı"), "{error}");
         assert_eq!(forget(&state, "uzak").await, 1);
         server.abort();
@@ -258,7 +258,7 @@ mod tests {
     #[test]
     fn images_become_files_and_embedded_documents_become_text() {
         let (state, dir) = crate::server::tests::make_test_state("mcp_gorsel");
-        let text = |v: Value| mcp_content_text(&state.paths.root, &v, None, "mcp", "Görsel");
+        let text = |v: Value| mcp_content_text(&FileHome::new(&state.paths.root, Some("s1")), &v, None, "mcp", "Görsel");
         let image = text(json!({ "content": [{ "type": "text", "text": "bak" }, { "type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png" }] }));
         let path = image.split_once("](").unwrap().1.trim_end_matches(')');
         assert!(image.starts_with("bak\n") && !image.contains("iVBOR"), "{image}");

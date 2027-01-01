@@ -206,7 +206,7 @@ pub(super) fn resolve_local_npm_mcp(state: &AppState, ns: &str) -> Option<(Strin
 /// HTTP ucundan çalıştırılabilen yerleşik araçlar. Kabuk, dosya yazma, tarayıcı ve masaüstü buradan açılmaz.
 pub(super) const HTTP_TOOLS: &[&str] = &[
     "analyze_project", "ast_search", "create_skill", "find_tool", "read_skill", "search_skills", "manage_todos",
-    "web_search", "web_fetch_content", "session_search", "notes_list", "note_read", "note_write", "note_search",
+    "web_search", "web_fetch_content", "session_search", "notes_list", "note_read", "note_write", "note_delete", "note_search",
     "memory_search", "memory_add", "memory_add_temp", "memory_update", "memory_delete", "memory_status", "memory_consolidate",
     "memory_archive", "memory_graph_add", "memory_graph_query",
 ];

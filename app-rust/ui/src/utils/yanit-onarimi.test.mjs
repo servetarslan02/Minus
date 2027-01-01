@@ -29,7 +29,7 @@ test("akıştaki düzeltme olayı son yanıta uygulanır", () => {
   let messages = [{ role: "assistant", blocks: [], live: true, meta: {} }];
   const apply = createApplyEventBatch({
     sid: "s", turnMeta: {}, turnRef: { current: { decoded: 0 } }, setMessages: (f) => (messages = f(messages)),
-    setTokenMeta: () => {}, setSessionCtxById: () => {}, activeSessionRef: { current: "s" },
+    setSessionCtxById: () => {}, activeSessionRef: { current: "s" },
   });
   apply([{ type: "agent_choice", content: "Özet ![a](yok.png)" }, { type: "agent_choice", content: "\n\n" }]);
   apply([{ type: "reasoning", content: "düşünce" }, { type: "agent_choice", content: "![a](var.png)" }, { type: "answer_mended", from: "Özet ![a](yok.png)", to: "Özet" }]);

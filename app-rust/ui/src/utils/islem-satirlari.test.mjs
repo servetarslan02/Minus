@@ -16,7 +16,7 @@ const { default: Bubble } = await import("../components/chat/AssistantMessageBub
 const { upsertToolBlock } = await import("./chatHelpers.js");
 
 const visible = (m, ctx = {}) =>
-  renderToStaticMarkup(React.createElement(Bubble, { m, idx: 0, ctx: { messages: [], liveMetrics: {}, theme: "dark", ...ctx } }))
+  renderToStaticMarkup(React.createElement(Bubble, { m, idx: 0, liveMetrics: {}, theme: "dark", ...ctx }))
     .replace(/<[^>]+>/g, "")
     .replace(/&gt;/g, ">").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#x27;/g, "'");
 const times = (text, part) => text.split(part).length - 1;
@@ -54,7 +54,7 @@ test("arka plan işinin güncel çıktısı kendi satırında kalır, işe her b
   assert.equal(started[0].bgJobId, "job_x1y2_3", "iş kimliği açılış ekiyle gelir");
   const job = { type: "tool", id: "j", name: "run_background_job", args: '{"command":"npm run dev"}', done: true, bgJobId: "job_1", isBackground: true, result: '{"job_id":"job_1","pid":42,"status":"running"}' };
   const look = (id) => ({ type: "tool", id, name: "view_background_job", args: '{"job_id":"job_1"}', done: true, result: '{"job_id":"job_1","pid":42,"status":"running","output":"hazır"}' });
-  const text = visible(live([job, look("v1"), look("v2")]), { slots: { bg_jobs: [{ job_id: "job_1", pid: 42, status: "running", started_at_ms: Date.now() }] } });
+  const text = visible(live([job, look("v1"), look("v2")]), { jobsById: new Map([["job_1", { job_id: "job_1", pid: 42, status: "running", started_at_ms: Date.now() }]]) });
   assert.equal(times(text, "npm run dev"), 1);
   assert.equal(times(text, "İşin çıktısına"), 0);
 });
@@ -88,7 +88,7 @@ test("aynı oturumda işlem satırı, dosya kutusu, genel bakış ve değişikli
   };
   const summary = collectFileChanges([m]);
   const text = (type, props) => renderToStaticMarkup(React.createElement(type, props)).replace(/<(script|style)[\s\S]*?<\/\1>/g, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
-  const bubble = text(Bubble, { m, idx: 0, ctx: { messages: [m], liveMetrics: {}, theme: "dark" } });
+  const bubble = text(Bubble, { m, idx: 0, liveMetrics: {}, theme: "dark" });
   const overview = text(OverviewPanel, { messages: [m], fileSummary: summary });
   const review = text(ReviewPanel, { files: summary.files, allSessionFiles: summary.files, onWidthWanted: () => {}, width: 540 });
   const total = /\+9 −10/;
@@ -112,7 +112,7 @@ test("hata metni çalışma klasöründeki dosyayı kısa yoluyla yazar, modele 
 });
 
 test("yanıt beklenirken tek gösterge vardır", () => {
-  const html = renderToStaticMarkup(React.createElement(Bubble, { m: { role: "assistant", live: true, blocks: [], meta: { startTs: Date.now() } }, idx: 0, ctx: { messages: [], liveMetrics: {}, theme: "dark" } }));
+  const html = renderToStaticMarkup(React.createElement(Bubble, { m: { role: "assistant", live: true, blocks: [], meta: { startTs: Date.now() } }, idx: 0, liveMetrics: {}, theme: "dark" }));
   assert.equal(times(html, 'class="mark'), 1);
   assert.doesNotMatch(html, /animate-bounce/);
   assert.match(html, /Yanıt hazırlanıyor/);

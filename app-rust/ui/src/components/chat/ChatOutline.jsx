@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
+import { extractPlainText } from "../../utils/chatHelpers.js";
 
 const MAX_VISIBLE_DOTS = 18;
 const MIN_GUTTER_PX = 56;
@@ -24,23 +25,10 @@ function cleanText(raw, maxLen = 220) {
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1).trimEnd()}…` : cleaned;
 }
 
-function formatTurnTime(raw) {
-  if (raw == null || raw === "") return "";
-  let ms = NaN;
-  if (typeof raw === "number") {
-    ms = raw > 0 && raw < 1e12 ? raw * 1000 : raw;
-  } else {
-    ms = Date.parse(String(raw));
-  }
-  if (!Number.isFinite(ms) || ms <= 0) return "";
-  const d = new Date(ms);
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  return `${hh}:${mm}`;
-}
-
-function normalizeTr(text) {
-  return String(text || "").trim().toLocaleLowerCase("tr-TR");
+/** Üzerine gelinen sorunun yanıtından kısa parça ve bitiş saati. */
+function preview(messages, at) {
+  const answer = messages.slice(at + 1).find((m, i, rest) => m.role === "assistant" && !rest.slice(0, i).some((x) => x.role === "user"));
+  return { answer: answer ? cleanText(extractPlainText(answer), 240) : "", time: String(answer?.meta?.saat || "").slice(0, 5) };
 }
 
 function computeWindow(total, activeIndex, maxVisible) {
@@ -79,38 +67,9 @@ export default function ChatOutline({ messages = [], scrollRef, hidden = false }
   const [cardTop, setCardTop] = useState(0);
   const [fits, setFits] = useState(true);
 
-  const turns = useMemo(() => {
-    const list = [];
-    for (let i = 0; i < messages.length; i += 1) {
-      const m = messages[i];
-      if (m?.role !== "user") continue;
-
-      let assistantMsg = null;
-      for (let j = i + 1; j < messages.length; j += 1) {
-        if (messages[j]?.role === "user") break;
-        if (messages[j]?.role === "assistant" && typeof messages[j]?.content === "string" && messages[j].content.trim()) {
-          assistantMsg = messages[j];
-          break;
-        }
-      }
-
-      const rawPrompt = typeof m.content === "string" ? m.content : "";
-      const prompt = cleanText(rawPrompt, 180) || "Mesaj";
-      const assistantPreview = assistantMsg ? cleanText(assistantMsg.content, 240) : "";
-      const timeLabel = formatTurnTime(m.ts || m.created_at || assistantMsg?.ts || assistantMsg?.created_at);
-
-      list.push({
-        key: `u-${i}`,
-        msgIdx: i,
-        turnNumber: list.length + 1,
-        prompt,
-        assistantPreview,
-        timeLabel,
-        searchKey: normalizeTr(prompt),
-      });
-    }
-    return list;
-  }, [messages]);
+  // Yanıt yazılırken soru sayısı değişmez; liste yalnız yeni soruda yeniden kurulur.
+  const asked = messages.reduce((list, m, i) => (m?.role === "user" ? `${list}${i},` : list), "");
+  const turns = useMemo(() => asked.split(",").filter(Boolean).map((i) => ({ key: `u-${i}`, msgIdx: Number(i) })), [asked]);
 
   // Sol boşluğu ölç — sohbet yazılarıyla üst üste gelme ihtimali varsa tamamen gizle
   useEffect(() => {
@@ -268,7 +227,8 @@ export default function ChatOutline({ messages = [], scrollRef, hidden = false }
     MAX_VISIBLE_DOTS
   );
   const visibleTurns = turns.slice(start, end);
-  const hoveredTurn = hoveredIdx != null ? turns[hoveredIdx] : null;
+  const textOf = (i) => cleanText(messages[i]?.content, 180) || "Mesaj";
+  const hoveredTurn = turns[hoveredIdx] && preview(messages, turns[hoveredIdx].msgIdx);
   const topCaps = overflowTop > 1 ? 2 : overflowTop === 1 ? 1 : 0;
   const bottomCaps = overflowBottom > 1 ? 2 : overflowBottom === 1 ? 1 : 0;
 
@@ -311,7 +271,7 @@ export default function ChatOutline({ messages = [], scrollRef, hidden = false }
               onMouseEnter={() => handleDotEnter(turnIndex)}
               onFocus={() => handleDotEnter(turnIndex)}
               onClick={() => jumpTo(turn, turnIndex)}
-              aria-label={`${turn.turnNumber}/${turns.length}: ${turn.prompt}`}
+              aria-label={`${turnIndex + 1}/${turns.length}: ${textOf(turn.msgIdx)}`}
               className="w-4 h-[11px] flex items-center justify-center cursor-pointer"
             >
               <span
@@ -347,7 +307,7 @@ export default function ChatOutline({ messages = [], scrollRef, hidden = false }
             type="button"
             data-testid="chat-outline-popover"
             onClick={() => {
-              jumpTo(hoveredTurn, hoveredIdx);
+              jumpTo(turns[hoveredIdx], hoveredIdx);
               setHoveredIdx(null);
             }}
             initial={{ opacity: 0, x: -6, scale: 0.97 }}
@@ -355,21 +315,21 @@ export default function ChatOutline({ messages = [], scrollRef, hidden = false }
             exit={{ opacity: 0, x: -4, scale: 0.98 }}
             transition={SPRING_SNAPPY}
             style={{ top: cardTop, width: CARD_WIDTH_PX }}
-            className="absolute left-[26px] text-left rounded-[14px] border border-[var(--border)] bg-[var(--bg-elevated)]/95 backdrop-blur-xl px-4 py-3.5 shadow-[0_14px_38px_rgba(0,0,0,0.45)] cursor-pointer"
+            className="absolute left-[26px] text-left rounded-[14px] border border-[var(--border)] bg-[var(--bg-elevated)] px-4 py-3.5 shadow-[0_14px_38px_rgba(0,0,0,0.45)] cursor-pointer"
           >
             <div className="text-[13.5px] font-semibold leading-[1.35] text-[var(--text-primary)] line-clamp-2 break-words">
-              {hoveredTurn.prompt}
+              {textOf(turns[hoveredIdx].msgIdx)}
             </div>
-            {hoveredTurn.assistantPreview && (
+            {hoveredTurn.answer && (
               <div className="mt-1.5 text-[12.5px] font-normal leading-[1.45] text-[var(--text-secondary)] line-clamp-3 break-words">
-                {hoveredTurn.assistantPreview}
+                {hoveredTurn.answer}
               </div>
             )}
             <div className="mt-2.5 flex items-center justify-between text-[12px] tabular-nums text-[var(--text-muted)]">
               <span>
-                {hoveredTurn.turnNumber}/{turns.length}
+                {hoveredIdx + 1}/{turns.length}
               </span>
-              {hoveredTurn.timeLabel && <span>{hoveredTurn.timeLabel}</span>}
+              {hoveredTurn.time && <span>{hoveredTurn.time}</span>}
             </div>
           </motion.button>
         )}

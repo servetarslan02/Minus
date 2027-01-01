@@ -11,7 +11,7 @@ use serde_json::json;
         assert!(wrapped.contains("<sistem_arka_plan_baglami>") && wrapped.contains("Hafıza-1"));
         assert_eq!(strip_wrapped_context(&wrapped), "Soru 1");
         assert_eq!(wrap_user_message("Soru 2", "", " "), "Soru 2");
-        assert_eq!(extract_goal_and_constraints(&wrapped).goal_summary, "Soru 1");
+        assert_eq!(run_request(&wrapped, None), "Soru 1");
     }
 
     #[test]
@@ -698,52 +698,31 @@ use serde_json::json;
     }
 
     #[test]
-    fn goal_persistence_extracts_and_merges_constraints() {
-        let prompt = "Minus içinde yeni auth katmanı kur. Eski API uçlarına dokunma! Kullanıcı verilerini asla silme. Sadece crates/app içinde çalış.";
-        let mut goal = extract_goal_and_constraints(prompt);
-        assert!(goal.goal_summary.contains("Minus içinde yeni auth katmanı kur"));
-        assert!(goal.constraints.iter().any(|c| c.contains("dokunma")));
-        assert!(goal.constraints.iter().any(|c| c.contains("silme")));
-        assert!(goal.constraints.iter().any(|c| c.contains("Sadece")));
-
-        // Sonraki turda gelen yeni kısıt ana hedefi ezmeden eklenmeli
-        let added = merge_goal_constraints(&mut goal, "Performans testi için canlı veritabanını kapatma.");
-        assert!(added);
-        assert!(goal.goal_summary.contains("Minus içinde yeni auth katmanı kur"));
-        assert!(goal.constraints.iter().any(|c| c.contains("kapatma")));
-    }
-
-    #[test]
-    fn checkpoint_resume_builds_prompt_and_marks_resumed() {
+    fn continuing_keeps_the_request_of_the_run_that_was_cut_off() {
         let dir = std::env::temp_dir().join(format!("minus_ckpt_resume_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
         let store = GenerationRunStore::new(&dir);
+        let request = run_request("API katmanını güncelle.\nTestleri de çalıştır.", None);
+        assert_eq!(request, "API katmanını güncelle. Testleri de çalıştır.");
+        let state = json!({ "request": request, "last_tool": "edit_file", "mutated_paths": ["src/main.rs"] });
+        store.save_checkpoint("run_1", "s", 3, "interrupted", &state).unwrap();
 
-        let st = json!({
-            "goal_summary": "API katmanını güncelle",
-            "completed_rounds": 3,
-            "last_tool": "edit_file",
-            "mutated_paths": ["src/main.rs", "src/lib.rs"]
-        });
-        store
-            .save_checkpoint("run_1", "sess_r1", 3, "interrupted", &st)
-            .unwrap();
+        let run = store.load_latest_checkpoint("s").unwrap();
+        let note = unfinished_run_note(&run).unwrap();
+        for part in [request.as_str(), "edit_file", "src/main.rs"] {
+            assert!(note.contains(part), "{note}");
+        }
+        assert_eq!(run_request("Kaldığın yerden devam et.", Some(&run)), request);
+        assert_eq!(run_request("devam", Some(&run)), request);
+        let other = "Şimdi devam eden siparişleri listeleyen bir sayfa yap";
+        assert_eq!(run_request(other, Some(&run)), other);
+        assert_eq!(run_request("devam", None), "devam");
 
-        let ckpt = store.load_latest_checkpoint("sess_r1").expect("checkpoint");
-        assert_eq!(ckpt["status"], json!("interrupted"));
-        let prompt = GenerationRunStore::build_resume_prompt_from_checkpoint(&ckpt)
-            .expect("resume prompt");
-        assert!(prompt.contains("[KESİNTİDEN DEVAM — KALINAN DURUM]"));
-        assert!(prompt.contains("API katmanını güncelle"));
-        assert!(prompt.contains("edit_file"));
-        assert!(prompt.contains("src/main.rs"));
-
-        let updated = store.mark_checkpoint_resumed("run_1").unwrap();
-        assert_eq!(updated, 1);
-        let after = store.load_latest_checkpoint("sess_r1").expect("checkpoint after");
-        assert_eq!(after["status"], json!("resumed"));
-        assert!(GenerationRunStore::build_resume_prompt_from_checkpoint(&after).is_none());
-
+        // İkinci kez durdurulan iş de sürdürülebilir; biten iş sürdürülmez.
+        store.save_checkpoint("run_2", "s", 1, "interrupted", &state).unwrap();
+        assert!(unfinished_run_note(&store.load_latest_checkpoint("s").unwrap()).is_some());
+        store.save_checkpoint("run_3", "s", 1, "completed", &state).unwrap();
+        assert!(unfinished_run_note(&store.load_latest_checkpoint("s").unwrap()).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
+

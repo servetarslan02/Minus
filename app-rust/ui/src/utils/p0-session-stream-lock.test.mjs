@@ -101,7 +101,6 @@ function makeHarness({ initialSessionId = "s1" } = {}) {
     setMessages: (updater) => {
       state.messages = typeof updater === "function" ? updater(state.messages) : updater;
     },
-    setTokenMeta: noop,
     setSessionCtxById: noop,
     setQueuedItems: noop,
     setBrowserOpen: noop,

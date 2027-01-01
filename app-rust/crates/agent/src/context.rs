@@ -536,116 +536,45 @@ pub fn prepend_notice_to_or_insert_user(messages: &mut Vec<Value>, idx: usize, n
 
 
 
-/// Oturum boyunca compaction sonrası bile korunacak ana hedef ve negatif kısıt kilidi.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SessionGoalLock {
-    pub goal_summary: String,
-    pub constraints: Vec<String>,
+/// Yeni bir iş istemeyen, yalnız "sürdür" diyen kısa mesaj.
+pub fn asks_to_continue(text: &str) -> bool {
+    let text = minus_core::fold_tr_lower(&own_user_text(text));
+    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    (1..=6).contains(&words.len()) && words.iter().any(|w| matches!(*w, "devam" | "surdur" | "sürdür" | "continue"))
 }
 
-impl SessionGoalLock {
-    pub fn is_empty(&self) -> bool {
-        self.goal_summary.trim().is_empty() && self.constraints.is_empty()
-    }
+/// Turun isteği, tek satırda. "Devam et" denmişse yarım kalan turunki sürer.
+pub fn run_request(user_text: &str, previous: Option<&Value>) -> String {
+    let carried = previous.filter(|_| asks_to_continue(user_text)).and_then(|run| run["state"]["request"].as_str()).filter(|r| !r.is_empty());
+    carried.map_or_else(|| single_line(&own_user_text(user_text), 220), String::from)
 }
 
-fn sanitize_single_line_goal(raw: &str, max_chars: usize) -> String {
-    let collapsed: String = raw
-        .chars()
-        .map(|c| if c.is_control() || c.is_whitespace() { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut chars = collapsed.chars();
-    let mut out: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        out.push('…');
-    }
-    out.trim().to_string()
-}
-
-fn extract_constraint_clauses(user_text: &str) -> Vec<String> {
-    const MARKERS: &[&str] = &[
-        "yapma",
-        "dokunma",
-        "silme",
-        "bozma",
-        "kapatma",
-        "değiştirme",
-        "degistirme",
-        "ekleme",
-        "kullanma",
-        "sadece",
-        "yalnızca",
-        "yalnizca",
-        "kesinlikle",
-        "asla",
-        "olmadan",
-        "don't",
-        "do not",
-        "never",
-        "must not",
-        "only ",
-        "without ",
-    ];
-    let mut out: Vec<String> = Vec::new();
-    for part in user_text.split(['\n', '.', ';', '!']) {
-        let cleaned = sanitize_single_line_goal(part, 140);
-        if cleaned.chars().count() < 8 {
-            continue;
-        }
-        let low = cleaned.to_lowercase();
-        if MARKERS.iter().any(|m| low.contains(m))
-            && !out.iter().any(|e| e.eq_ignore_ascii_case(&cleaned))
-        {
-            out.push(cleaned);
-            if out.len() >= 6 {
-                break;
-            }
-        }
-    }
-    out
-}
-
-/// Kullanıcı mesajından sıfır LLM çağrısıyla ana hedef ve negatif kısıtları çıkarır.
-pub fn extract_goal_and_constraints(user_text: &str) -> SessionGoalLock {
-    let trimmed = user_text.trim();
-    if trimmed.is_empty() {
-        return SessionGoalLock::default();
-    }
-    let clean_input = strip_wrapped_context(trimmed).trim();
-    let goal_summary = sanitize_single_line_goal(clean_input, 220);
-    let constraints = extract_constraint_clauses(clean_input);
-    SessionGoalLock {
-        goal_summary,
-        constraints,
+fn single_line(raw: &str, max_chars: usize) -> String {
+    let line = raw.split(|c: char| c.is_control() || c.is_whitespace()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}…", line[..end].trim_end()),
+        None => line,
     }
 }
 
-/// Sonraki kullanıcı turlarında gelen yeni negatif kısıtları mevcut hedefi bozmadan ekler.
-pub fn merge_goal_constraints(existing: &mut SessionGoalLock, user_text: &str) -> bool {
-    let clean_input = strip_wrapped_context(user_text).trim();
-    if clean_input.is_empty() {
-        return false;
+/// Önceki tur bitmeden kesildiyse modele bunu söyleyen not: istek neydi, nerede kaldı.
+pub fn unfinished_run_note(run: &Value) -> Option<String> {
+    if !matches!(run["status"].as_str()?, "running" | "interrupted" | "error") {
+        return None;
     }
-    let mut changed = false;
-    if existing.goal_summary.trim().is_empty() {
-        existing.goal_summary = sanitize_single_line_goal(clean_input, 220);
-        if !existing.goal_summary.is_empty() {
-            changed = true;
-        }
+    let state = &run["state"];
+    let text = |key: &str| state[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let request = text("request")?;
+    let mut lines = vec![format!("Your previous run in this chat was cut off before it finished. It was working on: {request}")];
+    if let Some(tool) = text("last_tool") {
+        lines.push(format!("Last tool it used: {tool}"));
     }
-    for c in extract_constraint_clauses(clean_input) {
-        if existing.constraints.len() >= 6 {
-            break;
-        }
-        if !existing.constraints.iter().any(|e| e.eq_ignore_ascii_case(&c)) {
-            existing.constraints.push(c);
-            changed = true;
-        }
+    let files: Vec<&str> = state["mutated_paths"].as_array().into_iter().flatten().filter_map(Value::as_str).take(12).collect();
+    if !files.is_empty() {
+        lines.push(format!("Files it changed: {}", files.join(", ")));
     }
-    changed
+    lines.push("If the user asks to continue, go on from that point without repeating finished steps. Otherwise do what the new message asks.".into());
+    Some(lines.join("\n"))
 }
 
 fn is_barrier_notice_msg(m: &Value) -> bool {
@@ -1128,62 +1057,6 @@ impl GenerationRunStore {
         .ok()
     }
 
-    /// Kesintili checkpoint devam ettirildiğinde eski kaydı `resumed` olarak işaretler.
-    pub fn mark_checkpoint_resumed(&self, run_id: &str) -> Result<usize, String> {
-        if !self.db_path.exists() || run_id.trim().is_empty() {
-            return Ok(0);
-        }
-        Self::ensure_schema(&self.db_path)?;
-        with_db_write(&self.db_path, |conn| {
-            conn.execute(
-                "UPDATE run_checkpoints SET status = 'resumed', updated_at_ms = ?2 WHERE run_id = ?1",
-                params![run_id, now_ms()],
-            )
-        })
-    }
-
-    /// Durumu devam ettirilebilir (`running`/`cancelled`/`interrupted`/`error`) olan checkpoint'ten
-    /// yapılandırılmış `[KESİNTİDEN DEVAM — KALINAN DURUM]` devam istemi üretir.
-    pub fn build_resume_prompt_from_checkpoint(ckpt: &Value) -> Option<String> {
-        let status = ckpt.get("status").and_then(|v| v.as_str()).unwrap_or("");
-        if !matches!(status, "running" | "cancelled" | "interrupted" | "error") {
-            return None;
-        }
-        let round = ckpt.get("round").and_then(|v| v.as_i64()).unwrap_or(0);
-        let st = ckpt.get("state").unwrap_or(&Value::Null);
-        let goal = st
-            .get("goal_summary")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
-        let last_tool = st
-            .get("last_tool")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
-        let mutated: Vec<&str> = st
-            .get("mutated_paths")
-            .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().filter_map(|x| x.as_str()).take(12).collect())
-            .unwrap_or_default();
-
-        let mut lines = vec!["[KESİNTİDEN DEVAM — KALINAN DURUM]".to_string()];
-        lines.push(format!("Önceki çalışma durumu: `{status}` (tamamlanan tur: {round})"));
-        if !goal.is_empty() {
-            lines.push(format!("Ana Hedef: {goal}"));
-        }
-        if !last_tool.is_empty() {
-            lines.push(format!("Son çalışan araç: `{last_tool}`"));
-        }
-        if !mutated.is_empty() {
-            lines.push(format!("Dokunulan dosyalar: {}", mutated.join(", ")));
-        }
-        lines.push(
-            "Lütfen tamamlanan adımları tekrar etmeden kaldığın yerden devam edip görevi bitir."
-                .to_string(),
-        );
-        Some(lines.join("\n"))
-    }
 }
 
 /// Bağlam sıkıştırma sayaçları (`/metrics`).

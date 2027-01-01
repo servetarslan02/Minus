@@ -232,6 +232,10 @@ use serde_json::{Map, Value};
 
         fn is_noise(&mut self, line: &str) -> bool {
             let text = line.trim_start();
+            // 5.1, `2>&1` ile gelen boş stderr satırının yerine hatanın tür adını yazar.
+            if line == "System.Management.Automation.RemoteException" {
+                return true;
+            }
             if is_ps_location_line(text) {
                 (self.in_location, self.in_meta, self.marked) = (true, false, true);
                 return true;

@@ -1,5 +1,5 @@
 import React from "react";
-import { AlertTriangle, CheckCircle2, ChevronRight, FileDiff, GitBranch, Layers, RotateCcw, Zap } from "lucide-react";
+import { AlertTriangle, ChevronRight, FileDiff, GitBranch, Layers, RotateCcw, Zap } from "lucide-react";
 import MarkdownBlock from "../MarkdownBlock.jsx";
 import { Mark } from "../ui.jsx";
 import { formatDuration, extractPlainText, groupAssistantBlocks } from "../../utils/chatHelpers.js";
@@ -25,12 +25,110 @@ function CompactionDivider({ block }) {
   );
 }
 
-const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, idx, ctx }) {
-  const { forkFromMessage, liveMetrics, messages, openReviewPanel, regenerateFromAssistant, setPreviewArtifact, slots, streaming, theme, toast } = ctx;
-  const bgJobsById = React.useMemo(
-    () => new Map((slots?.bg_jobs || []).map((j) => [j.job_id, j])),
-    [slots?.bg_jobs]
-  );
+/** Süren yanıtın alt satırı; sayıların tek kaynağı Strata /metrics, okuma ve yazma ayrıdır. */
+function LiveLine({ m, liveMetrics, streaming }) {
+  const fromStrata = Boolean(liveMetrics.fromStrata);
+  const strataState = fromStrata ? String(liveMetrics.state || "idle") : null;
+  const liveIn = fromStrata
+      ? Number(liveMetrics.promptTokens || 0)
+      : (m.meta?.inputTokens || liveMetrics.promptTokens || liveMetrics.readTarget || 0);
+  const liveOut = fromStrata
+      ? Number(liveMetrics.outputTokens || 0)
+      : ((liveMetrics.decoded || 0) + (liveMetrics.reasonTokens || 0) || m.meta?.outputTokens || 0);
+  const liveCached = fromStrata
+      ? Number(liveMetrics.cached || 0)
+      : (m.meta?.cachedInput || liveMetrics.cached || 0);
+  const liveCachePct = fromStrata
+      ? Number(liveMetrics.cacheHitPct || 0)
+      : liveIn > 0
+        ? Math.min(100, Math.round((liveCached / liveIn) * 100))
+        : 0;
+  const readTarget = Number(liveMetrics.readTarget || 0);
+  const readDone = Math.min(readTarget, Number(liveMetrics.readDone || 0));
+  const readRemaining = fromStrata
+      ? Number(liveMetrics.readRemaining || Math.max(0, readTarget - readDone))
+      : Math.max(0, readTarget - readDone);
+  const readPct = fromStrata
+      ? Number(liveMetrics.readPct || 0)
+      : readTarget > 0
+        ? Math.min(100, Math.round((readDone / readTarget) * 100))
+        : 0;
+  const readEtaSec = fromStrata
+      ? Number(liveMetrics.readEtaSec || 0)
+      : (liveMetrics.readSpeed > 0 && readRemaining > 0
+          ? readRemaining / liveMetrics.readSpeed
+          : 0);
+
+  const isReadingPhase = fromStrata
+      ? strataState === "reading"
+      : (readTarget > 0 && liveOut === 0);
+  const isWritingPhase = fromStrata
+      ? strataState === "generating"
+      : liveOut > 0;
+
+    return (
+      <div className="inline-flex flex-wrap items-center self-start gap-x-3 gap-y-1 text-[12px] font-mono tabular text-[var(--text-muted)]">
+        <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
+          <Mark state={isReadingPhase ? "info" : "on"} busy />
+          {m.meta?.startTs && <LiveElapsed startTs={m.meta.startTs} />}
+        </span>
+        {m.meta?.reviewing && streaming && <span className="font-sans text-[var(--text-secondary)]">Denetleniyor</span>}
+        {m.meta?.notice && <span className="font-sans text-[var(--text-secondary)]">{m.meta.notice}</span>}
+        {!m.meta?.notice && !isReadingPhase && !isWritingPhase && !m.blocks?.length && <span className="font-sans text-[var(--text-secondary)]">Yanıt hazırlanıyor</span>}
+
+        {isReadingPhase && (
+          <>
+            <span className="text-[var(--info-text)] font-medium">Okunuyor</span>
+            {readTarget > 0 ? (
+              <span title="Okunan / toplam yeni giriş tokenı (Strata prefill)">
+                ↓{readDone.toLocaleString("tr-TR")} / {readTarget.toLocaleString("tr-TR")}
+                {readPct > 0 ? ` (${readPct}%)` : ""}
+              </span>
+            ) : liveIn > 0 ? (
+              <span title="Toplam giriş tokenı (önbellekten)">
+                ↓{liveIn.toLocaleString("tr-TR")}
+              </span>
+            ) : null}
+            {readEtaSec > 0 ? (
+              <span className="text-[var(--text-secondary)]" title="Okumanın bitmesine kalan tahmini süre">
+                ~{formatDuration(readEtaSec * 1000) || "<1sn"} kaldı
+              </span>
+            ) : null}
+            {liveMetrics.readSpeed > 0 ? (
+              <span className="text-[var(--info-text)]" title="Strata canlı okuma (prefill) hızı">
+                {liveMetrics.readSpeed.toFixed(1)} t/s okuma
+              </span>
+            ) : null}
+            {liveCached > 0 && liveCachePct > 0 ? (
+              <span className="inline-flex items-center gap-0.5 text-[var(--success-text)]" title="KV önbellek oranı (reused / prompt_tokens)">
+                <Zap className="w-3 h-3" />
+                {liveCachePct}%
+              </span>
+            ) : null}
+          </>
+        )}
+
+        {!isReadingPhase && isWritingPhase && (
+          <>
+            <span className="text-[var(--accent-text)] font-medium">Yazıyor</span>
+            {liveOut > 0 ? (
+              <span title="Canlı üretilen token (Strata Generated)">
+                ↑{liveOut.toLocaleString("tr-TR")}
+              </span>
+            ) : null}
+            {liveMetrics.writeSpeed > 0 ? (
+              <span className="text-[var(--accent-text)]" title="Strata canlı yazma (decode) hızı">
+                {liveMetrics.writeSpeed.toFixed(1)} t/s yazma
+              </span>
+            ) : null}
+          </>
+        )}
+      </div>
+    );
+}
+
+/** `liveMetrics` yalnız süren yanıta verilir; biten yanıtlar her ölçümde yeniden çizilmez. */
+const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, idx, canRepeat, liveMetrics, jobsById, streaming, theme, forkFromMessage, openReviewPanel, regenerateFromAssistant, setPreviewArtifact, toast }) {
   const turnChanges = React.useMemo(() => extractSessionFileChanges([m], 0), [m]);
   const turnAdded = React.useMemo(
     () => turnChanges.files.reduce((acc, f) => acc + (Number(f.added) || 0), 0),
@@ -57,7 +155,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                               key={`${msgKey}-t-${items[0].index}`}
                               items={items}
                               live={Boolean(m.live) && entry === entries[entries.length - 1]}
-                              jobsById={bgJobsById}
+                              jobsById={jobsById}
                               theme={theme}
                               onOpenFile={openReviewPanel}
                               toast={toast}
@@ -78,135 +176,17 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                         );
                       })}
 
-                      {/* Canlı metrik satırı — tek kaynak Strata /metrics; okuma ve yazma kesinlikle ayrı */}
-                      {m.live && (() => {
-                        const fromStrata = Boolean(liveMetrics.fromStrata);
-                        const strataState = fromStrata ? String(liveMetrics.state || "idle") : null;
-                        const liveIn = fromStrata
-                          ? Number(liveMetrics.promptTokens || 0)
-                          : (m.meta?.inputTokens || liveMetrics.promptTokens || liveMetrics.readTarget || 0);
-                        const liveOut = fromStrata
-                          ? Number(liveMetrics.outputTokens || 0)
-                          : ((liveMetrics.decoded || 0) + (liveMetrics.reasonTokens || 0) || m.meta?.outputTokens || 0);
-                        const liveCached = fromStrata
-                          ? Number(liveMetrics.cached || 0)
-                          : (m.meta?.cachedInput || liveMetrics.cached || 0);
-                        const liveCachePct = fromStrata
-                          ? Number(liveMetrics.cacheHitPct || 0)
-                          : liveIn > 0
-                            ? Math.min(100, Math.round((liveCached / liveIn) * 100))
-                            : 0;
-                        const readTarget = Number(liveMetrics.readTarget || 0);
-                        const readDone = Math.min(readTarget, Number(liveMetrics.readDone || 0));
-                        const readRemaining = fromStrata
-                          ? Number(liveMetrics.readRemaining || Math.max(0, readTarget - readDone))
-                          : Math.max(0, readTarget - readDone);
-                        const readPct = fromStrata
-                          ? Number(liveMetrics.readPct || 0)
-                          : readTarget > 0
-                            ? Math.min(100, Math.round((readDone / readTarget) * 100))
-                            : 0;
-                        const readEtaSec = fromStrata
-                          ? Number(liveMetrics.readEtaSec || 0)
-                          : (liveMetrics.readSpeed > 0 && readRemaining > 0
-                              ? readRemaining / liveMetrics.readSpeed
-                              : 0);
+                      {m.live && <LiveLine m={m} liveMetrics={liveMetrics} streaming={streaming} />}
 
-                        const isReadingPhase = fromStrata
-                          ? strataState === "reading"
-                          : (readTarget > 0 && liveOut === 0);
-                        const isWritingPhase = fromStrata
-                          ? strataState === "generating"
-                          : liveOut > 0;
-
-                        return (
-                          <div className="inline-flex flex-wrap items-center self-start gap-x-3 gap-y-1 text-[12px] font-mono tabular text-[var(--text-muted)]">
-                            <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
-                              <Mark state={isReadingPhase ? "info" : "on"} busy />
-                              {m.meta?.startTs && <LiveElapsed startTs={m.meta.startTs} />}
-                            </span>
-                            {m.meta?.reviewing && streaming && <span className="font-sans text-[var(--text-secondary)]">Denetleniyor</span>}
-                            {!isReadingPhase && !isWritingPhase && !m.blocks?.length && <span className="font-sans text-[var(--text-secondary)]">Yanıt hazırlanıyor</span>}
-
-                            {isReadingPhase && (
-                              <>
-                                <span className="text-[var(--info-text)] font-medium">Okunuyor</span>
-                                {readTarget > 0 ? (
-                                  <span title="Okunan / toplam yeni giriş tokenı (Strata prefill)">
-                                    ↓{readDone.toLocaleString("tr-TR")} / {readTarget.toLocaleString("tr-TR")}
-                                    {readPct > 0 ? ` (${readPct}%)` : ""}
-                                  </span>
-                                ) : liveIn > 0 ? (
-                                  <span title="Toplam giriş tokenı (önbellekten)">
-                                    ↓{liveIn.toLocaleString("tr-TR")}
-                                  </span>
-                                ) : null}
-                                {readEtaSec > 0 ? (
-                                  <span className="text-[var(--text-secondary)]" title="Okumanın bitmesine kalan tahmini süre">
-                                    ~{formatDuration(readEtaSec * 1000) || "<1sn"} kaldı
-                                  </span>
-                                ) : null}
-                                {liveMetrics.readSpeed > 0 ? (
-                                  <span className="text-[var(--info-text)]" title="Strata canlı okuma (prefill) hızı">
-                                    {liveMetrics.readSpeed.toFixed(1)} t/s okuma
-                                  </span>
-                                ) : null}
-                                {liveCached > 0 && liveCachePct > 0 ? (
-                                  <span className="inline-flex items-center gap-0.5 text-[var(--success-text)]" title="KV önbellek oranı (reused / prompt_tokens)">
-                                    <Zap className="w-3 h-3" />
-                                    {liveCachePct}%
-                                  </span>
-                                ) : null}
-                              </>
-                            )}
-
-                            {!isReadingPhase && isWritingPhase && (
-                              <>
-                                <span className="text-[var(--accent-text)] font-medium">Yazıyor</span>
-                                {liveOut > 0 ? (
-                                  <span title="Canlı üretilen token (Strata Generated)">
-                                    ↑{liveOut.toLocaleString("tr-TR")}
-                                  </span>
-                                ) : null}
-                                {liveMetrics.writeSpeed > 0 ? (
-                                  <span className="text-[var(--accent-text)]" title="Strata canlı yazma (decode) hızı">
-                                    {liveMetrics.writeSpeed.toFixed(1)} t/s yazma
-                                  </span>
-                                ) : null}
-                              </>
-                            )}
-                          </div>
-                        );
-                      })()}
-
-                      {/* Deterministic Task Verification Gate rozeti */}
-                      {m.meta?.verification && Number(m.meta.verification.checked) > 0 && (
+                      {/* Yalnız hata bulan denetim yazılır; sorunsuz dosya için bilgi verilmez. */}
+                      {Number(m.meta?.verification?.failed) > 0 && (
                         <div
                           data-testid="turn-verification-badge"
-                          title={
-                            (m.meta.verification.details || [])
-                              .map((d) => `${d.check === "unchecked" ? "–" : d.ok ? "✓" : "✗"} ${d.path}: ${d.message}`)
-                              .join("\n") || undefined
-                          }
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[12px] font-medium mt-1 ${
-                            m.meta.verification.passed
-                              ? "border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success-text)]"
-                              : "border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning-text)]"
-                          }`}
+                          title={(m.meta.verification.details || []).filter((d) => !d.ok && d.check !== "unchecked").map((d) => `${d.path}: ${d.message}`).join("\n") || undefined}
+                          className="inline-flex items-center gap-1.5 self-start px-2.5 py-1 rounded-lg bg-[var(--warning-soft)] text-[13px] text-[var(--warning-text)] mt-1"
                         >
-                          {m.meta.verification.passed ? (
-                            <>
-                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                              <span>Doğrulandı · {m.meta.verification.checked} dosya{m.meta.verification.unchecked > 0 ? `, ${m.meta.verification.unchecked} dosya denetlenemedi` : ""}</span>
-                            </>
-                          ) : (
-                            <>
-                              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                              <span>
-                                Doğrulama uyarısı · {m.meta.verification.failed}/{m.meta.verification.checked} hata
-                              </span>
-                            </>
-                          )}
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          <span>{m.meta.verification.failed} dosyada hata bulundu</span>
                         </div>
                       )}
 
@@ -284,7 +264,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                             ) : null}
                           </div>
 
-                          <div className="inline-flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition">
+                          <div className="ml-auto inline-flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition">
                             {forkFromMessage && (
                               <button
                                 type="button"
@@ -292,13 +272,13 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                                 onClick={() => forkFromMessage(idx)}
                                 data-testid="fork-msg-btn"
                                 className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer transition"
-                                title="Bu mesajdan yeni sohbet dalı aç (Fork)"
+                                title="Buradan ayrı bir sohbet aç"
                               >
                                 <GitBranch className="w-3 h-3" />
                                 Dallandır
                               </button>
                             )}
-                            {messages.slice(0, idx).some((x) => x.role === "user") && (
+                            {canRepeat && (
                               <button
                                 type="button"
                                 disabled={streaming}

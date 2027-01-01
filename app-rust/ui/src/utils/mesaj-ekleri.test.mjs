@@ -60,7 +60,7 @@ function chat() {
     status: {}, askConfirm: async () => true, toast: (m, k) => st.toasts.push([m, k]), runBuiltinSlashCommand: () => false,
     setMessages: set("messages"), setInput: set("input"), setAttachUrl: set("attachUrl"), setAttachedDocs: set("attachedDocs"), setEditDraft: set("editDraft"),
     ...Object.fromEntries(
-      ["setStreaming", "setSessionId", "setSessions", "setTokenMeta", "setSessionCtxById", "setQueuedItems", "setBrowserOpen", "setBrowserRefreshTick", "setSlashOpen", "setAtOpen", "setTodos", "setEditingIdx", "setRenamingId", "setRenameDraft", "setLatestCheckpoint", "resetTurnMetrics", "loadSessions"].map((k) => [k, noop])
+      ["setStreaming", "setSessionId", "setSessions", "setSessionCtxById", "setQueuedItems", "setBrowserOpen", "setBrowserRefreshTick", "setSlashOpen", "setAtOpen", "setTodos", "setEditingIdx", "setRenamingId", "setRenameDraft", "setLatestCheckpoint", "resetTurnMetrics", "loadSessions"].map((k) => [k, noop])
     ),
   });
   refs.sendMessageRef.current = (...a) => useChatStream(params()).sendMessage(...a);

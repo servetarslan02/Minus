@@ -1,4 +1,4 @@
-//! Ekran aracının `calismalar/medya` içine kendi adıyla (`ekran_<zaman>_<sıra>.png`) kaydettiği resimleri temizler.
+//! Ekran aracının sohbetlerin `medya` klasörüne kendi adıyla (`ekran_<zaman>_<sıra>.png`) kaydettiği resimleri temizler.
 //! Yalnızca iki günden eski olan ve Minus'un hiçbir kaydında adı geçmeyen resim silinir: sohbeti duran resim kalır, silinen
 //! sohbetinki gider. Kayıtların biri bile okunamazsa hiçbir şey silinmez.
 use super::*;
@@ -96,8 +96,8 @@ fn names_in_use(folders: &[&Path], session_db: &Path) -> Result<HashSet<String>,
 fn clean(root: &Path, data_dir: &Path, session_db: &Path, now: std::time::SystemTime) -> Result<usize, String> {
     let work = root.join("calismalar");
     let old = |e: &fs::DirEntry| e.metadata().is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > OLD)));
-    let Ok(list) = fs::read_dir(work.join("medya")) else { return Ok(0) };
-    let candidates: Vec<(String, PathBuf)> = list.flatten().filter(|e| is_ours(&e.file_name().to_string_lossy()) && old(e)).map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect();
+    let chats = fs::read_dir(work.join("sohbetler")).into_iter().flatten().flatten();
+    let candidates: Vec<(String, PathBuf)> = chats.filter_map(|chat| fs::read_dir(chat.path().join("medya")).ok()).flatten().flatten().filter(|e| is_ours(&e.file_name().to_string_lossy()) && old(e)).map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect();
     if candidates.is_empty() {
         return Ok(0);
     }
@@ -130,7 +130,7 @@ mod tests {
     #[test]
     fn only_forgotten_pictures_of_the_screen_tool_are_removed() {
         let root = std::env::temp_dir().join(format!("minus_ekran_temizlik_{}", std::process::id()));
-        let (data, media) = (root.join("data"), root.join("calismalar").join("medya"));
+        let (data, media) = (root.join("data"), root.join("calismalar").join("sohbetler").join("s1").join("medya"));
         fs::create_dir_all(&media).unwrap();
         fs::create_dir_all(data.join("sohbet")).unwrap();
         let name = |n: usize| format!("ekran_179882578922{n}_5.png");

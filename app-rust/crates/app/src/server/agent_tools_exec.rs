@@ -380,7 +380,7 @@ pub(super) fn execute_agent_tool_inner(state: &AppState, sid: Option<&str>, name
                 return "Error: 'tool' name is required (eval, inspect, tx, export).".to_string();
             }
             let t_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
-            let text = call_sculta_mcp_persistent(&state.paths.root, tool, &sculta_files_in_chat(state, sid, t_args));
+            let text = call_sculta_mcp_persistent(&state.paths.root, sid, tool, &sculta_files_in_chat(state, sid, t_args));
             if text.starts_with("Hata:") { text + &tool_catalog::mcp_usage_hint(&state.paths.arac_index_db, "sculta", tool) } else { text }
         }
         "desktop_control" => {

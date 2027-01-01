@@ -265,9 +265,6 @@ export function useAttachments({
     if (!own) {
       setInput("");
       if (docsSnap.length > 0) setAttachedDocs([]);
-      if (inputRef?.current) {
-        inputRef.current.style.height = "auto";
-      }
     }
     let sid = activeSessionRef?.current || sessionId;
     const initialSid = sid;

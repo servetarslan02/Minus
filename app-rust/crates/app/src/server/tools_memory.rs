@@ -258,6 +258,17 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 Err(e) => format!("Error: {e}"),
             }
         }
+        "note_delete" => {
+            let name = args.get("name").or_else(|| args.get("file")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            match minus_memory::delete_note(&state.paths.notes_dir, name) {
+                Ok(true) => format!("Note deleted: {name}. Its last text is kept: note_read(name=\"{name}\", version=1) returns it."),
+                Ok(false) => match minus_memory::similar_notes(&state.paths.notes_dir, name, 5) {
+                    close if close.is_empty() => format!("Error: there is no note named {name}."),
+                    close => format!("Error: there is no note named {name}. Similar notes: {}", close.join(", ")),
+                },
+                Err(e) => format!("Error: {e}"),
+            }
+        }
         "note_search" => {
             let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10);
@@ -537,6 +548,10 @@ mod note_tests {
         assert!(run("note_read", json!({"name": "uzun", "version": 1})).contains("satır 1 "));
         assert!(run("note_write", json!({"name": "uzun"})).starts_with("Error"), "içeriksiz çağrı notu silmemeli");
         assert_eq!(run("note_read", json!({"name": "uzun"})), "kısa");
+        assert!(run("note_delete", json!({"name": "uzn"})).contains("uzun"), "yanlış adda doğrusu söylenir");
+        assert!(run("note_delete", json!({"name": "uzun"})).starts_with("Note deleted"));
+        assert_eq!(run("note_read", json!({"name": "uzun", "version": 1})), "kısa");
+        run("note_write", json!({"name": "uzun", "content": "kısa"}));
         let missing = run("note_read", json!({"name": "uzn"}));
         assert!(missing.starts_with("Error") && missing.contains("uzun.md"), "{missing}");
         let _ = fs::remove_dir_all(dir);

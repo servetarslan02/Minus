@@ -1,11 +1,11 @@
 import { useRef } from "react";
 import { api } from "../api.js";
-import { appendBlock, appendStoredText, setCompactionBlock, settleToolBlocks, upsertToolBlock, extractPlainText, localDateStr } from "../utils/chatHelpers.js";
+import { appendBlock, appendStoredText, setCompactionBlock, settleToolBlocks, upsertToolBlock, sessionTitle, extractPlainText, localDateStr } from "../utils/chatHelpers.js";
 
 export function useSessionCrud({
   sessionId, setSessionId, sessions,
   messages, setMessages, setAttachUrl, setAttachedDocs,
-  setTokenMeta, setStreaming, setEditingIdx, setEditDraft,
+  setStreaming, setEditingIdx, setEditDraft,
   setRenamingId, setRenameDraft, setSessionCtxById, setLatestCheckpoint, setQueuedItems, setAtOpen,
   abortRef, streamingRef, activeSessionRef, atBottomRef, inputRef, renameEscRef,
   resetTurnMetrics, loadSessions, sendMessageRef, toast, askConfirm, renameDraft,
@@ -42,7 +42,6 @@ export function useSessionCrud({
     setQueuedItems([]);
     setLatestCheckpoint(null);
     setAtOpen(false);
-    setTokenMeta("");
     atBottomRef.current = true;
     setTimeout(() => inputRef.current?.focus(), 40);
   };
@@ -76,7 +75,6 @@ export function useSessionCrud({
       setAttachUrl("");
       setAttachedDocs([]);
       setAtOpen(false);
-      setTokenMeta("");
     }
     api(`/api/queue/${encodeURIComponent(id)}`, ctrl ? { signal: ctrl.signal } : {})
       .then((q) => {
@@ -323,7 +321,7 @@ export function useSessionCrud({
       const kb = Math.max(1, Math.round(Number(sandbox?.total_bytes || 0) / 1024));
       const choice = await askConfirm({
         title: "Sohbeti ve Dosyaları Sil",
-        description: `"${s.title || "Yeni sohbet"}" sohbetine ait çalışma klasöründe ${fileCount} dosya (${kb} KB) bulunuyor. Dosyalar da silinsin mi?`,
+        description: `"${sessionTitle(s)}" sohbetine ait çalışma klasöründe ${fileCount} dosya (${kb} KB) bulunuyor. Dosyalar da silinsin mi?`,
         confirmText: "Sohbet + Dosyaları Sil",
         secondaryText: "Dosyalar Kalsın",
         cancelText: "Vazgeç",
@@ -339,7 +337,7 @@ export function useSessionCrud({
     }
     const ok = await askConfirm({
       title: "Sohbeti Sil",
-      description: `"${s.title || "Yeni sohbet"}" sohbeti ve içindeki mesajlar kalıcı olarak silinecek.${unknown ? " Çalışma klasörüne bakılamadı; içinde dosya varsa diskte kalır." : ""}`,
+      description: `"${sessionTitle(s)}" sohbeti ve içindeki mesajlar kalıcı olarak silinecek.${unknown ? " Çalışma klasörüne bakılamadı; içinde dosya varsa diskte kalır." : ""}`,
       confirmText: "Sohbeti Sil",
       cancelText: "Vazgeç",
       tone: "danger",
@@ -392,7 +390,7 @@ export function useSessionCrud({
   const exportChatMarkdown = () => {
     if (!messages.length) return;
     const activeSess = sessions.find((s) => s.id === sessionId);
-    const title = activeSess?.title || "Minus Sohbet";
+    const title = activeSess ? sessionTitle(activeSess) : "Minus sohbeti";
     const lines = [`# ${title}`, ""];
     for (const m of messages) {
       if (m.role === "user") {

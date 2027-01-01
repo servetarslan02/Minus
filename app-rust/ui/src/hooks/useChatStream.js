@@ -9,7 +9,7 @@ export function useChatStream({
   status,
   input, setInput, attachUrl, setAttachUrl, attachedDocs, setAttachedDocs,
   streaming, setStreaming, sessionId, setSessionId, setSessions,
-  messages, setMessages, setTokenMeta, setSessionCtxById, setQueuedItems,
+  messages, setMessages, setSessionCtxById, setQueuedItems, setLatestCheckpoint,
   setBrowserOpen, setBrowserRefreshTick, setSlashOpen, setAtOpen,
   setTodos,
   effort,
@@ -22,6 +22,17 @@ export function useChatStream({
 
   // Kutudan gelmeyen mesaj (kuyruk, yeniden üretme, düzenleme) kendi ekleriyle gider: kullanıcının kutuda hazırladığı yazı
   // ve ekler ne gönderilir ne silinir. `attachments: { docs, image }` mesajın ekleri, `fromComposer` kutudan geldiğidir.
+  /** Yarım kalan işin devam düğmesi her durdurmadan sonra yeniden gelir; kayıt turun sonunda yazıldığı için biraz beklenir. */
+  const refreshCheckpoint = async (sid, gen) => {
+    for (const wait of [300, 1200, 3000]) {
+      await new Promise((r) => setTimeout(r, wait));
+      const r = await api(`/api/sessions/${encodeURIComponent(sid)}/checkpoint`).catch(() => null);
+      if (activeSessionRef.current !== sid || streamGenRef.current !== gen || streamingRef?.current) return;
+      setLatestCheckpoint?.(r?.checkpoint || null);
+      if (r?.checkpoint && r.checkpoint.status !== "running") return;
+    }
+  };
+
   const sendMessage = async (overrideText, baseMessages, reattachOpts = null) => {
     const isSteer = Boolean(reattachOpts?.steer);
     const fromComposer = overrideText === undefined || Boolean(reattachOpts?.fromComposer);
@@ -40,7 +51,6 @@ export function useChatStream({
       if (runBuiltinSlashCommand(cmd, rest)) {
         setInput("");
         setSlashOpen(false);
-        if (inputRef.current) inputRef.current.style.height = "auto";
         return;
       }
     }
@@ -141,11 +151,11 @@ export function useChatStream({
         setAttachedDocs([]);
         setAtOpen(false);
         setSlashOpen(false);
-        if (inputRef.current) inputRef.current.style.height = "auto";
       }
     }
 
     resetTurnMetrics();
+    setLatestCheckpoint?.(null);
     setStreaming(true);
     atBottomRef.current = true;
     const ctrl = new AbortController();
@@ -321,6 +331,7 @@ export function useChatStream({
         setStreaming(false);
       }
       loadSessions();
+      refreshCheckpoint(sid, myGen);
     };
 
     try {
@@ -354,7 +365,7 @@ export function useChatStream({
       }
       const reader = resp.body.getReader();
       applyEventBatch = createApplyEventBatch({
-        sid, isReattach, startTs, turnMeta, turnRef, autoSpeakRef, setMessages, setTokenMeta,
+        sid, isReattach, startTs, turnMeta, turnRef, autoSpeakRef, setMessages,
         setSessionCtxById, setBrowserOpen, setBrowserRefreshTick, setTodos,
         activeSessionRef, streamGenRef, expectedGen: myGen,
       });
@@ -419,7 +430,6 @@ export function useChatStream({
       }
     } else {
       setInput("");
-      if (inputRef.current) inputRef.current.style.height = "auto";
     }
     if (!streaming && !streamingRef?.current) {
       sendMessageRef?.current?.(clean, undefined, fromComposer ? { fromComposer } : null);

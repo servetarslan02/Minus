@@ -186,21 +186,6 @@ export function readableOutput(text, path = "") {
   return out;
 }
 
-/** Yanıt sürerken Minus'un şu an yaptığı iş; genel bakışın en üstünde durur. */
-export function currentWork(messages, streaming) {
-  const last = messages?.[messages.length - 1];
-  if (!streaming || last?.role !== "assistant" || !last.live) return null;
-  const blocks = last.blocks || [];
-  const tool = blocks.findLast((b) => b.type === "tool" && !b.done);
-  const turnStart = last.meta?.startTs;
-  if (tool) {
-    const info = describeTool(tool, true);
-    return { verb: info.verb, target: info.target, title: info.title, startedAt: tool.startedAt || turnStart };
-  }
-  const end = blocks[blocks.length - 1];
-  return { verb: !end ? "Yanıt hazırlanıyor" : end.type === "text" ? "Yanıt yazılıyor" : "Düşünüyor", target: "", startedAt: turnStart };
-}
-
 /** Sohbette okunan web sayfaları, en son okunan önde; aynı adres bir kez yazar. */
 export function visitedPages(messages) {
   const pages = new Map();
@@ -227,16 +212,6 @@ const decodePath = (path) => {
     return path.slice(1);
   }
 };
-
-/** Sohbetin toplamları: soru, araç çağrısı ve Minus'un çalıştığı süre. */
-export function chatTotals(messages) {
-  const answers = (messages || []).filter((m) => m?.role === "assistant");
-  return {
-    asked: (messages || []).filter((m) => m?.role === "user").length,
-    tools: answers.reduce((n, m) => n + (m.blocks || []).filter((b) => b.type === "tool").length, 0),
-    workedMs: answers.reduce((n, m) => n + (Number(m.meta?.durMs) || 0), 0),
-  };
-}
 
 const FINISHED_JOB_MS = 30 * 60 * 1000;
 

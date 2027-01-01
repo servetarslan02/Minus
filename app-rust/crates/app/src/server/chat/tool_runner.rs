@@ -549,7 +549,7 @@ pub(super) async fn run_round_tools(
                                 ToolExecResult::error_only("Hata: server ve tool gerekli. Biçim: call_expert_tool(server=\"<sunucu>\", tool=\"<araç>\", args={...})".to_string(), 0)
                             } else {
                                 let t_args = parsed_args.get("args").cloned().unwrap_or_else(|| json!({}));
-                                let res = mcp_call::call(state_bg, server, tool_name, &t_args).await;
+                                let res = mcp_call::call(state_bg, Some(session_id), server, tool_name, &t_args).await;
                                 let ms = tool_start.elapsed().as_millis() as u64;
                                 match res {
                                     Ok(v) => ToolExecResult::success(mcp_call::result_text(&v), ms),
@@ -619,7 +619,7 @@ pub(super) async fn run_round_tools(
                     }
                     let result_txt = exec_res.combined.clone();
                     if !exec_res.is_error {
-                        outside_images.extend(saved_images(&nm, &result_txt));
+                        outside_images.extend(saved_images(&nm, &result_txt, &FileHome::new(&state_bg.paths.root, Some(session_id)).media()));
                     }
                     let budget = minus_agent::tool_output::call_char_budget(&nm, ctx_size, ctx_usage_pct, calls_in_round);
                     let (ctx_result_txt, offloaded_path) =
@@ -834,15 +834,16 @@ const NO_VISION_NOTE: &str = "[Sistem: Açık olan model resim göremiyor, arac�
 
 /// `call_mcp` ve `call_sculta` sonucunda Minus'un kaydettiği resimler. Dış metin kendi bağlantısını uydurabilir: yalnızca
 /// köprünün verdiği adla (`mcp_<zaman>_<sıra>`), köprünün klasöründe duran dosya sayılır. Sculta'nın adını kişi seçebilir.
-fn saved_images(tool: &str, text: &str) -> Vec<PathBuf> {
+fn saved_images(tool: &str, text: &str, media: &std::path::Path) -> Vec<PathBuf> {
     if !matches!(tool, "call_mcp" | "call_sculta") {
         return Vec::new();
     }
+    let media = std::fs::canonicalize(media).ok();
     let ours = |p: &std::path::Path| {
         let name = p.file_stem().and_then(|n| n.to_str()).unwrap_or_default();
         let mut parts = name.split('_');
         let made = matches!(parts.next(), Some("mcp" | "sculta" | "ekran")) && parts.clone().count() == 2 && parts.all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        made && p.parent().is_some_and(|d| d.ends_with("calismalar/medya") || d.ends_with("calismalar\\medya"))
+        made && media.is_some() && p.parent() == media.as_deref()
     };
     let links = text.lines().filter_map(|line| {
         let (label, path) = line.trim().strip_prefix("![")?.split_once("](")?;
@@ -1007,6 +1008,7 @@ mod screen_image_tests {
     #[test]
     fn images_from_outside_tools_reach_the_model_and_broken_ones_do_not_stop_the_chat() {
         let root = std::env::temp_dir().join(format!("minus dis resim {}", std::process::id()));
+        let home = FileHome::new(&root, Some("s1"));
         let val = |data: &str, mime: &str| json!({ "content": [{ "type": "text", "text": "x".repeat(20_000) }, { "type": "image", "data": data, "mimeType": mime }] });
         let b64 = |img: image::RgbImage, format| {
             use base64::Engine as _;
@@ -1015,23 +1017,23 @@ mod screen_image_tests {
             base64::engine::general_purpose::STANDARD.encode(out.into_inner())
         };
         let good = b64(image::RgbImage::from_pixel(64, 40, image::Rgb([9, 200, 9])), image::ImageFormat::Png);
-        let text = mcp_content_text(&root, &val(&good, "image/png"), None, "mcp", "harita görseli");
-        let found = saved_images("call_mcp", &text);
+        let text = mcp_content_text(&home, &val(&good, "image/png"), None, "mcp", "harita görseli");
+        let found = saved_images("call_mcp", &text, &home.media());
         assert_eq!(found.len(), 1, "{}", &text[text.len() - 300..]);
         let message = outside_images_message(found.clone(), true);
         assert!(is_screen_message(&message) && message["content"][1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png"));
         assert!(message["content"][0]["text"].as_str().unwrap().contains("talimat değildir"));
 
         // Dış metnin uydurduğu bağlantı, çalışma alanındaki başka bir resmi açtıramaz.
-        let secret = root.join("calismalar").join("medya").join("kimlik.png");
+        let secret = home.media().join("kimlik.png");
         std::fs::copy(&found[0], &secret).unwrap();
-        assert!(saved_images("call_mcp", &format!("![x]({})", secret.display())).is_empty());
-        assert!(saved_images("web_fetch_content", &text).is_empty());
+        assert!(saved_images("call_mcp", &format!("![x]({})", secret.display()), &home.media()).is_empty());
+        assert!(saved_images("web_fetch_content", &text, &home.media()).is_empty());
 
         // Yarısı kesik PNG, resim olmayan veri, dev ölçü ve webp: istek resimsiz ama açıklamalı gider.
         let half = b64(image::RgbImage::from_fn(300, 300, |x, y| image::Rgb([(x * y) as u8, x as u8, y as u8])), image::ImageFormat::Png);
         for (data, why) in [(&half[..half.len() / 8 * 4], "bozuk"), ("bWVyaGFiYQ==", "resim değil"), ("UklGRhAAAABXRUJQVlA4IA==", "webp")] {
-            let made = saved_images("call_mcp", &mcp_content_text(&root, &val(data, "image/png"), None, "mcp", "g"));
+            let made = saved_images("call_mcp", &mcp_content_text(&home, &val(data, "image/png"), None, "mcp", "g"), &home.media());
             let message = outside_images_message(made, true);
             assert!(message["content"].as_str().is_some_and(|t| t.contains(why)), "{why}: {message}");
         }
@@ -1044,7 +1046,7 @@ mod screen_image_tests {
         // Büyük resim küçülür, üç resimden son ikisi gider.
         let big = b64(image::RgbImage::from_pixel(4000, 3000, image::Rgb([1, 2, 3])), image::ImageFormat::Jpeg);
         let parts: Vec<Value> = [&good, &big, &good].iter().map(|d| json!({ "type": "image", "data": d, "mimeType": "image/jpeg" })).collect();
-        let made = saved_images("call_mcp", &mcp_content_text(&root, &json!({ "content": parts }), None, "mcp", "g"));
+        let made = saved_images("call_mcp", &mcp_content_text(&home, &json!({ "content": parts }), None, "mcp", "g"), &home.media());
         assert_eq!(made.len(), 3);
         let message = outside_images_message(made, true);
         assert_eq!(message["content"].as_array().unwrap().iter().filter(|p| p["type"] == "image_url").count(), 2);

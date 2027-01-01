@@ -20,6 +20,15 @@ pub(crate) fn has_pwsh() -> bool {
     })
 }
 
+/// Komutların gerçekten çalıştığı kabuk; model olmayan bir sürümün sözdizimini yazmasın diye araç açıklamasında geçer.
+pub(crate) fn dialect() -> &'static str {
+    if has_pwsh() {
+        "PowerShell 7"
+    } else {
+        "Windows PowerShell 5.1 (no `&&`, `||`, `?:`, `??`, `Start-Process -Environment`; use `;`, `if ($?) { }`, `$env:X='...'`)"
+    }
+}
+
 /// Windows bir komut satırında 32.767 harften fazlasını kabul etmez; model anlamsız bir sistem hatası yerine yolu görür.
 pub(crate) fn too_long(script: &str) -> Option<String> {
     let length = script.encode_utf16().count() + script.matches('"').count();

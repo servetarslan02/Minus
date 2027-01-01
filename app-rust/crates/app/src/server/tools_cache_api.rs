@@ -284,6 +284,7 @@ mod tests {
             (res.status().as_u16(), res.json().await.unwrap())
         };
         with_db_write(&state.paths.session_db, |c| c.execute("INSERT INTO sessions (id, title, created_at) VALUES ('s1', 'Şişli', '2026-01-01T00:00:00Z')", [])).unwrap();
+        with_db_write(&state.paths.session_db, |c| c.execute("INSERT INTO session_items (session_id, position, item_type, message_json) VALUES ('s1', 0, 'message', '{}')", [])).unwrap();
         for sid in ["s1", "s2"] {
             minus_memory::record_memory_episode(&state.paths.memory_db, sid, "Başlık", "Özet").unwrap();
         }

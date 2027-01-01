@@ -50,7 +50,6 @@ export function ReasoningBlock({ text, live = false }) {
       >
         <Sparkles className={`w-3 h-3 shrink-0 opacity-70 ${live ? "animate-pulse text-[var(--accent-text)]" : ""}`} />
         <span className="font-normal">{live ? "Düşünüyor…" : "Düşünme süreci"}</span>
-        {!live && length > 0 && <span className="text-xs font-mono opacity-65">· {length.toLocaleString("tr-TR")} krk</span>}
         <ChevronRight className={`w-3.5 h-3.5 text-[var(--text-muted)] shrink-0 ${open ? "rotate-90" : ""}`} />
       </button>
       {open && (
@@ -262,7 +261,7 @@ const ToolRun = React.memo(function ToolRun({ run, live, jobsById, theme, onOpen
       <button type="button" onClick={toggle} aria-expanded={open} className="activity-row" title={info.title || undefined}>
         <Icon className="w-3.5 h-3.5 shrink-0 activity-icon" aria-hidden="true" />
         <span className="activity-verb">{info.verb}</span>
-        {info.target && !commandShownBelow && <span className={`activity-target ${info.icon === "shell" || info.icon === "job" ? "font-mono text-[12px]" : ""}`}>{info.target}</span>}
+        {info.target && !commandShownBelow && <span className={`activity-target ${info.icon === "shell" || info.icon === "job" ? "font-mono text-[13px]" : ""}`}>{info.target}</span>}
         <span className="activity-meta">
           {info.note && <span>{info.note}</span>}
           {changes?.kind === "created" && <span>yeni dosya</span>}

@@ -1,7 +1,10 @@
 import { appendBlock, dropPendingCompaction, mendText, setCompactionBlock, upsertToolBlock } from "./chatHelpers.js";
 
+/** Motor açılırken de gelebilen olaylar; bunlar "yeniden başlatılıyor" yazısını kaldırmaz. */
+const KEEPS_NOTICE = new Set(["token_usage", "browser_event", "todos_updated", "mcp_init_started", "context_pruned"]);
+
 export function createApplyEventBatch({
-  sid, isReattach, startTs, turnMeta, turnRef, autoSpeakRef, setMessages, setTokenMeta,
+  sid, isReattach, startTs, turnMeta, turnRef, autoSpeakRef, setMessages,
   setSessionCtxById, setBrowserOpen, setBrowserRefreshTick, setTodos,
   activeSessionRef, streamGenRef, expectedGen,
 }) {
@@ -51,10 +54,9 @@ export function createApplyEventBatch({
 
   const applyEventBatch = (eventsToApply) => {
     if (!eventsToApply.length || isStale()) return;
-    let nextTokenMeta = null;
     let nextCtxLen = 0;
 
-    // Yan etkileri ve turnMeta/nextTokenMeta/nextCtxLen güncellemelerini setMessages updater'ı dışında çalıştır
+    // Yan etkileri ve turnMeta/nextCtxLen güncellemelerini setMessages updater'ı dışında çalıştır
     let sawBrowserEvent = false;
     let latestTodos = null;
     for (const ev of eventsToApply) {
@@ -93,13 +95,6 @@ export function createApplyEventBatch({
       } else if (t === "stream_started") {
         const st = isReattach ? startTs : Date.now();
         turnMeta.startTs = st;
-        nextTokenMeta = "";
-      } else if (t === "engine_restarting") {
-        nextTokenMeta = "Model motoru yeniden başlatılıyor…";
-      } else if (t === "context_compacting") {
-        nextTokenMeta = "Context özetleniyor…";
-      } else if (t === "mcp_init_started") {
-        nextTokenMeta = "Araçlar yükleniyor…";
       } else if (t === "stream_stopped") {
         if (autoSpeakRef?.current && !serverTtsSeen && ttsBuf.trim()) {
           speakSentence(ttsBuf);
@@ -128,7 +123,6 @@ export function createApplyEventBatch({
           measuredWriteSpeed: turnMeta.measuredWriteSpeed > 0 ? turnMeta.measuredWriteSpeed : finalWriteSpeed,
           status: ev.reason === "user_cancelled" ? "İptal" : "Tamamlandı",
         });
-        nextTokenMeta = ev.reason === "user_cancelled" ? "İptal edildi" : "Tamamlandı";
       } else if (t === "token_usage") {
         const u = ev.usage || {};
         const lm = u.last_message || {};
@@ -145,15 +139,12 @@ export function createApplyEventBatch({
           ...(uWriteTps > 0 ? { measuredWriteSpeed: uWriteTps, writeFromStrata: true } : {}),
         });
         if (ctxLen > 0) nextCtxLen = ctxLen;
-        nextTokenMeta = `${(u.input_tokens || 0).toLocaleString("tr-TR")} giriş · ${(u.output_tokens || 0).toLocaleString("tr-TR")} çıkış token`;
       } else if (t === "context_compacted") {
         const after = Number(ev.after_tokens || 0);
         if (after > 0) nextCtxLen = after;
-        nextTokenMeta = "Context özetlendi, yanıt sürüyor…";
       } else if (t === "context_pruned") {
         const after = Number(ev.after_tokens || 0);
         if (after > 0) nextCtxLen = after;
-        nextTokenMeta = "Eski araç çıktıları context'ten kaldırıldı, yanıt sürüyor…";
       }
     }
     if (sawBrowserEvent) {
@@ -175,6 +166,9 @@ export function createApplyEventBatch({
 
       for (const ev of eventsToApply) {
         const t = ev.type || "";
+        // Motorun durumu süren yanıtın altında yazar; mesaj kutusunun yerini değiştirmez.
+        if (t === "engine_restarting") meta.notice = "Model motoru yeniden başlatılıyor";
+        else if (meta.notice && !KEEPS_NOTICE.has(t)) meta.notice = "";
         if (t === "agent_choice" || t === "message_chunk") {
           const chunk = ev.content || "";
           blocks = appendBlock(blocks, "text", chunk);
@@ -284,9 +278,6 @@ export function createApplyEventBatch({
 
     if (nextCtxLen > 0) {
       setSessionCtxById((sPrev) => ({ ...sPrev, [sid]: nextCtxLen }));
-    }
-    if (nextTokenMeta !== null) {
-      setTokenMeta(nextTokenMeta);
     }
   };
 

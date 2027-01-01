@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  Loader2,
   Archive,
   ArchiveRestore,
   Check,
@@ -21,6 +22,7 @@ import { MinusLogo, StatusDot } from "../ui.jsx";
 import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 import { SIDEBAR_PX } from "../../utils/floatingDockLayout.js";
 import { activityMs, groupSessions, shortAge } from "../../utils/sessionGroups.js";
+import { sessionTitle } from "../../utils/chatHelpers.js";
 import { PanelButton } from "../SidePanel.jsx";
 import KaggleJobsWidget from "./KaggleJobsWidget.jsx";
 
@@ -34,18 +36,6 @@ const FILTERS = [
   { id: "archived", label: "Arşiv" },
 ];
 const fullTime = (s) => new Date(activityMs(s)).toLocaleString("tr-TR", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
-
-/** Dört noktalı çalışıyor işareti */
-function WorkingDotsIcon() {
-  return (
-    <span className="inline-grid grid-cols-2 gap-[2.5px] shrink-0" title="Çalışıyor">
-      <span className="w-[4px] h-[4px] rounded-full bg-[var(--text-secondary)] animate-pulse" />
-      <span className="w-[4px] h-[4px] rounded-full bg-[var(--text-muted)] animate-pulse [animation-delay:150ms]" />
-      <span className="w-[4px] h-[4px] rounded-full bg-[var(--text-muted)] animate-pulse [animation-delay:300ms]" />
-      <span className="w-[4px] h-[4px] rounded-full bg-[var(--text-secondary)] animate-pulse [animation-delay:450ms]" />
-    </span>
-  );
-}
 
 export default function ChatSidebar({ ctx }) {
   const renameEscRef = useRef(false);
@@ -151,7 +141,7 @@ export default function ChatSidebar({ ctx }) {
     const reqId = ++confirmDelReqRef.current;
     setDelPop({
       id: s.id,
-      title: s.title || "Yeni görüşme",
+      title: sessionTitle(s),
       left,
       top,
       fileCount: 0,
@@ -201,7 +191,7 @@ export default function ChatSidebar({ ctx }) {
     const isRunning = isSessRunning(s);
     const isCompletedUnread = isSessUnread(s);
     const isRenaming = renamingId === s.id;
-    const title = s.title || "Yeni görüşme";
+    const title = sessionTitle(s);
     const age = shortAge(s);
 
     return (
@@ -266,7 +256,7 @@ export default function ChatSidebar({ ctx }) {
 
             {isRunning ? (
               <span className="shrink-0 group-hover:hidden group-focus-within:hidden">
-                <WorkingDotsIcon />
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--live)]" aria-label="Çalışıyor" />
               </span>
             ) : isCompletedUnread ? (
               <span

@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { PanelLeft, PanelRight, Search, ChevronDown, Square, AlertTriangle, Play, Sun, Moon, Star, Download, Upload, Volume2, VolumeX, Monitor, FolderOpen } from "lucide-react";
 import { api } from "../../api.js";
+import { sessionTitle } from "../../utils/chatHelpers.js";
 import { engineList } from "../../utils/engines.js";
 import { MinusLogo, StatusDot, Button } from "../ui.jsx";
 import { EASE_OUT_EXPO, SPRING_SNAPPY } from "../MotionPrimitives.jsx";
@@ -64,8 +65,8 @@ export default function ChatTopBar({ ctx }) {
             <div className="flex items-center gap-1.5 min-w-0 text-[13.5px] select-none">
               <span className="hidden @xl:inline text-[var(--text-muted)] font-medium shrink-0">Minus</span>
               <span className="hidden @xl:inline text-[var(--text-muted)]/50 shrink-0">/</span>
-              <span className="text-[var(--text-primary)] font-medium truncate max-w-[440px]" title={activeSession?.title || undefined}>
-                {activeSession?.title || "Yeni görüşme"}
+              <span className="text-[var(--text-primary)] font-medium truncate max-w-[440px]" title={activeSession ? sessionTitle(activeSession) : undefined}>
+                {sessionTitle(activeSession)}
               </span>
               {!rightSplitOpen && activeSession && (
                 <button
@@ -188,8 +189,7 @@ export default function ChatTopBar({ ctx }) {
 
               <span className="w-px h-3.5 bg-[var(--border)] mx-0.5" />
 
-              {messages.length > 0 && (
-                <button
+              <button
                   type="button"
                   data-testid="overview-toggle-btn"
                   onClick={toggleOverviewOpen}
@@ -202,7 +202,6 @@ export default function ChatTopBar({ ctx }) {
                 >
                   <PanelRight className="w-3.5 h-3.5" />
                 </button>
-              )}
             </div>
 
             <div ref={svcPopRef} className="relative">

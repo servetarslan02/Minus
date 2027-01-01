@@ -163,12 +163,12 @@ export default function ContextRing({
                   } else if (res?.ok) {
                     setCompactFeedback({
                       tone: "info",
-                      text: res.reason || "Özetlenecek kadar eski mesaj yok.",
+                      text: res.reason || "Sıkıştıracak kadar eski mesaj yok.",
                     });
                   } else if (res) {
                     setCompactFeedback({
                       tone: "err",
-                      text: res.error || "Sohbet özetlenemedi.",
+                      text: res.error || "Oturum sıkıştırılamadı.",
                     });
                   }
                 }}
@@ -176,7 +176,7 @@ export default function ContextRing({
                 className="ctx-compact"
                 title="Eski mesajlar modele özet olarak gider, sohbetten silinmez"
               >
-                {compacting ? "Özetleniyor" : "Eski mesajları özetle"}
+                {compacting ? "Sıkıştırılıyor" : "Oturumu sıkıştır"}
               </button>
             )}
            </div>

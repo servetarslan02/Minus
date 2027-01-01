@@ -47,18 +47,23 @@ pub fn classify_tool_error(
         });
     }
 
-    // 2. İzin reddi veya kilitli dosya (os error 32, os error 3 önekine takılmasın diye önce kontrol edilir)
+    // Çalışan bir programın açık tuttuğu dosya
+    if low.contains("os error 32)") || low.contains("being used by another process") || low.contains("başka bir işlem tarafından") {
+        return Some(ToolErrorAdvice {
+            kind: ToolErrorKind::PermissionOrLocked,
+            hint: "Dosyayı çalışan bir program açık tutuyor. Okumak için read_file ya da search_files kullan, onlar açık dosyayı da okur; yazacaksan önce o programın işi bitmeli.".to_string(),
+        });
+    }
+
+    // 2. İzin reddi (os error 5)
     if low.contains("access is denied")
         || low.contains("permission denied")
         || low.contains("os error 5)")
-        || low.contains("os error 32)")
-        || low.contains("being used by another process")
         || low.contains("erişim engellendi")
-        || low.contains("başka bir işlem tarafından")
     {
         return Some(ToolErrorAdvice {
             kind: ToolErrorKind::PermissionOrLocked,
-            hint: "Dosya başka süreçte açık veya kilitli olabilir; önce list_background_jobs ile çalışan süreçleri kontrol et.".to_string(),
+            hint: "Bu konuma yazma izni yok. Kullanıcının kendi klasörlerinde çalış; yönetici izni gerçekten gerekiyorsa kullanıcıya söyle, aynı komutu yineleme.".to_string(),
         });
     }
 

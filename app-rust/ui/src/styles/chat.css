@@ -214,6 +214,37 @@
   max-width: 780px;
   margin-inline: auto;
 }
+/* Ekran dışındaki eski mesajlar yerleştirilmez; uzun sohbet yazarken ve kaydırırken takılmaz. */
+.chat-turn {
+  scroll-margin-top: 24px;
+}
+.chat-turn.is-settled {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 160px;
+}
+.branch-line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.branch-line > span {
+  height: 1px;
+  flex: 1;
+  background: var(--border);
+}
+.branch-line > button {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 75%;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+}
+.branch-line > button:hover {
+  color: var(--text-primary);
+}
 /* Kaydırma çubuğunun eni kadar pay: kutu, çubuğu olan mesaj sütunuyla aynı hizada kalır. */
 .chat-gutter {
   margin-right: 7px;

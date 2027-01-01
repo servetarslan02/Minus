@@ -70,7 +70,6 @@ test("createApplyEventBatch runs side-effects once even under React StrictMode d
     turnRef,
     autoSpeakRef,
     setMessages,
-    setTokenMeta: () => {},
     setSessionCtxById: () => {},
     setBrowserOpen: () => {
       browserOpenCalls += 1;
@@ -134,7 +133,6 @@ test("createApplyEventBatch handles context_compacted and updates sessionCtxById
     setMessages: (updater) => {
       messages = updater(messages);
     },
-    setTokenMeta: () => {},
     setSessionCtxById: (updater) => {
       ctxMap = updater(ctxMap);
     },
@@ -190,7 +188,6 @@ test("real UI pipeline: sseEventBatch offloadedPath feeds ContextRing without bl
     setMessages: (updater) => {
       messages = updater(messages);
     },
-    setTokenMeta: () => {},
     setSessionCtxById: (updater) => {
       ctxMap = updater(ctxMap);
     },
@@ -311,7 +308,6 @@ test("sseEventBatch preserves Strata token_usage speeds when stream_stopped arri
     activeSessionRef: { current: "s1" },
     setMessages,
     setSessionCtxById: () => {},
-    setTokenMeta: () => {},
     turnRef: { current: { readSpeed: 552.4, writeSpeed: 29.9, startTs: 1000, firstTokenTs: 1500 } },
     turnMeta: {},
     atBottomRef: { current: true },
@@ -599,7 +595,6 @@ test("createApplyEventBatch ignores stale session/gen updates and supports dispo
     turnRef,
     autoSpeakRef: { current: false },
     setMessages: (fn) => { messages = fn(messages); },
-    setTokenMeta: () => {},
     setSessionCtxById: () => {},
     setBrowserOpen: () => {},
     setBrowserRefreshTick: () => {},
@@ -741,7 +736,6 @@ test("özetleme olayı tek ayraç bırakır, bağlam halkası yalnızca ayraçta
     { role: "user", content: "eski istek ".repeat(500) },
     { role: "assistant", live: true, blocks: [{ type: "text", text: "eski yanıt ".repeat(500) }], meta: {} },
   ];
-  const notes = [];
   const apply = createApplyEventBatch({
     sid: "s1",
     startTs: 1,
@@ -749,14 +743,12 @@ test("özetleme olayı tek ayraç bırakır, bağlam halkası yalnızca ayraçta
     turnRef: { current: { decoded: 0, reasonTokens: 0 } },
     autoSpeakRef: { current: false },
     setMessages: (updater) => { messages = updater(messages); },
-    setTokenMeta: (note) => notes.push(note),
     setSessionCtxById: () => {},
     setBrowserOpen: () => {},
     setBrowserRefreshTick: () => {},
   });
   apply([{ type: "context_compacting", before_tokens: 25000 }]);
   assert.deepEqual(messages[1].blocks.at(-1), { type: "compaction", pending: true });
-  assert.equal(notes.at(-1), "Context özetleniyor…");
   apply([
     { type: "context_compacted", reason: "auto", source: "llm", before_tokens: 25000, after_tokens: 9000 },
     { type: "agent_choice", content: "yeni yanıt" },
@@ -770,7 +762,11 @@ test("özetleme olayı tek ayraç bırakır, bağlam halkası yalnızca ayraçta
   assert.ok(ring.tokUser === 0 && ring.tokAssistant < 50, "özetlenen mesajlar bağlamda sayılmamalı");
 
   apply([{ type: "context_pruned", before_tokens: 25000, after_tokens: 12000 }]);
-  assert.equal(notes.at(-1), "Eski araç çıktıları context'ten kaldırıldı, yanıt sürüyor…");
+  // Motorun durumu süren yanıtta yazar, yeni yazı gelince kalkar.
+  apply([{ type: "engine_restarting" }, { type: "context_pruned", after_tokens: 9000 }]);
+  assert.match(messages[1].meta.notice, /yeniden başlatılıyor/);
+  apply([{ type: "agent_choice", content: " sürüyor" }]);
+  assert.equal(messages[1].meta.notice, "");
   assert.equal(messages[1].blocks.filter((b) => b.type === "compaction").length, 1, "budama özet ayracı eklemez");
 
   apply([{ type: "context_compacting" }, { type: "stream_stopped", reason: "user_cancelled" }]);
@@ -792,4 +788,15 @@ test("arka plan işi kartı kendi işinin durumunu gösterir, sonucu okunur yaza
   assert.equal(backgroundJobText("list_background_jobs", JSON.stringify({ ok: true, count: 0, jobs: [] })), "Arka plan işi yok");
   assert.equal(backgroundJobText("stop_background_job", JSON.stringify({ ok: false, error: "bulunamadı" })), "bulunamadı");
   assert.equal(backgroundJobText("powershell", run), run);
+});
+
+test("dalda kaynağın son sorusu açık kalır, öncesi katlanır; dalın kendi mesajları kaynaktan sayılmaz", async () => {
+  const { branchParts, sessionTitle } = await import("./chatHelpers.js");
+  const at = (role, dbPosition) => ({ role, dbPosition });
+  const messages = [at("user", 0), at("assistant", 2), at("user", 3), at("assistant", 5), at("user", 6), { role: "assistant" }];
+  assert.deepEqual(branchParts(messages, { items: 6 }), { inherited: 4, folded: 2 });
+  assert.deepEqual(branchParts(messages.slice(0, 2), { items: 3 }), { inherited: 2, folded: 0 });
+  assert.deepEqual(branchParts(messages, null), { inherited: 0, folded: 0 });
+  assert.equal(sessionTitle({ title: "", branch: { title: "Plan" } }), "Dal: Plan");
+  assert.equal(sessionTitle(null), "Yeni görüşme");
 });

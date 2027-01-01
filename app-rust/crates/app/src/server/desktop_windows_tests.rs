@@ -100,7 +100,9 @@ fn edit_text(edit: isize) -> String {
 }
 
 /// Hepsi aynı fareyi ve aynı öndeki pencereyi kullandığı için tek testtir.
+/// Gerçek fareyi ve ekranı kullanır; başka bir pencere oynarken sonuç değişir. Elle: `cargo test native_desktop -- --ignored`.
 #[test]
+#[ignore = "gerçek fareyi ve ekranı kullanır"]
 fn native_desktop_clicks_types_scrolls_and_reports_honestly() {
     let Some((hwnd, edit)) = open_window("Minus Deneme Penceresi", 60, false) else { return };
     let root = std::env::temp_dir().join(format!("minus_masaustu_{}", std::process::id()));
@@ -108,7 +110,7 @@ fn native_desktop_clicks_types_scrolls_and_reports_honestly() {
     fs::create_dir_all(&root).unwrap();
     let call = |tool: &str, args: Value| {
         let t = Instant::now();
-        let out = run(&root, &Caller { chat: "a".into(), model: "deneme".into(), data_dir: root.clone() }, tool, &args, false).unwrap();
+        let out = run(&FileHome::new(&root, None), &Caller { chat: "a".into(), model: "deneme".into(), data_dir: root.clone() }, tool, &args, false).unwrap();
         eprintln!("{tool} {args} [{} ms] -> {}", t.elapsed().as_millis(), out.replace('\n', " / "));
         out
     };
@@ -217,7 +219,7 @@ fn native_desktop_clicks_types_scrolls_and_reports_honestly() {
     // Öteki sohbetin yakın görüntüsü bu sohbetin koordinatlarını kaydırmaz.
     let as_chat = |chat: &str, model: &str, tool: &str, args: Value| {
         let who = Caller { chat: chat.into(), model: model.into(), data_dir: root.clone() };
-        run(&root, &who, tool, &args, false).unwrap()
+        run(&FileHome::new(&root, None), &who, tool, &args, false).unwrap()
     };
     let last = || (LAST.load(SeqCst) & 0xFFFF, LAST.load(SeqCst) >> 16);
     let near = |(x, y): (u64, u64)| x.abs_diff(400) <= 4 && y.abs_diff(250) <= 4;

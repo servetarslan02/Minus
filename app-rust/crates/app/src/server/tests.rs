@@ -4353,7 +4353,10 @@ async fn destructive_chat_and_sessions_full_api_audit() {
         .unwrap_or(0);
     assert_eq!(created_dirs, 0, "Boş oturum açılışında yetim sandbox klasörü oluşturulmamalı");
 
-    // 2. Listeleme sınır / negatif limit / arama doğrulaması
+    // 2. Yazılmamış sohbet listelenmez; yazılınca sınır ve negatif limitle listelenir
+    let unwritten: Value = client.get(format!("{base}/api/sessions")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(unwritten["sessions"], json!([]));
+    with_db_write(&state.paths.session_db, |c| c.execute("INSERT INTO session_items (session_id, position, item_type, message_json) SELECT id, 0, 'message', '{}' FROM sessions", [])).unwrap();
     let r_neg = client.get(format!("{base}/api/sessions?limit=-10")).send().await.unwrap();
     assert_eq!(r_neg.status(), reqwest::StatusCode::OK);
     let v_neg: Value = r_neg.json().await.unwrap();
@@ -4363,6 +4366,7 @@ async fn destructive_chat_and_sessions_full_api_audit() {
     assert_eq!(r_big.status(), reqwest::StatusCode::OK);
     let v_big: Value = r_big.json().await.unwrap();
     assert_eq!(v_big["sessions"].as_array().unwrap().len(), 25);
+    with_db_write(&state.paths.session_db, |c| c.execute("DELETE FROM session_items", [])).unwrap();
 
     // 3. Olmayan oturumda star/rename 404, boş başlık 400, 10 KB UTF-8 başlık 160 krk kırpma
     let r_star_404 = client
@@ -4477,7 +4481,7 @@ async fn destructive_chat_and_sessions_full_api_audit() {
     let v_get_after: Value = r_get_after.json().await.unwrap();
     assert_eq!(v_get_after["turn_metrics"].as_array().unwrap().len(), 1);
 
-    // 5. Fork doğrulaması (olmayan -> 404; mevcut -> [Dal] ön eki, doğru kesim, 0 yetim klasör)
+    // 5. Fork doğrulaması (olmayan -> 404; mevcut -> doğru kesim, 0 yetim klasör)
     let r_fork_404 = client
         .post(format!("{base}/api/sessions/olmayan-oturum-404/fork"))
         .json(&json!({}))
@@ -4495,7 +4499,6 @@ async fn destructive_chat_and_sessions_full_api_audit() {
     assert_eq!(r_fork.status(), reqwest::StatusCode::OK);
     let v_fork: Value = r_fork.json().await.unwrap();
     let fork_id = v_fork["id"].as_str().unwrap().to_string();
-    assert!(v_fork["title"].as_str().unwrap().starts_with("[Dal] "));
     assert_eq!(v_fork["copied"], 6);
     assert_eq!(v_fork["assistant_turns"], 1);
 
@@ -6638,86 +6641,7 @@ fn destructive_bg_slot_guard_reaps_finished_jobs_beyond_max_concurrency() {
 }
 
 #[tokio::test]
-async fn live_http_goal_persistence_api() {
-    let (state, _dir) = make_test_state("goal_persist_e2e");
-    let app = build_api_router(state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("loopback bind");
-    let addr = listener.local_addr().expect("local_addr");
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    let base = format!("http://{addr}");
-    let client = Client::new();
-
-    // 1. Gerçek HTTP ile oturum oluştur
-    let created: Value = client
-        .post(format!("{base}/api/sessions"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let sid = created["id"].as_str().expect("session id").to_string();
-
-    // 2. İlk kullanıcı mesajından hedef + negatif kısıt kilidi kaydet
-    let lock = sessions::upsert_session_goal_for_turn(
-        &state.paths.session_db,
-        &sid,
-        "Ödeme servisini yeniden yaz. Eski fatura tablosuna dokunma! Canlı verileri asla silme.",
-    )
-    .expect("goal lock created");
-    assert!(lock.goal_summary.contains("Ödeme servisini yeniden yaz"));
-    assert!(lock.constraints.iter().any(|c| c.contains("dokunma")));
-    assert!(lock.constraints.iter().any(|c| c.contains("silme")));
-
-    // 3. GET /api/sessions/{id} ve GET /api/sessions yanıtlarında görünür olduğunu doğrula
-    let got: Value = client
-        .get(format!("{base}/api/sessions/{sid}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(
-        got["session"]["goal_summary"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Ödeme servisini yeniden yaz")
-    );
-    let got_c = got["session"]["constraints"].as_array().expect("constraints array");
-    assert!(got_c.len() >= 2);
-
-    let list: Value = client
-        .get(format!("{base}/api/sessions"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let found = list["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"].as_str() == Some(sid.as_str()))
-        .expect("session in list");
-    assert!(
-        found["goal_summary"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Ödeme servisini yeniden yaz")
-    );
-
-    server.abort();
-}
-
-#[tokio::test]
-async fn live_http_checkpoint_resume_lifecycle() {
+async fn an_interrupted_run_is_offered_until_the_next_one_ends() {
     let (state, _dir) = make_test_state("ckpt_resume_e2e");
     let app = build_api_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -6750,7 +6674,7 @@ async fn live_http_checkpoint_resume_lifecycle() {
             2,
             "interrupted",
             &json!({
-                "goal_summary": "Ödeme modülünü tamamla",
+                "request": "Ödeme modülünü tamamla",
                 "completed_rounds": 2,
                 "last_tool": "write_file",
                 "mutated_paths": ["src/pay.rs"]
@@ -6768,37 +6692,6 @@ async fn live_http_checkpoint_resume_lifecycle() {
         .await
         .unwrap();
     assert_eq!(got["checkpoint"]["status"], json!("interrupted"));
-
-    // 3. POST /api/sessions/{id}/resume devam istemini üretip checkpoint'i 'resumed' yapmalı
-    let resumed: Value = client
-        .post(format!("{base}/api/sessions/{sid}/resume"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(resumed["ok"], json!(true));
-    assert!(
-        resumed["resume_prompt"]
-            .as_str()
-            .unwrap_or("")
-            .contains("[KESİNTİDEN DEVAM — KALINAN DURUM]")
-    );
-    assert!(
-        resumed["resume_prompt"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Ödeme modülünü tamamla")
-    );
-
-    // 4. Aynı checkpoint tekrar resume edilmek istenirse 400 dönmeli (sonsuz tekrar koruması)
-    let second = client
-        .post(format!("{base}/api/sessions/{sid}/resume"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(second.status(), StatusCode::BAD_REQUEST);
 
     server.abort();
 }

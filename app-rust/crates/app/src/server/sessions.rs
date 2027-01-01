@@ -1,59 +1,38 @@
 use super::*;
 
-pub(super) fn ensure_session_goal_columns(conn: &rusqlite::Connection) {
+/// Sonradan eklenen sütunlar ve dizin. `branch_*`: dallanan sohbetin kaynağı ve ondan gelen ileti sayısı.
+pub(super) fn ensure_session_columns(conn: &rusqlite::Connection) {
     // Her listeleme, yükleme ve kayıt sohbetin satırlarını arar; dizinsiz her biri bütün tabloyu okurdu.
     let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_session_items_session ON session_items(session_id, position)", []);
-    let _ = conn.execute("ALTER TABLE sessions ADD COLUMN goal_summary TEXT DEFAULT ''", []);
-    let _ = conn.execute("ALTER TABLE sessions ADD COLUMN constraints_json TEXT DEFAULT '[]'", []);
-}
-
-pub(super) fn load_session_goal(
-    conn: &rusqlite::Connection,
-    sid: &str,
-) -> Option<minus_agent::context::SessionGoalLock> {
-    let row: (Option<String>, Option<String>) = conn
-        .query_row(
-            "SELECT goal_summary, constraints_json FROM sessions WHERE id = ?1",
-            params![sid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .ok()?;
-    let goal_summary = row.0.unwrap_or_default().trim().to_string();
-    let constraints: Vec<String> = row
-        .1
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
-        .unwrap_or_default();
-    let lock = minus_agent::context::SessionGoalLock {
-        goal_summary,
-        constraints,
-    };
-    if lock.is_empty() { None } else { Some(lock) }
-}
-
-pub(super) fn upsert_session_goal_for_turn(
-    db_path: &Path,
-    sid: &str,
-    user_text: &str,
-) -> Option<minus_agent::context::SessionGoalLock> {
-    if !db_path.exists() || sid.trim().is_empty() {
-        return None;
+    for column in ["branch_of TEXT DEFAULT ''", "branch_title TEXT DEFAULT ''", "branch_items INTEGER DEFAULT 0"] {
+        let _ = conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {column}"), []);
     }
-    with_db_write(db_path, |conn| {
-        ensure_session_goal_columns(conn);
-        let mut goal = load_session_goal(conn, sid).unwrap_or_default();
-        if minus_agent::context::merge_goal_constraints(&mut goal, user_text) {
-            let constraints_json =
-                serde_json::to_string(&goal.constraints).unwrap_or_else(|_| "[]".to_string());
-            let _ = conn.execute(
-                "UPDATE sessions SET goal_summary = ?1, constraints_json = ?2 WHERE id = ?3",
-                params![goal.goal_summary, constraints_json, sid],
-            );
-        }
-        Ok(if goal.is_empty() { None } else { Some(goal) })
+}
+
+/// Sohbetin nereden dallandığı; dal değilse `null`.
+fn branch_of(conn: &rusqlite::Connection, sid: &str) -> Value {
+    conn.query_row("SELECT branch_of, branch_title, branch_items FROM sessions WHERE id = ?1 AND branch_of != ''", [sid], |r| {
+        Ok(json!({ "of": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "items": r.get::<_, i64>(2)? }))
     })
-    .ok()
-    .flatten()
+    .unwrap_or(Value::Null)
+}
+
+/// Açılıp hiç yazılmadan bırakılan sohbetler silinir; son bir gününkine dokunulmaz.
+pub(super) fn forget_unused_sessions(db: &Path) {
+    if !db.exists() {
+        return;
+    }
+    let done = with_db_write(db, |conn| {
+        ensure_session_columns(conn);
+        conn.execute(
+            "DELETE FROM sessions WHERE COALESCE(starred, 0) = 0 AND COALESCE(CAST(strftime('%s', created_at) AS INTEGER), 0) + 86400 < CAST(strftime('%s', 'now') AS INTEGER)
+             AND NOT EXISTS (SELECT 1 FROM session_items i WHERE i.session_id = sessions.id)",
+            [],
+        )
+    });
+    if let Err(e) = done {
+        eprintln!("[minus] boş sohbetler temizlenemedi: {e}");
+    }
 }
 
 /// Oturumun kayıtlı bağlam token uzunluğunu `web-metrics.json` -> `turns` -> `usage_json` sırasıyla çözer.
@@ -125,17 +104,22 @@ fn estimate_loaded_items_context_len(items: &[Value]) -> i64 {
 
 /// Bütün sohbetler içinden aranan metne uyanların son kullanılanları (yıldızlılar önce). Ayrıntılar yalnızca bunlar
 /// için okunur.
-fn newest_sessions(conn: &rusqlite::Connection, metrics: &serde_json::Map<String, Value>, needle: &str, limit: usize) -> rusqlite::Result<Vec<String>> {
+/// Hiç yazılmamış sohbet listeye girmez; ilk mesajı hazırlanan (`running`) girer.
+fn newest_sessions(conn: &rusqlite::Connection, running: &std::collections::HashSet<String>, metrics: &serde_json::Map<String, Value>, needle: &str, limit: usize) -> rusqlite::Result<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT s.id, COALESCE(s.title, ''), COALESCE(s.working_dir, ''), COALESCE(s.starred, 0),
                 COALESCE(CAST(strftime('%s', s.created_at) AS INTEGER) * 1000, 0),
-                (SELECT i.usage_json FROM session_items i WHERE i.session_id = s.id AND i.usage_json IS NOT NULL AND i.usage_json != '' ORDER BY i.position DESC LIMIT 1)
+                (SELECT i.usage_json FROM session_items i WHERE i.session_id = s.id AND i.usage_json IS NOT NULL AND i.usage_json != '' ORDER BY i.position DESC LIMIT 1),
+                EXISTS (SELECT 1 FROM session_items i WHERE i.session_id = s.id)
          FROM sessions s",
     )?;
     let mut rows = stmt.query([])?;
     let mut found: Vec<(i64, i64, String)> = Vec::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
+        if !row.get::<_, bool>(6)? && !running.contains(&id) {
+            continue;
+        }
         if !needle.is_empty() {
             let (title, dir): (String, String) = (row.get(1)?, row.get(2)?);
             if ![&title, &dir, &id].iter().any(|s| minus_core::fold_tr_lower(s).contains(needle)) {
@@ -185,7 +169,7 @@ pub(super) async fn api_list_sessions(
             load_web_metrics(&state.paths.web_metrics_json)
         };
         if let Ok(conn) = open_sqlite_ro(&state.paths.session_db) {
-            let wanted = newest_sessions(&conn, &metrics_map, &minus_core::fold_tr_lower(&query), limit.max(0) as usize).unwrap_or_else(|e| {
+            let wanted = newest_sessions(&conn, &running_ids, &metrics_map, &minus_core::fold_tr_lower(&query), limit.max(0) as usize).unwrap_or_else(|e| {
                 eprintln!("[minus] sohbet listesi okunamadı: {e}");
                 Vec::new()
             });
@@ -245,7 +229,7 @@ pub(super) async fn api_list_sessions(
                     let effective_ms = if updated_at_ms > 0 { updated_at_ms } else { created_at_ms };
 
                     let is_running = running_ids.contains(&id);
-                    let goal_lock = load_session_goal(&conn, &id);
+                    let branch = branch_of(&conn, &id);
                     Ok(json!({
                         "id": id,
                         "title": title,
@@ -261,8 +245,7 @@ pub(super) async fn api_list_sessions(
                         "item_count": item_count,
                         "context_len": ctx_len,
                         "running": is_running,
-                        "goal_summary": goal_lock.as_ref().map(|g| g.goal_summary.as_str()).unwrap_or(""),
-                        "constraints": goal_lock.as_ref().map(|g| g.constraints.clone()).unwrap_or_default()
+                        "branch": branch
                     }))
                 };
                 if let Ok(rows) = stmt.query_map(params![wanted], mapper) {
@@ -323,9 +306,7 @@ pub(super) async fn api_create_session(
                     cost REAL DEFAULT 0.0,
                     starred INTEGER DEFAULT 0,
                     safety_policy TEXT DEFAULT 'default',
-                    origin TEXT DEFAULT 'web',
-                    goal_summary TEXT DEFAULT '',
-                    constraints_json TEXT DEFAULT '[]'
+                    origin TEXT DEFAULT 'web'
                 );
                 CREATE TABLE IF NOT EXISTS session_items (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -339,7 +320,7 @@ pub(super) async fn api_create_session(
                     usage_json TEXT
                 );",
             )?;
-            ensure_session_goal_columns(conn);
+            ensure_session_columns(conn);
             conn.execute(
                 "INSERT OR IGNORE INTO sessions (id, created_at, title, working_dir) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), '', ?2)",
                 params![sid_db, wd_db],
@@ -459,7 +440,6 @@ pub(super) async fn api_get_session(
             load_web_metrics(&state.paths.web_metrics_json)
         };
         if let Ok(conn) = open_sqlite_ro(&state.paths.session_db) {
-            let goal_lock = load_session_goal(&conn, &sid);
             let sess = conn
                 .query_row(
                     "SELECT id, title, created_at, input_tokens, output_tokens, cost, working_dir, starred FROM sessions WHERE id = ?1",
@@ -474,8 +454,7 @@ pub(super) async fn api_get_session(
                             "cost": r.get::<_, Option<f64>>(5)?.unwrap_or(0.0),
                             "working_dir": r.get::<_, Option<String>>(6)?,
                             "starred": r.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                            "goal_summary": goal_lock.as_ref().map(|g| g.goal_summary.as_str()).unwrap_or(""),
-                            "constraints": goal_lock.as_ref().map(|g| g.constraints.clone()).unwrap_or_default()
+                            "branch": branch_of(&conn, &sid)
                         }))
                     },
                 )
@@ -577,50 +556,6 @@ pub(super) async fn api_session_checkpoint(
         "session_id": sid,
         "checkpoint": ckpt
     }))
-}
-
-pub(super) async fn api_resume_session(
-    State(state): State<Arc<AppState>>,
-    AxumPath(sid): AxumPath<String>,
-) -> Response {
-    let data_dir = state.paths.data_dir.clone();
-    let sid_c = sid.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let store = GenerationRunStore::new(&data_dir);
-        let Some(ckpt) = store.load_latest_checkpoint(&sid_c) else {
-            return Err("Bu oturum için kayıtlı checkpoint bulunamadı.".to_string());
-        };
-        let Some(resume_prompt) = GenerationRunStore::build_resume_prompt_from_checkpoint(&ckpt) else {
-            return Err("Devam edilecek kesintili checkpoint bulunamadı.".to_string());
-        };
-        let run_id = ckpt
-            .get("run_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if !run_id.is_empty() {
-            let _ = store.mark_checkpoint_resumed(&run_id);
-        }
-        Ok(json!({
-            "ok": true,
-            "session_id": sid_c,
-            "run_id": run_id,
-            "resume_prompt": resume_prompt,
-            "checkpoint": ckpt
-        }))
-    })
-    .await
-    .map_err(|e| e.to_string())
-    .and_then(|r| r);
-
-    match res {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": e })),
-        )
-            .into_response(),
-    }
 }
 
 pub(super) fn session_sandbox_dir(root: &Path, sid: &str) -> Option<PathBuf> {
@@ -1033,7 +968,7 @@ fn fork_session_in_db(
     db_path: &Path,
     sid: &str,
     new_sid: &str,
-    default_wd: &str,
+    new_wd: &str,
     up_to_index: i64,
     up_to_position: Option<i64>,
 ) -> Result<(String, usize, usize), (StatusCode, String)> {
@@ -1052,31 +987,24 @@ fn fork_session_in_db(
     }
 
     with_db_write(db_path, |conn| {
+        ensure_session_columns(conn);
         let tx = conn.transaction()?;
-        let source_row: Option<(String, String, String, String)> = tx
+        let source_row: Option<(String, String, String)> = tx
             .query_row(
-                "SELECT COALESCE(title, ''), COALESCE(working_dir, ?2), COALESCE(safety_policy, 'default'), COALESCE(origin, 'web') FROM sessions WHERE id = ?1",
-                params![clean_sid, default_wd],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                "SELECT COALESCE(title, ''), COALESCE(safety_policy, 'default'), COALESCE(origin, 'web') FROM sessions WHERE id = ?1",
+                params![clean_sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .ok();
 
-        let Some((orig_title, orig_wd, orig_policy, orig_origin)) = source_row else {
+        let Some((orig_title, orig_policy, orig_origin)) = source_row else {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         };
 
-        let base_title = orig_title.trim();
-        let fork_title = if base_title.is_empty() {
-            "[Dal] Yeni Sohbet".to_string()
-        } else if base_title.starts_with("[Dal]") {
-            base_title.to_string()
-        } else {
-            format!("[Dal] {base_title}")
-        };
-
+        // Başlığı, dalda yazılan ilk mesaj verir; o zamana kadar liste kaynağın adıyla gösterir.
         tx.execute(
-            "INSERT INTO sessions (id, created_at, title, working_dir, safety_policy, origin) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?2, ?3, ?4, ?5)",
-            params![new_sid, fork_title, orig_wd, orig_policy, orig_origin],
+            "INSERT INTO sessions (id, created_at, title, working_dir, safety_policy, origin, branch_of, branch_title) VALUES (?1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), '', ?2, ?3, ?4, ?5, ?6)",
+            params![new_sid, new_wd, orig_policy, orig_origin, clean_sid, orig_title.trim()],
         )?;
         characters::copy_character(&tx, clean_sid, new_sid)?;
 
@@ -1126,8 +1054,9 @@ fn fork_session_in_db(
             )?;
             copied += 1;
         }
+        tx.execute("UPDATE sessions SET branch_items = ?1 WHERE id = ?2", params![copied as i64, new_sid])?;
         tx.commit()?;
-        Ok((fork_title, copied, assistant_turns))
+        Ok((orig_title, copied, assistant_turns))
     })
     .map_err(|e| {
         if e.contains("no rows") || e.contains("QueryReturnedNoRows") {
@@ -1159,7 +1088,7 @@ pub(super) async fn api_fork_session(
     let seq = FORK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let new_sid = format!("fork-{:x}-{:x}-{:x}", now_ms(), std::process::id(), seq);
     let db_path = state.paths.session_db.clone();
-    let default_wd = state.paths.root.to_string_lossy().to_string();
+    let new_wd = session_workspace(&state, Some(&new_sid)).to_string_lossy().to_string();
     let sid_clone = sid.clone();
     let new_sid_clone = new_sid.clone();
 
@@ -1168,7 +1097,7 @@ pub(super) async fn api_fork_session(
             &db_path,
             &sid_clone,
             &new_sid_clone,
-            &default_wd,
+            &new_wd,
             up_to_index,
             up_to_position,
         )
@@ -1346,7 +1275,7 @@ mod tests {
                 "INSERT INTO run_checkpoints (run_id, session_id, round, status, state_json, updated_at_ms) VALUES ('r1', 'victim-1', 1, 'running', '{}', 100)",
                 [],
             )?;
-            ensure_session_goal_columns(conn);
+            ensure_session_columns(conn);
             conn.execute(
                 "INSERT INTO run_checkpoints (run_id, session_id, round, status, state_json, updated_at_ms) VALUES ('r2', 'keep-2', 1, 'running', '{}', 100)",
                 [],
@@ -1393,9 +1322,7 @@ mod tests {
                     cost REAL DEFAULT 0.0,
                     starred INTEGER DEFAULT 0,
                     safety_policy TEXT DEFAULT 'default',
-                    origin TEXT DEFAULT 'web',
-                    goal_summary TEXT DEFAULT '',
-                    constraints_json TEXT DEFAULT '[]'
+                    origin TEXT DEFAULT 'web'
                 );
                 CREATE TABLE session_items (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1409,7 +1336,7 @@ mod tests {
                     usage_json TEXT
                 );",
             )?;
-            ensure_session_goal_columns(conn);
+            ensure_session_columns(conn);
             conn.execute(
                 "INSERT INTO sessions (id, created_at, title, working_dir, safety_policy, origin) VALUES ('src-1', '2026-12-27T00:00:00Z', 'Ana Sohbet', 'C:\\proj', 'strict', 'web')",
                 [],
@@ -1461,7 +1388,7 @@ mod tests {
         // UI idx 0 = user1 (1 row)
         let (title0, copied0, turns0) =
             fork_session_in_db(&db_path, "src-1", "fork-0", "C:\\def", 0, None).unwrap();
-        assert_eq!(title0, "[Dal] Ana Sohbet");
+        assert_eq!(title0, "Ana Sohbet");
         assert_eq!(copied0, 1);
         assert_eq!(turns0, 0);
 
@@ -1508,29 +1435,35 @@ mod tests {
     }
 
     #[test]
-    fn fork_session_avoids_double_dal_prefix_and_copies_metadata() {
+    fn a_branch_is_its_own_chat_that_knows_its_source() {
         let root = unique_tmp_root("fork_meta");
         let db_path = setup_fork_db(&root);
-
-        let (t1, _, _) =
-            fork_session_in_db(&db_path, "src-1", "fork-a", "C:\\def", -1, None).unwrap();
-        assert_eq!(t1, "[Dal] Ana Sohbet");
-
-        let (t2, _, _) =
-            fork_session_in_db(&db_path, "fork-a", "fork-b", "C:\\def", -1, None).unwrap();
-        assert_eq!(t2, "[Dal] Ana Sohbet", "çift [Dal] öneki oluşmamalı");
+        let (_, copied, _) = fork_session_in_db(&db_path, "src-1", "fork-a", "C:\\def", 1, None).unwrap();
 
         let conn = rusqlite::Connection::open(&db_path).expect("open db");
-        let (wd, policy, origin): (String, String, String) = conn
-            .query_row(
-                "SELECT working_dir, safety_policy, origin FROM sessions WHERE id = 'fork-b'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(wd, "C:\\proj");
-        assert_eq!(policy, "strict");
-        assert_eq!(origin, "web");
+        let (title, wd, policy): (String, String, String) =
+            conn.query_row("SELECT title, working_dir, safety_policy FROM sessions WHERE id = 'fork-a'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!((title.as_str(), wd.as_str(), policy.as_str()), ("", "C:\\def", "strict"), "başlığı ilk mesajı verir, klasörü kendinindir");
+        assert_eq!(branch_of(&conn, "fork-a"), json!({ "of": "src-1", "title": "Ana Sohbet", "items": copied }));
+        assert_eq!(branch_of(&conn, "src-1"), Value::Null);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chats_never_written_in_are_not_listed_and_old_ones_go() {
+        let root = unique_tmp_root("unused");
+        let db = setup_fork_db(&root);
+        with_db_write(&db, |conn| {
+            conn.execute("INSERT INTO sessions (id, created_at, title, starred) VALUES ('eski', '2020-01-01T00:00:00Z', '', 0), ('yildizli', '2020-01-01T00:00:00Z', '', 1), ('yeni', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), '', 0)", [])
+        })
+        .unwrap();
+        forget_unused_sessions(&db);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let left: Vec<String> = conn.prepare("SELECT id FROM sessions ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        assert_eq!(left, ["src-1", "yeni", "yildizli"]);
+        let list = |running: &[&str]| newest_sessions(&conn, &running.iter().map(|s| s.to_string()).collect(), &serde_json::Map::new(), "", 50).unwrap();
+        assert_eq!(list(&[]), ["src-1"]);
+        assert!(list(&["yeni"]).contains(&"yeni".to_string()), "ilk mesajı hazırlanan sohbet görünür");
         let _ = fs::remove_dir_all(&root);
     }
 

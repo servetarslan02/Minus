@@ -175,11 +175,48 @@ fn is_under_allowed_roots(path: &std::path::Path, root: &std::path::Path) -> boo
     allowed_roots.iter().any(|r| canon_anc.starts_with(r))
 }
 
+/// Bir sohbetin ürettiği dosyaların yeri: `calismalar/sohbetler/<sohbet>`. Sohbet dışından gelen çağrınınki geçicidir.
+#[derive(Clone, Debug)]
+pub(super) struct FileHome {
+    root: PathBuf,
+    folder: PathBuf,
+}
+
+impl FileHome {
+    pub(super) fn new(root: &std::path::Path, chat: Option<&str>) -> Self {
+        let folder = chat.and_then(|id| session_sandbox_dir(root, id)).unwrap_or_else(|| std::env::temp_dir().join("minus"));
+        Self { root: root.to_path_buf(), folder }
+    }
+
+    pub(super) fn media(&self) -> PathBuf {
+        self.folder.join("medya")
+    }
+
+    /// Modelin göreli yazdığı yol sohbetin klasöründen, `calismalar/…` diye başlıyorsa Minus'un klasöründen sayılır.
+    fn place(&self, relative: &str) -> Option<PathBuf> {
+        let from_root = std::path::Path::new(relative).components().next().is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("calismalar"));
+        let placed = minus_core::safe_resolve_under(if from_root { &self.root } else { &self.folder }, relative)?;
+        Some(into_chat_folder(&self.root, &self.folder, &placed).unwrap_or(placed))
+    }
+}
+
+/// `calismalar` içinde yalnızca sohbetlerin klasörleri durur: oraya yazılmak istenen dosya sohbetin kendi klasörüne konur.
+pub(super) fn into_chat_folder(root: &std::path::Path, folder: &std::path::Path, target: &std::path::Path) -> Option<PathBuf> {
+    let strip = |base: &std::path::Path| {
+        let mut rest = target.components();
+        base.components().all(|b| rest.next().is_some_and(|t| t.as_os_str().eq_ignore_ascii_case(b.as_os_str()))).then(|| rest.as_path().to_path_buf())
+    };
+    let work = root.join("calismalar");
+    let tail = strip(&work).filter(|t| t.components().next().is_some() && strip(&work.join("sohbetler")).is_none())?;
+    Some(folder.join(tail))
+}
+
 pub(super) fn resolve_safe_mcp_output_path(
-    root: &std::path::Path,
+    home: &FileHome,
     explicit_path: Option<&str>,
     default_file_name: String,
 ) -> Result<std::path::PathBuf, String> {
+    let root = home.root.as_path();
     let out_path = if let Some(p) = explicit_path.map(str::trim).filter(|s| !s.is_empty()) {
         let candidate = std::path::PathBuf::from(p);
         if candidate
@@ -194,9 +231,9 @@ pub(super) fn resolve_safe_mcp_output_path(
                     "Güvenlik engeli: kayıt yolu yalnızca çalışma alanı veya geçici klasör içinde olabilir: {p}"
                 ));
             }
-            candidate
+            into_chat_folder(root, &home.folder, &candidate).unwrap_or(candidate)
         } else {
-            let r = minus_core::safe_resolve_under(root, p)
+            let r = home.place(p)
                 .ok_or_else(|| format!("Güvenlik engeli: geçersiz göreli kayıt yolu: {p}"))?;
             if !is_under_allowed_roots(&r, root) {
                 return Err(format!("Güvenlik engeli: sembolik bağ çalışma alanı dışına çıkıyor: {p}"));
@@ -213,9 +250,7 @@ pub(super) fn resolve_safe_mcp_output_path(
         }
         resolved
     } else {
-        let dir = root.join("calismalar").join("medya");
-        let _ = std::fs::create_dir_all(&dir);
-        dir.join(default_file_name)
+        home.media().join(default_file_name)
     };
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Kayıt klasörü oluşturulamadı: {e}"))?;
@@ -240,7 +275,7 @@ const MAX_MCP_IMAGE_B64_BYTES: usize = 28 * 1024 * 1024;
 pub(super) static MCP_IMAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn save_mcp_image_bytes(
-    root: &std::path::Path,
+    home: &FileHome,
     bytes: &[u8],
     mime: &str,
     explicit_path: Option<&str>,
@@ -258,20 +293,20 @@ fn save_mcp_image_bytes(
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let seq = MCP_IMAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let out_path = resolve_safe_mcp_output_path(root, explicit_path, format!("{file_prefix}_{ts}_{seq}.{ext}"))?;
+    let out_path = resolve_safe_mcp_output_path(home, explicit_path, format!("{file_prefix}_{ts}_{seq}.{ext}"))?;
     std::fs::write(&out_path, bytes).map_err(|e| format!("Dosya yazılamadı: {e}"))?;
     Ok(out_path)
 }
 
 /// MCP yanıtını modele verilecek metne çevirir: görseller dosyaya yazılıp bağlantısı verilir, gömülü belgeler metin olur.
-pub(super) fn mcp_content_text(root: &std::path::Path, val: &Value, explicit_save: Option<&str>, file_prefix: &str, img_label: &str) -> String {
+pub(super) fn mcp_content_text(home: &FileHome, val: &Value, explicit_save: Option<&str>, file_prefix: &str, img_label: &str) -> String {
     let text = |item: &Value, field: &str| item.pointer(field).and_then(Value::as_str).map(String::from);
     let image = |b64: &str, mime: &str| -> Result<String, String> {
         if b64.len() > MAX_MCP_IMAGE_B64_BYTES {
             return Err(format!("{img_label} boyutu üst sınırı aşıyor (en fazla 20 MiB)."));
         }
         let bytes = crate::v4::extras::decode_base64_simple(b64).map_err(|e| format!("{img_label} base64 çözülemedi: {e}"))?;
-        let saved = save_mcp_image_bytes(root, &bytes, mime, explicit_save, file_prefix).map_err(|e| format!("{img_label} kaydedilemedi: {e}"))?;
+        let saved = save_mcp_image_bytes(home, &bytes, mime, explicit_save, file_prefix).map_err(|e| format!("{img_label} kaydedilemedi: {e}"))?;
         Ok(format!("{img_label} kaydedildi: {0}\n\n![{img_label}]({0})", saved.display()))
     };
     let parts: Vec<String> = val["content"].as_array().into_iter().flatten().filter_map(|item| match item["type"].as_str() {
@@ -936,7 +971,8 @@ static PLAYWRIGHT: Bridge = Bridge::new("minus:playwright");
 /// Masaüstü araçlarını Windows üzerinden kendimiz yaparız; yalnızca bizde olmayan bir araç kuruluysa Terminator'a gider.
 pub(super) fn call_terminator_mcp_persistent(root: &std::path::Path, who: &Caller, tool: &str, args: &Value) -> String {
     let exe_path = root.join("tools").join("terminator").join("terminator-mcp-agent.exe");
-    if let Some(text) = desktop_native::run(root, who, tool, args, exe_path.is_file()) {
+    let home = FileHome::new(root, Some(&who.chat));
+    if let Some(text) = desktop_native::run(&home, who, tool, args, exe_path.is_file()) {
         return text;
     }
     if !exe_path.is_file() {
@@ -951,7 +987,7 @@ pub(super) fn call_terminator_mcp_persistent(root: &std::path::Path, who: &Calle
     let explicit_save = desktop_native::text_arg(args, &["output_path", "save_path", "path"]);
     match result {
         Ok(val) => {
-            let text = cut_keeping_images(&mcp_content_text(root, &val, explicit_save, "ekran", SCREEN_IMAGE_LABEL));
+            let text = cut_keeping_images(&mcp_content_text(&home, &val, explicit_save, "ekran", SCREEN_IMAGE_LABEL));
             if is_error_result(&val) { format!("Hata: Terminator aracı ({tool}): {text}") } else { text }
         }
         Err(error) => format!("Hata: Terminator aracı ({tool}): {error}"),
@@ -960,6 +996,7 @@ pub(super) fn call_terminator_mcp_persistent(root: &std::path::Path, who: &Calle
 
 pub(super) fn call_sculta_mcp_persistent(
     root: &std::path::Path,
+    chat: Option<&str>,
     tool: &str,
     args: &Value,
 ) -> String {
@@ -973,7 +1010,7 @@ pub(super) fn call_sculta_mcp_persistent(
     let _turn = SCULTA.turn();
     match SCULTA.call(&McpTarget::stdio(&find_node_exe(), &[&cli.to_string_lossy()]), tool, args.clone()) {
         Ok(val) => {
-            let text = cut_keeping_images(&mcp_content_text(root, &val, explicit_save, "sculta", SCULTA_IMAGE_LABEL));
+            let text = cut_keeping_images(&mcp_content_text(&FileHome::new(root, chat), &val, explicit_save, "sculta", SCULTA_IMAGE_LABEL));
             if is_error_result(&val) { format!("Hata: Sculta aracı ({tool}): {text}") } else { text }
         }
         Err(e) => format!("Hata: Sculta aracı ({tool}): {e}"),
@@ -1439,7 +1476,7 @@ pub(super) fn call_playwright_mcp_persistent(
         Err(msg) => return msg,
     };
     let run = || PLAYWRIGHT.call(&target, &norm_tool, norm_args.clone()).and_then(|val| {
-        let text = mcp_content_text(root, &val, explicit_save, "tarayici", BROWSER_IMAGE_LABEL);
+        let text = mcp_content_text(&FileHome::new(root, Some(&who.chat)), &val, explicit_save, "tarayici", BROWSER_IMAGE_LABEL);
         if is_error_result(&val) { Err(text) } else { Ok(text) }
     });
     let mut result = run();
@@ -1860,23 +1897,32 @@ mod desktop_bridge_tests {
     fn mcp_output_path_blocks_escape_and_sensitive_dirs() {
         let root = std::env::temp_dir().join(format!("minus_mcp_root_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&root);
+        let home = FileHome::new(&root, Some("s1"));
+        let chat = root.join("calismalar").join("sohbetler").join("s1");
+        let placed = |p: Option<&str>| resolve_safe_mcp_output_path(&home, p, "def.png".into()).unwrap();
+        // Her resim sohbetin klasöründe kalır; `calismalar` köküne yazılmak istenen de oraya gider.
+        assert_eq!(placed(None), chat.join("medya").join("def.png"));
+        assert_eq!(placed(Some("ekran.png")), chat.join("ekran.png"));
+        assert_eq!(placed(Some("calismalar/medya/a.png")), chat.join("medya").join("a.png"));
+        assert_eq!(placed(Some(&root.join("calismalar").join("b.png").to_string_lossy())), chat.join("b.png"));
+        assert_eq!(placed(Some("calismalar/sohbetler/s1/c.png")), chat.join("c.png"));
 
         // Geçerli göreli yol çalışma alanı altında kabul edilmeli
-        let ok_rel = resolve_safe_mcp_output_path(&root, Some("calismalar/out.png"), "def.png".into());
+        let ok_rel = resolve_safe_mcp_output_path(&home, Some("calismalar/out.png"), "def.png".into());
         assert!(ok_rel.is_ok(), "expected relative path inside root to succeed: {ok_rel:?}");
 
         // '..' içeren yol engellenmeli
-        let bad_trav = resolve_safe_mcp_output_path(&root, Some("../escape.png"), "def.png".into());
+        let bad_trav = resolve_safe_mcp_output_path(&home, Some("../escape.png"), "def.png".into());
         assert!(bad_trav.is_err());
 
         // Çalışma alanı / temp dışındaki mutlak yol engellenmeli
-        let bad_abs = resolve_safe_mcp_output_path(&root, Some(r"C:\Windows\Temp\evil.png"), "def.png".into());
+        let bad_abs = resolve_safe_mcp_output_path(&home, Some(r"C:\Windows\Temp\evil.png"), "def.png".into());
         assert!(bad_abs.is_err());
 
         // Hassas klasör/dosya engellenmeli
-        let bad_secret = resolve_safe_mcp_output_path(&root, Some("ajan-ayar/token.txt"), "def.png".into());
+        let bad_secret = resolve_safe_mcp_output_path(&home, Some("ajan-ayar/token.txt"), "def.png".into());
         assert!(bad_secret.is_err());
-        let bad_git = resolve_safe_mcp_output_path(&root, Some(".git/config"), "def.png".into());
+        let bad_git = resolve_safe_mcp_output_path(&home, Some(".git/config"), "def.png".into());
         assert!(bad_git.is_err());
 
         let _ = std::fs::remove_dir_all(&root);
