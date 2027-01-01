@@ -1,8 +1,8 @@
 ---
 name: github-is-akisi
-description: Git ve GitHub CLI (gh) ile repo yonetimi, PR/Issue takibi, gizli bilgi kontrolu ve surum (Release) yayinlama.
+description: Git ve GitHub CLI (gh) ile repo yönetimi, Pull Request ve Issue takibi, commit/push öncesi gizli bilgi kontrolü ve sürüm (Release) yayınlama.
 metadata:
-  version: "1.0"
+  version: "1.1"
 ---
 
 # Git ve GitHub Is Akisi

@@ -17,11 +17,13 @@ pub(super) async fn api_skills(
                 }
             }
         }
-        list
+        let skipped: Vec<Value> =
+            minus_memory::skipped_skills(&dir).into_iter().map(|(name, reason)| json!({ "name": name, "reason": reason })).collect();
+        json!({ "skills": list, "skipped": skipped })
     })
     .await
     {
-        Ok(skills) => Json(json!({ "skills": skills })).into_response(),
+        Ok(body) => Json(body).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": format!("Beceri listeleme görevi başarısız: {e}") })),

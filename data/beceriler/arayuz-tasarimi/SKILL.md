@@ -1,8 +1,8 @@
 ---
 name: arayuz-tasarimi
-description: Web sitesi, landing page, dashboard ve arayuz tasarlama/kodlama (Next.js, Tailwind, shadcn/ui, React Hook Form/Zod, Recharts ve Playwright gorsel dogrulama).
+description: "Web arayüzü kodlama: dashboard, yönetim paneli, form, tablo, grafik ve landing page (Next.js, Tailwind, shadcn/ui, React Hook Form/Zod, Recharts), tarayıcıda görsel doğrulama."
 metadata:
-  version: "1.1"
+  version: "1.2"
 ---
 
 # Arayuz Tasarimi Is Akisi
@@ -27,7 +27,7 @@ Amac: her seferinde ayni, temiz ve tutarli sonuc. Rastgele paket secme; asagidak
 | Animasyon | CSS `transition` ve Tailwind sinifi. Framer Motion veya MagicUI yalnizca gerektiginde |
 | Backend | Next.js route handler; ayri servis gerekirse FastAPI/Axum. Veritabani SQLite (+ Drizzle) |
 | Giris/kullanici | Auth.js gibi hazir cozum. Parola/oturum kodunu kendin yazma |
-| Fotograf | yer tutucu (gri blok veya gradyan); gercek foto/video gerekirse `gorsel-bulma` becerisi (Pixabay, telifsiz, indirip yerel kullan) |
+| Fotograf | yer tutucu (gri blok veya gradyan); gercek foto gerekirse `gorsel-bulma` becerisi (telifsiz, indirip yerel kullan) |
 
 ## 3. Bilesenleri shadcn ile Ekle
 - Proje kokunde `components.json` yoksa once: `npx shadcn@4.24.1 init`. `components.json` olmadan shadcn MCP hata verir.
@@ -46,7 +46,7 @@ Amac: her seferinde ayni, temiz ve tutarli sonuc. Rastgele paket secme; asagidak
 
 ## 5. Gorsel Dogrulama (Bitti Demeden Zorunlu)
 1. Gelistirme sunucusunu baslat (port 3000 veya 5173; Minus portlari 8765 / 18081 / 47831 ASLA). Hazir olana kadar bekle.
-2. `playwright` MCP ile `browser_navigate` ac. `browser_resize` ile 375x812, 768x1024 ve 1280x800 boyutlarinda `browser_take_screenshot` al ve kontrol et; tasma, ust uste binen oge, kirik hizalama ara.
+2. `browser_control` araciyla `browser_navigate` ac. `browser_resize` ile 375x812, 768x1024 ve 1280x800 boyutlarinda `browser_take_screenshot` al ve kontrol et; tasma, ust uste binen oge, kirik hizalama ara.
 3. Koyu tema varsa `browser_emulate_media` (colorScheme dark) ile bir kez daha bak.
 4. Menu, buton, kart gibi etkilesimli ogelerde `browser_hover` ve `browser_click` dene.
 5. `browser_console_messages` ile konsol hatasi/uyarisi kontrol et; gerekirse `chrome-devtools` MCP uzerinden `lighthouse_audit` ile performans olc.

@@ -1,15 +1,13 @@
 ---
 name: sistem-durumu
-description: Saglik ve performans raporu ("PC nasil", "neden yavas") - CPU, RAM, GPU, disk, pil, son hatalar.
-context: fork
-allowed-tools: powershell
+description: "Bilgisayar sağlık ve performans raporu (\"PC nasıl\", \"neden yavaş\"): CPU, RAM, ekran kartı (GPU) sıcaklığı, disk doluluğu, pil, son hatalar."
 metadata:
-  version: "1.1"
+  version: "1.2"
 ---
 
 # Sistem durumu raporu
 
-Yalnizca OKUMA yap; hicbir ayari degistirme. Asagidaki PowerShell komutlarini sirayla calistir (her biri ayri `powershell` cagrisi, timeout 120), sonuclari yorumla.
+Yalnizca OKUMA yap; hicbir ayari degistirme. Asagidaki PowerShell komutlarini sirayla calistir (her biri ayri `powershell` cagrisi), sonuclari yorumla.
 
 1. Donanim ve yuk:
    ```powershell

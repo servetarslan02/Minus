@@ -1,8 +1,8 @@
 ---
 name: rust-gelistirme
-description: Rust uygulama gelistirme, Cargo workspace/crate yonetimi, Tokio/Axum async desenleri, Windows masaustu (tao/wry) ve release optimizasyonu.
+description: "Rust uygulama geliştirme: derleme ve borrow checker hataları, Cargo workspace/crate yönetimi, Tokio/Axum async desenleri, Windows masaüstü (tao/wry) ve release optimizasyonu."
 metadata:
-  version: "1.0"
+  version: "1.1"
 ---
 
 # Rust Gelistirme Is Akisi
@@ -15,7 +15,7 @@ metadata:
 - Uretim kodunda gereksiz `unwrap()` / `expect()` kullanma; anlamli hata don (`Result`, `?`, `unwrap_or_else`).
 - `std::sync::Mutex` / `RwLock` kilitlerini `.await` noktasinin otesine tasima; kilidi kisa bir blokta al, veriyi kopyala ve hemen birak.
 - Windows'ta arka plan sureci (`Command::new`) baslatirken konsol penceresi acilmamasi icin `creation_flags(0x08000000)` (`CREATE_NO_WINDOW`) kullan.
-- Dosya yaziminda atomik guncelleme yap (once `.tmp` yaz, sonra hedefe tasi; Windows'ta hedef varsa `fs::write` fallback'i ekle).
+- Dosya yaziminda atomik guncelleme yap (ayni klasorde `.tmp` yaz, `sync_all`, sonra `fs::rename` ile hedefin yerine gecir; Windows'ta dosya kilitliyse kisa aralikla yeniden dene, dogrudan `fs::write`a dusme: yarida kesilirse eski dosya da gider).
 
 ## 3. Derle, Denetle ve Test Et
 1. Hizli kontrol: `cargo check` (cevrimdisi ortamda `cargo check --offline`).

@@ -1,14 +1,14 @@
 ---
 name: docker-yonetimi
-description: Docker konteynerleri, Compose yiginlari, log inceleme, saglik kontrolu ve imaj/volume bakimi.
+description: Docker konteynerleri, Compose yığınları, log inceleme, çökme ve sağlık kontrolü, imaj/volume bakımı.
 metadata:
-  version: "1.0"
+  version: "1.1"
 ---
 
 # Docker ve Compose Yonetimi
 
 ## 1. Once Oku, Sonra Islem Yap
-- `docker` MCP sunucusuyla once konteyner durumunu, Compose servislerini, saglik kontrolunu ve son loglari incele.
+- Once konteyner durumunu, Compose servislerini, saglik kontrolunu ve son loglari incele: `docker` MCP sunucusu bagliysa onunla, degilse `powershell` ile (`docker ps -a`, `docker compose ps`, `docker inspect <ad>`, `docker logs --tail 100 <ad>`).
 - Docker Desktop kapaliysa kullaniciya Docker Desktop'i baslatmasini bildir (MCP istemcisini yeniden baslatmaya gerek yok).
 
 ## 2. Guvenli Islem Kurallari

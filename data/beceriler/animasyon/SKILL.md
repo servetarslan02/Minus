@@ -1,8 +1,8 @@
 ---
 name: animasyon
-description: Karakter animasyonu - üretilen karaktere iskelet, hazır hareket bulma veya üretme, Unity'ye Humanoid olarak alma, Animator, vuruş anı olayları, dudak senkronu, doğrulama.
+description: "Karakter animasyonu: üretilen karaktere iskelet, hazır hareket bulma veya üretme (yürüme, koşma, saldırı), Unity'ye Humanoid olarak alma, Animator, vuruş anı olayları, dudak senkronu, doğrulama."
 metadata:
-  version: "1.3"
+  version: "1.4"
 ---
 
 # Animasyon
@@ -10,7 +10,7 @@ metadata:
 ## 0. Karakterin iskeleti yoksa
 `uretim` ile üretilen (model3d) ya da iskeletsiz indirilen karakter hareket edemez. Önce iskelet ekle:
 ```
-python ${CLAUDE_SKILL_DIR}/../uretim/uret.py iskelet <proje_dizini>/varliklar/modeller/goblin.glb --ad goblin --hedef <proje_dizini>/varliklar/modeller
+python "${CLAUDE_SKILL_DIR}/../uretim/uret.py" iskelet <proje_dizini>/varliklar/modeller/goblin.glb --ad goblin --hedef <proje_dizini>/varliklar/modeller
 ```
 - Çıktı `goblin-iskeletli.fbx` (Unity için), `.glb` ve `goblin-iskeletli-doku.png`. İnsansı karakterde kemikler VRoid adlı (`J_Bip_C_Hips`...), Humanoid otomatik eşlenir. Hayvan/canavar/nesne için `--genel` (Generic kalır, insan hareketleri uymaz).
 - İyi sonuç için kaynak görsel T-pozunda, kollar yana açık, tek karakter, düz arka plan olsun (`gorsel` tarifine "T-pose, arms spread, full body, front view" ekle).
@@ -51,7 +51,7 @@ imp.clipAnimations = c; imp.SaveAndReimport();
 - `read_console` ile "Avatar is not valid" gibi uyarı var mı bak.
 
 ## 3. Animator
-- `manage_animation` `controller_*` ile `Assets/Animasyon/<Karakter>.controller` oluştur; parametreler (`Hiz` float, `Saldir` trigger, `Vuruldu` trigger, `Oldu` bool), durumlar ve geçişler ekle. Eylemi bilmiyorsan `arac_yardim("manage_animation")`.
+- `manage_animation` `controller_*` ile `Assets/Animasyon/<Karakter>.controller` oluştur; parametreler (`Hiz` float, `Saldir` trigger, `Vuruldu` trigger, `Oldu` bool), durumlar ve geçişler ekle. Eylemi bilmiyorsan `find_tool("manage_animation")`.
 - Bekleme/yürüme/koşma için `Hiz`'a bağlı 1D blend tree; araç desteklemezse `execute_code` içinde `AnimatorController.CreateBlendTreeInController` kullan.
 - Saldırı gibi tek seferlik geçişlerde Has Exit Time kapalı, geçiş süresi 0,05-0,15 sn.
 - Kod tarafı: `Animator.SetFloat/SetTrigger`; parametre adlarını sabit (`Animator.StringToHash`) tut.

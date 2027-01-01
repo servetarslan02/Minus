@@ -1,8 +1,8 @@
 ---
 name: efekt
-description: Görsel efekt (VFX) ve oyun hissi - parçacık efektleri, kılıç izi, büyü, vuruş paketi (efekt + ses + kamera sarsıntısı + duraklama), doğrulama.
+description: Görsel efekt (VFX) ve oyun hissi - parçacık efektleri, kıvılcım, kılıç izi, büyü, vuruş paketi (efekt + ses + kamera sarsıntısı + duraklama), doğrulama.
 metadata:
-  version: "1.0"
+  version: "1.1"
 ---
 
 # Efekt (VFX) ve oyun hissi

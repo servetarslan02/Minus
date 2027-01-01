@@ -2,7 +2,7 @@
 name: kod-kurallari
 description: "Unity C# script yazarken kurallar: yapı, adlandırma, performans, derleme hatası döngüsü."
 metadata:
-  version: "1.0"
+  version: "1.1"
 ---
 
 # Unity C# kuralları
@@ -17,7 +17,7 @@ metadata:
 
 ## Paket API'si: tahmin etme
 Paket sınıf/namespace adını hafızadan yazma; sürümler değişti. Emin değilsen önce kaynağa bak:
-`Library/PackageCache` içinde `grep -rn "class <Ad> " --include=*.cs` ve dosyanın `namespace` satırı.
+`search_files` ile `Library/PackageCache` içinde `class <Ad>` ara ve dosyanın `namespace` satırını oku.
 Doğrulanmış adlar (Deneme sürümleri):
 - ProBuilder: `using UnityEngine.ProBuilder;` → `ShapeGenerator.GenerateCube(PivotLocation.Center, new Vector3(x, y, z))` (`ProBuilderMesh` döner). `ProBuilder`/`PBMesh` diye bir şey yok.
 - Cinemachine 3: `using Unity.Cinemachine;` → `CinemachineCamera`, `CinemachineFollow`, `CinemachineThirdPersonFollow`, `CinemachineBrain`. Eski `Cinemachine` namespace'i yok; `CinemachineVirtualCamera` eskimiş, kullanma. Takip kamerası: `var cam = go.AddComponent<CinemachineCamera>(); cam.Follow = oyuncu; go.AddComponent<CinemachineThirdPersonFollow>();` (ana kamerada `CinemachineBrain`).
@@ -26,5 +26,5 @@ Doğrulanmış adlar (Deneme sürümleri):
 Aynı derleme hatası 2 kez gelirse tahmini bırak, kaynağa bak.
 
 ## Döngü
-Köprü ve dosya araçları C#'ı kendisi denetler: yanlış namespace'li kod reddedilir (`KOD GONDERILMEDI`), yazılan script derlenip hatalar cevaba eklenir (`DERLEME HATASI`). Bu satırları görmezden gelme.
-`create_script` → `validate_script` → `refresh_unity` → `read_console`. Derleme hatası varsa satır numarasını oku, yalnızca o kısmı `apply_text_edits` ile düzelt; tüm dosyayı yeniden yazma. 3 denemede düzelmezse dur, hatayı kullanıcıya göster.
+Yazdığın C#'ı kimse senin yerine denetlemez; "yazıldı" cevabı derlendiği anlamına gelmez. Her script'ten sonra:
+`create_script` → `validate_script` → `refresh_unity` (derlemenin bitmesini bekle) → `read_console` (Error). Derleme hatası varsa satır numarasını oku, yalnızca o kısmı `apply_text_edits` ile düzelt; tüm dosyayı yeniden yazma. 3 denemede düzelmezse dur, hatayı kullanıcıya göster.

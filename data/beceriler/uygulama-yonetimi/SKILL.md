@@ -1,8 +1,8 @@
 ---
 name: uygulama-yonetimi
-description: winget ile uygulama kurma, guncelleme, kaldirma ve arama.
+description: winget ile program ve uygulama kurma, güncelleme, kaldırma ve arama.
 metadata:
-  version: "1.0"
+  version: "1.1"
 ---
 
 # Uygulama yonetimi (winget)
@@ -16,7 +16,7 @@ metadata:
 ```powershell
 winget install --id <Id> --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
 ```
-- Uzun surebilir: `powershell` `timeout` degerini 900 yap veya `run_background_job` kullan.
+- Uzun surebilir: `run_background_job` kullan (`powershell` da 60 saniyeyi asinca kendiliginden arka plan isine doner).
 - Cikis kodu 0 degilse hata metnini oku; 1618 = baska kurulum suruyor (bekle, tekrar dene); UAC gerekiyorsa kullaniciya soyle.
 - Kurulumdan sonra `winget list --id <Id> --exact` ile dogrula.
 
@@ -32,4 +32,4 @@ winget install --id <Id> --exact --silent --accept-package-agreements --accept-s
 
 ## Kurallar
 - Yalnizca winget/Microsoft Store veya yayincinin resmi sitesi. Bilinmeyen sitelerden exe indirip calistirma.
-- Kurulan/kaldirilan her uygulamayi `add_memory` ile (kategori: karar) kaydet.
+- Kurulan/kaldirilan her uygulamayi `memory_add` ile (kategori: karar) kaydet.

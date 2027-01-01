@@ -1,8 +1,8 @@
 ---
 name: windows-bakim
-description: Windows bakimi - gecici dosya temizligi, guncelleme, Defender taramasi, disk optimizasyonu, SFC/DISM.
+description: "Windows bakımı ve temizliği: geçici dosyalar, yer açma, güncelleme, Defender taraması, disk optimizasyonu, SFC/DISM."
 metadata:
-  version: "1.0"
+  version: "1.1"
 ---
 
 # Windows bakimi
@@ -19,7 +19,7 @@ Get-MpComputerStatus | Select-Object AMServiceEnabled,RealTimeProtectionEnabled,
 Sonuclari ozetle ve istenen bakimin adimlarina gec.
 
 ## 2. Gecici dosyalar
-- Kullanici temp: `Get-ChildItem $env:TEMP -Force | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue` (kilitli dosyalar atlanir, normaldir).
+- Kullanici temp, yalnizca 2 gundur dokunulmayanlar (calisan programlarin ve kurulumlarin dosyalari kalsin): `$s=(Get-Date).AddDays(-2); Get-ChildItem $env:TEMP -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $s -and $_.CreationTime -lt $s } | Remove-Item -Force -ErrorAction SilentlyContinue` (kilitli dosyalar atlanir, normaldir).
 - Kac GB bosaldigini once/sonra olcerek bildir.
 - Geri Donusum Kutusu'nu BOSALTMA; bunu kullaniciya birak.
 

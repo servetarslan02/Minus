@@ -1,8 +1,8 @@
 ---
 name: tarayici-otomasyon
-description: Yerlesik browser_control araci ile web sayfalarinda gezinme, form doldurma, ekran goruntusu alma ve uctan uca arayuz testi.
+description: Yerleşik browser_control aracıyla web sayfalarında gezinme, tıklama, form doldurma, ekran görüntüsü alma ve uçtan uca arayüz testi.
 metadata:
-  version: "3.0"
+  version: "3.1"
 ---
 
 # Tarayici Otomasyonu

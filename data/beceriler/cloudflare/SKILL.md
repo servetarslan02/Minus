@@ -1,14 +1,14 @@
 ---
 name: cloudflare
-description: Cloudflare hesabini (Workers, Pages, DNS, KV, D1, R2 ve tum REST API v4 uclari) yonetme, site yayinlama ve canli dogrulama.
+description: Cloudflare hesabını (Workers, Pages, DNS, KV, D1, R2 ve tüm REST API v4 uçları) yönetme, alan adı ve site yayınlama, canlı doğrulama.
 metadata:
-  version: "1.0"
+  version: "1.1"
 ---
 
 # Cloudflare Yonetimi ve Site Yayinlama
 
 ## 1. Birincil Arac: `cloudflare` MCP Sunucusu
-Tum Cloudflare islemlerini `cloudflare` MCP sunucusu uzerinden yap (kimlik bilgileri Windows ortam degiskenlerinden `CLOUDFLARE_API_TOKEN` / `MINUS_CF_TOKEN` ve `CLOUDFLARE_ACCOUNT_ID` olarak otomatik okunur; anahtarlari asla sohbete yazma):
+Once `find_tool("cloudflare")` ile `cloudflare` MCP sunucusunun bagli oldugunu dogrula; bagli degilse kullaniciya soyle ve site yayini icin 2. bolumdeki `wrangler` yolunu kullan. Bagliysa tum Cloudflare islemlerini onun uzerinden yap (kimlik bilgileri Windows ortam degiskenlerinden `CLOUDFLARE_API_TOKEN` / `MINUS_CF_TOKEN` ve `CLOUDFLARE_ACCOUNT_ID` olarak otomatik okunur; anahtarlari asla sohbete yazma):
 - **Hesap / Token Dogrulama:** `cf_verify_token`, `cf_list_accounts`, `cf_list_zones`
 - **Workers Yayin & Yonetim:** `cf_workers_list`, `cf_worker_get`, `cf_worker_deploy` (ES Module `index.js`, `enable_subdomain: true` destekli), `cf_worker_delete`
 - **Pages Projeleri:** `cf_pages_list_projects`, `cf_pages_list_deployments`, `cf_pages_create_project`

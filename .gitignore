@@ -28,6 +28,7 @@ data/veri/arac-ciktilar/
 data/veri/session-todos/
 data/veri/kaggle-tum-test/
 data/veri/uretim-bekleyen/
+data/veri/beceri-gecmisi/
 __pycache__/
 *.pyc
 .ruff_cache/
