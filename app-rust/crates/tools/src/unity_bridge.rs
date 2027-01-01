@@ -185,10 +185,20 @@ pub async fn call_unity_mcp(
     }
     let val: Value = serde_json::from_str(&raw_text)
         .map_err(|e| format!("Unity MCP JSON hatası ({status}): {e}"))?;
-    if let Some(err) = val.get("error") {
+    unity_result(val)
+}
+
+/// JSON-RPC yanıtını ayırır. Araç hatası MCP'de `error` ile değil `isError: true` ile gelir; başarı sayılmaz.
+fn unity_result(val: Value) -> Result<Value, String> {
+    if let Some(err) = val.get("error").filter(|e| !e.is_null()) {
         return Err(format!("Unity MCP hatası: {err}"));
     }
-    Ok(val.get("result").cloned().unwrap_or(val))
+    let result = val.get("result").cloned().unwrap_or(val);
+    if result.get("isError").and_then(Value::as_bool) != Some(true) {
+        return Ok(result);
+    }
+    let text = result["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
+    Err(format!("Unity aracı hata verdi: {}", if text.trim().is_empty() { result.to_string() } else { text }))
 }
 
 pub async fn list_unity_tools_live_or_cached(
@@ -238,6 +248,15 @@ pub async fn list_unity_tools_live_or_cached(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_unity_tool_is_not_reported_as_success() {
+        let failed = json!({ "jsonrpc": "2.0", "id": 1, "result": { "isError": true, "content": [{ "type": "text", "text": "Sahne bulunamadı" }] } });
+        assert!(unity_result(failed).unwrap_err().contains("Sahne bulunamadı"));
+        let ok = json!({ "jsonrpc": "2.0", "id": 1, "error": null, "result": { "isError": false, "content": [] } });
+        assert_eq!(unity_result(ok).unwrap()["isError"], false);
+        assert!(unity_result(json!({ "error": { "code": -32602 } })).is_err());
+    }
 
     #[test]
     fn unity_edits_array_csharp_is_checked() {
