@@ -6,8 +6,8 @@
 //! istemi ve araç şeması değişmez, motor önceki metni yeniden okumaz.
 
 use super::code_read::{is_code, meaning, needs_browser, shows_in_browser, wide_delete_line};
-use super::command_read::{asks_local_server, bulk_deletes, is_local_url, only_lists, parts, seen, tries_something, Seen, Use};
-use super::review_level::{admits_no_trial, choose, claims_trial, files_written_by, is_trial_file, written_targets, Facts, Level, TRIAL_DIR};
+use super::command_read::{asks_local_server, bulk_deletes, bulk_moves, is_local_url, only_lists, parts, seen, trial_keys, tries_something, Seen, Use};
+use super::review_level::{admits_no_trial, choose, claims_it_works, claims_trial, files_written_by, is_trial_file, written_targets, Facts, Level, TRIAL_DIR};
 use super::*;
 
 pub(super) const NOTICE: &str = "[SELF-REVIEW]";
@@ -344,7 +344,8 @@ impl TurnLog {
         facts.code_files = code.iter().filter(|(_, _, n)| *n > 0).count();
         facts.code_lines = code.iter().map(|(_, _, n)| n).sum();
         let last_change = code.iter().map(|(_, step, _)| *step).max().unwrap_or(0);
-        let proofs: std::collections::HashSet<&str> = self.runs.iter().filter(|r| r.step > last_change && code.iter().any(|(p, _, _)| r.proves(p))).map(|r| r.command.trim()).collect();
+        let later = self.runs.iter().filter(|r| r.step > last_change);
+        let proofs: std::collections::HashSet<String> = later.flat_map(|r| code.iter().filter(|(p, _, _)| r.proves(p)).flat_map(|(p, _, _)| trial_keys(&r.command, p))).collect();
         facts.trials = proofs.len();
         let never: Vec<String> = code.iter().filter(|(p, step, n)| *n > 0 && !self.was_run(p, *step)).map(|(p, _, _)| file_name(p)).collect();
         if !never.is_empty() {
@@ -357,8 +358,9 @@ impl TurnLog {
             if let Some(r) = self.runs.iter().rfind(tried).filter(|r| r.failed()) {
                 facts.faults.push(format!("the last run failed: `{}`", clip_middle(&r.command, 160)));
             }
-            if claims_trial(answer) && !self.ran_since(last_change) {
-                facts.faults.push("your answer says something was run or tested, but nothing ran after the last change".to_string());
+            let says_it_works = facts.code_lines > 0 && claims_it_works(answer);
+            if (claims_trial(answer) || says_it_works) && !self.ran_since(last_change) {
+                facts.faults.push("your answer says something was run or tested, or that it works, but nothing ran after the last change".to_string());
             }
             if let Some(r) = self.runs.iter().rfind(|r| r.background).filter(tried) {
                 facts.missing.push(format!("`{}` was only started in the background; its result is unknown", clip_middle(&r.command, 160)));
@@ -368,6 +370,9 @@ impl TurnLog {
         if let Some((r, goals)) = self.runs.iter().rev().map(|r| (r, bulk_deletes(&r.command))).find(|(_, g)| !g.is_empty()).filter(|(r, _)| r.step > self.looked) {
             let how = if r.failed() { "ended with an error, so only part of it may be gone" } else { "ran and nobody looked at what is left" };
             facts.risks.push(format!("a command that deletes many items ({}) {how}. Only look: list what is left there, tell the user if something else went too or something stayed. Do not run it again and do not delete anything", clip_middle(&goals.join(", "), 160)));
+        }
+        if let Some((_, goals)) = self.runs.iter().rev().map(|r| (r, bulk_moves(&r.command))).find(|(_, g)| !g.is_empty()).filter(|(r, _)| r.step > self.looked) {
+            facts.risks.push(format!("a command moved many files ({}) and nobody looked at the result. Only look: count what arrived and check that the target is a folder; if it did not exist, files were renamed onto each other and only one is left. Tell the user if something is missing. Move and delete nothing", clip_middle(&goals.join(", "), 160)));
         }
         facts.faults.extend(self.errors.iter().filter(|(t, _, _)| matches!(t.as_str(), "write_file" | "edit_file")).map(|(t, g, _)| format!("{t} on {} failed and was not repeated", clip_middle(g, 120))));
         facts.faults.extend(failed_checks.iter().take(6).map(|l| format!("file check still fails: {l}")));

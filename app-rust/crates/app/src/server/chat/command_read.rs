@@ -28,7 +28,12 @@ pub(super) struct Part {
     pub(super) words: Vec<Word>,
     /// `>` ile yazılan hedefler.
     pub(super) writes_to: Vec<String>,
+    /// `&` ya da `.` ile çağrıldı: ilk sözcük tırnaklı da olsa programdır.
+    pub(super) called: bool,
 }
+
+/// Adı parantez içinde hesaplanan program.
+pub(super) const COMPUTED: &str = "&(";
 
 /// Okunmakta olan parça ve sözcük.
 #[derive(Default)]
@@ -41,6 +46,7 @@ struct Reading {
     quoted: bool,
     started: bool,
     redirect: bool,
+    called: bool,
 }
 
 impl Reading {
@@ -54,7 +60,7 @@ impl Reading {
     fn end_part(&mut self, next: Link) {
         self.end_word();
         if !self.words.is_empty() || !self.writes_to.is_empty() {
-            self.done.push(Part { link: self.link.unwrap_or(Link::Next), words: std::mem::take(&mut self.words), writes_to: std::mem::take(&mut self.writes_to) });
+            self.done.push(Part { link: self.link.unwrap_or(Link::Next), words: std::mem::take(&mut self.words), writes_to: std::mem::take(&mut self.writes_to), called: std::mem::take(&mut self.called) });
             self.link = Some(next);
         } else if next != Link::Group {
             self.link = Some(next);
@@ -106,7 +112,17 @@ pub(super) fn parts(command: &str) -> Vec<Part> {
             '|' => { r.end_part(Link::Pipe); }
             '&' if next == Some('&') => { r.end_part(Link::And); i += 1; }
             '&' if chars.get(i.wrapping_sub(1)) == Some(&'>') => r.word.push('&'),
-            '&' => { r.end_part(Link::Next); }
+            '&' | '.' if (c == '&' || (!r.started && r.words.is_empty() && next.is_some_and(char::is_whitespace))) => {
+                r.end_part(Link::Next);
+                let computed = chars[i + 1..].iter().find(|x| !x.is_whitespace()) == Some(&'(');
+                if computed {
+                    r.word.push_str(COMPUTED);
+                    r.started = true;
+                    r.end_part(Link::Group);
+                } else {
+                    r.called = true;
+                }
+            }
             '(' | ')' | '{' | '}' => { r.end_part(Link::Group); }
             '>' => {
                 // `2>` ve `*>`: akış numarası sözcük değildir.
@@ -194,6 +210,7 @@ const COMPILERS: [&str; 15] = ["tsc", "vue-tsc", "svelte-check", "esbuild", "web
 const WRAPPERS: [&str; 15] = ["uv", "poetry", "pipenv", "pdm", "hatch", "rye", "npx", "bunx", "pnpx", "timeout", "time", "measure-command", "env", "dotenv", "coverage"];
 const SHELLS: [&str; 5] = ["cmd", "powershell", "pwsh", "bash", "sh"];
 pub(super) const DELETERS: [&str; 7] = ["remove-item", "ri", "rm", "del", "erase", "rd", "rmdir"];
+const MOVERS: [&str; 5] = ["move-item", "mv", "move", "mi", "robocopy"];
 pub(super) const LISTERS: [&str; 9] = ["get-childitem", "gci", "dir", "ls", "test-path", "get-item", "gi", "tree", "resolve-path"];
 const READERS: [&str; 4] = ["get-content", "gc", "cat", "type"];
 /// PowerShell'in kendi sözleri; çıkış kodunu değiştirmezler.
@@ -312,13 +329,9 @@ fn part_runs(part: &Part, fed: Option<&Part>, path: &Path, stem: &str) -> Use {
         return if only_asks_about_itself(args) { Use::No } else { Use::Ran };
     }
     if SHELLS.contains(&name.as_str())
-        && let Some(inner) = args.iter().skip_while(|w| !w.quoted).map(|w| w.text.as_str()).next().filter(|t| t.contains(' '))
+        && let Some(inner) = inner_command(&name, args).filter(|t| t.contains(' '))
     {
-        return seen(inner, path).use_;
-    }
-    if name == "cmd" {
-        let rest = Part { link: Link::Next, words: args.iter().filter(|w| !w.text.starts_with('/')).cloned().collect(), writes_to: Vec::new() };
-        return part_runs(&rest, fed, path, stem);
+        return seen(&inner, path).use_;
     }
     let by_project = project_tool(&name, args);
     if by_project != Use::No {
@@ -456,6 +469,82 @@ pub(super) fn is_disposable(target: &str) -> bool {
     low.starts_with("$env:temp") || low.starts_with("$env:tmp") || pieces.iter().any(|p| NAMES.contains(p)) || pieces.last().is_some_and(|p| p.ends_with(".pyc") || p.ends_with(".tmp"))
 }
 
+/// Kodu çalıştıran ayrı denemeler. Boşluk, `.\\`, tırnak ve sonradan gelen `echo` aynı denemeyi yeni yapmaz.
+pub(super) fn trial_keys(command: &str, path: &Path) -> Vec<String> {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+    let parts = parts(command);
+    let mut keys = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        let fed = (p.link == Link::Pipe).then(|| &parts[i.saturating_sub(1)]);
+        if part_runs(p, fed, path, &stem) != Use::Ran || !is_visible(&parts, i) {
+            continue;
+        }
+        let Some((name, args)) = p.program() else { continue };
+        if SHELLS.contains(&name.as_str()) && !args.iter().any(|w| w.text.to_lowercase().ends_with(".ps1") || w.text.ends_with(".sh")) {
+            let inner = inner_command(&name, args).unwrap_or_default();
+            keys.extend(trial_keys(&inner, path));
+            continue;
+        }
+        let plain = |w: &Word| {
+            let t = w.text.trim().replace('/', "\\");
+            let t = t.trim_start_matches(".\\").to_string();
+            if names(&t, &stem) { t.rsplit('\\').next().unwrap_or(&t).to_lowercase() } else { t }
+        };
+        let program = if matches!(name.as_str(), "python3" | "py" | "pythonw") { "python".to_string() } else { name };
+        let input = fed.map(|f| f.words.iter().map(plain).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+        keys.push(format!("{input}|{program}|{}", args.iter().map(plain).collect::<Vec<_>>().join("\u{1}")));
+    }
+    keys
+}
+
+/// Kabuğa (`cmd /c`, `powershell -Command`, `bash -c`) metin olarak verilen komut; betik dosyası çalıştırıyorsa yoktur.
+pub(super) fn inner_command(shell: &str, args: &[Word]) -> Option<String> {
+    let flag = args.iter().position(|w| matches!(w.text.to_lowercase().as_str(), "-command" | "-c" | "/c" | "/k"));
+    let from = match flag {
+        Some(i) => i + 1,
+        None if matches!(shell, "powershell" | "pwsh") && !args.iter().any(|w| matches!(w.text.to_lowercase().as_str(), "-file" | "-f")) => args.iter().position(|w| !w.text.starts_with('-') && !matches!(w.text.to_lowercase().as_str(), "bypass" | "remotesigned" | "unrestricted"))?,
+        None => return None,
+    };
+    let rest = args.get(from..).filter(|r| !r.is_empty())?;
+    if let [only] = rest {
+        return Some(only.text.clone());
+    }
+    Some(rest.iter().map(|w| if w.quoted && w.text.contains(' ') { format!("'{}'", w.text) } else { w.text.clone() }).collect::<Vec<_>>().join(" "))
+}
+
+/// Kod çalıştıran, sınayan, derleyen ya da yalnızca okuyan, tanınan program. Ötekiler denetimde kapalıdır.
+pub(super) fn is_known_program(name: &str) -> bool {
+    const PROJECT: [&str; 31] = [
+        "cargo", "npm", "pnpm", "yarn", "vite", "next", "nuxt", "astro", "ng", "dotnet", "go", "flutter", "zig", "gradle", "gradlew", "gradlew.bat", "mvn", "mvnw", "make", "just", "task", "docker", "docker-compose", "mypy", "pyright", "pylint", "flake8", "eslint", "shellcheck", "powershell", "pwsh",
+    ];
+    const READS: [&str; 34] = [
+        "findstr", "rg", "grep", "where", "whoami", "hostname", "more", "head", "tail", "wc", "uniq", "cut", "tr", "awk", "jq", "fc", "diff", "cmp", "ping", "netstat", "tasklist", "systeminfo", "nvidia-smi", "tree", "chcp", "ver", "uname", "pwd", "date", "printf", "sha256sum", "which", "cmd", "true",
+    ];
+    const WORDS: [&str; 24] = [
+        "param", "switch", "begin", "process", "end", "throw", "break", "continue", "exit", "in", "filter", "set", "rem", "until", "using", "import-csv", "import-module", "import-clixml", "new-object", "new-timespan", "new-guid", "set-variable", "set-strictmode", "clear-host",
+    ];
+    // Bilgisayarda bir şey değiştirmeyen PowerShell sözleri.
+    let harmless = name.split_once('-').is_some_and(|(verb, _)| matches!(verb, "get" | "test" | "select" | "where" | "sort" | "measure" | "format" | "compare" | "convertfrom" | "convertto" | "convert" | "write" | "foreach" | "group" | "join" | "split" | "resolve" | "wait" | "receive"))
+        || matches!(name, "out-null" | "out-string" | "out-host" | "out-default" | "start-sleep" | "start-job" | "start-threadjob" | "stop-job" | "remove-job" | "stop-process" | "spps" | "taskkill" | "git");
+    harmless || INTERPRETERS.contains(&name) || DATABASES.contains(&name) || TESTERS.contains(&name) || COMPILERS.contains(&name) || PROJECT.contains(&name) || READS.contains(&name) || WORDS.contains(&name) || SHELL_WORDS.contains(&name)
+}
+
+/// Çok dosyayı birden taşıyan parçaların kaynakları. Hedef klasör yoksa dosyalar aynı adın üstüne yazılıp kaybolur.
+pub(super) fn bulk_moves(command: &str) -> Vec<String> {
+    let parts = parts(command);
+    parts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let (name, args) = p.program()?;
+            let goals = targets(args);
+            let piped = p.link == Link::Pipe || p.words.iter().any(|w| w.text.starts_with("$_"));
+            let many = piped || goals.iter().any(|g| g.contains(['*', '?'])) || (name == "robocopy" && args.iter().any(|w| matches!(w.text.to_lowercase().as_str(), "/mov" | "/move")));
+            (MOVERS.contains(&name.as_str()) && many && !args.iter().any(|w| w.text.eq_ignore_ascii_case("-whatif"))).then(|| goals.into_iter().next().or_else(|| parts[i.saturating_sub(1)].words.last().map(|w| w.text.clone())).unwrap_or(name))
+        })
+        .collect()
+}
+
 /// Çok şeyi birden silen parçaların hedefleri; geçici ve yeniden üretilen klasörler sayılmaz.
 pub(super) fn bulk_deletes(command: &str) -> Vec<String> {
     let parts = parts(command);
@@ -468,9 +557,7 @@ pub(super) fn bulk_deletes(command: &str) -> Vec<String> {
             continue;
         }
         if SHELLS.contains(&name.as_str()) {
-            let quoted = args.iter().find(|w| w.quoted && w.text.contains(' ')).map(|w| w.text.clone());
-            let inner = quoted.unwrap_or_else(|| args.iter().filter(|w| !w.text.eq_ignore_ascii_case("/c")).map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "));
-            out.extend(bulk_deletes(&inner));
+            out.extend(inner_command(&name, args).map(|inner| bulk_deletes(&inner)).unwrap_or_default());
         } else if DELETERS.contains(&name.as_str()) {
             let mut goals = targets(args);
             let recursive = low.iter().any(|w| (w.len() > 1 && "-recurse".starts_with(w.as_str())) || matches!(w.as_str(), "-rf" | "-fr" | "/s" | "-rfv")) || (matches!(name.as_str(), "rd" | "rmdir") && flag(&["/s"]));
@@ -509,7 +596,7 @@ pub(super) fn wipes_table(sql: &str) -> bool {
 /// Silmeden sonra, yalnızca okuyarak neyin kaldığına bakan komut mu?
 pub(super) fn only_lists(command: &str) -> bool {
     let parts = parts(command);
-    let last_delete = parts.iter().rposition(|p| p.program().is_some_and(|(n, _)| DELETERS.contains(&n.as_str())));
+    let last_delete = parts.iter().rposition(|p| p.program().is_some_and(|(n, _)| DELETERS.contains(&n.as_str()) || MOVERS.contains(&n.as_str())));
     parts.iter().enumerate().any(|(i, p)| last_delete.is_none_or(|d| i > d) && p.program().is_some_and(|(n, a)| LISTERS.contains(&n.as_str()) || (n == "git" && a.first().is_some_and(|w| w.text == "status"))))
 }
 

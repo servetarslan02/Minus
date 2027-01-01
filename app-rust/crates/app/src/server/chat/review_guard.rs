@@ -5,7 +5,7 @@
 //! [`Watch`] çalışma klasöründeki ve işin yanındaki dosyaları izler, değişeni modele söyletir.
 
 use super::code_read::{changes_files, deletes_widely};
-use super::command_read::{is_local_url, parts, targets, Link, Part, DELETERS};
+use super::command_read::{inner_command, is_known_program, is_local_url, parts, targets, Link, Part, COMPUTED, DELETERS};
 use super::self_review::{page_url, TurnLog, REFUSED};
 use super::*;
 use std::path::Component;
@@ -99,11 +99,20 @@ impl Guard {
             return Err(self.refuse("dosyayı .NET ile değiştirme izlenemez; PowerShell sözlerini kullan"));
         }
         let all = parts(command);
+        // Komutun kendi tanımladığı işlevler; gövdeleri de parça parça okunur.
+        let defined: Vec<String> = all.iter().filter(|p| p.words.len() > 1 && p.words[0].text.eq_ignore_ascii_case("function")).map(|p| p.words[1].text.to_lowercase()).collect();
         for (i, part) in all.iter().enumerate() {
             for goal in &part.writes_to {
                 self.goal(goal, here, own)?;
             }
             let Some((name, args)) = part.program() else { continue };
+            if name == COMPUTED || (part.called && name.starts_with('$')) {
+                return Err(self.refuse("adı hesaplanan komutun ne yapacağı okunamaz"));
+            }
+            // Kendi başına duran metin ve sayı komut değildir.
+            if part.words[0].quoted && !part.called {
+                continue;
+            }
             let words: Vec<String> = args.iter().map(|w| w.text.to_lowercase()).collect();
             let has = |f: &[&str]| words.iter().any(|w| f.contains(&w.as_str()));
             let goals = || targets(args);
@@ -113,7 +122,18 @@ impl Guard {
             }
             match name.as_str() {
                 // Başka bir kabuğa ya da sürece verilen komut da aynı kurallardan geçer.
-                "wsl" | "start-process" | "saps" | "start" => {
+                "iex" | "invoke-expression" => {
+                    let fed = (part.link == Link::Pipe && args.is_empty()).then(|| all[i - 1].words.as_slice());
+                    let text = match fed.unwrap_or(args) {
+                        [only] if !only.text.contains(['$', '`']) => only.text.clone(),
+                        _ => return Err(self.refuse("hesaplanan komutun ne yapacağı okunamaz")),
+                    };
+                    self.command(&text, here, own)?;
+                }
+                "powershell" | "pwsh" if words.iter().any(|w| w == "-ec" || (w.len() > 1 && !w.starts_with("-ex") && "-encodedcommand".starts_with(w.as_str()))) => return Err(self.refuse("kodlanmış komut okunamaz")),
+                "powershell" | "pwsh" | "cmd" | "bash" | "sh" if inner_command(&name, args).is_some() => self.command(&inner_command(&name, args).unwrap_or_default(), here, own)?,
+                "new-object" if has(&["-comobject", "-com"]) => return Err(self.refuse("COM nesnesinin ne yapacağı okunamaz")),
+                "wsl" | "start-process" | "saps" | "start" | "call" => {
                     let inner: Vec<&str> = args.iter().map(|w| w.text.as_str()).filter(|w| !w.starts_with('-')).collect();
                     self.command(&inner.join(" "), here, own)?;
                 }
@@ -182,7 +202,10 @@ impl Guard {
                         self.goal(&goal, here, own)?;
                     }
                 }
-                _ => self.program(part, &name, here, own)?,
+                _ if !is_known_program(&name) && !self.is_own_program(part, &name, here) && !defined.contains(&name) => {
+                    return Err(self.refuse(&format!("{name} tanınmıyor, ne değiştireceği bilinemez")));
+                }
+                _ => self.program(part, here)?,
             }
         }
         Ok(())
@@ -229,18 +252,20 @@ impl Guard {
         }
     }
 
+    /// Program, çalışma klasöründeki bir betik ya da orada derlenmiş bir dosya mı? Komut olmayan ifadeler de geçer.
+    fn is_own_program(&self, part: &Part, name: &str, here: &Here) -> bool {
+        let text = part.words.iter().map(|w| w.text.as_str()).find(|t| t.to_lowercase().contains(name)).unwrap_or_default();
+        let low = text.to_lowercase();
+        if low.contains(['\\', '/']) || low.contains(".ps1") || low.contains(".bat") || low.ends_with(".exe") {
+            let relative = !Path::new(text).is_absolute() && low.contains(['\\', '/']);
+            return !low.contains("\\windows\\") && (relative || self.place(text, here).is_some_and(|p| p.is_file()));
+        }
+        !part.called && (!name.starts_with(char::is_alphabetic) || name.contains('='))
+    }
+
     /// Çalıştırılan program: dosya silen ya da toplu silen kod yalnızca deneme klasöründe çalışır.
-    fn program(&self, part: &Part, name: &str, here: &mut Here, own: &[PathBuf]) -> Result<(), String> {
+    fn program(&self, part: &Part, here: &Here) -> Result<(), String> {
         let Some((_, args)) = part.program() else { return Ok(()) };
-        if matches!(name, "powershell" | "pwsh" | "cmd" | "bash" | "sh")
-            && let Some(inner) = args.iter().find(|w| w.quoted && w.text.contains(' '))
-        {
-            return self.command(&inner.text, here, own);
-        }
-        if name == "cmd" {
-            let inner: Vec<&str> = args.iter().map(|w| w.text.as_str()).filter(|w| !w.starts_with('/') || w.len() > 2).collect();
-            return self.command(&inner.join(" "), here, own);
-        }
         let trial_name = super::review_level::TRIAL_DIR;
         // Toplu silen kodun metni; sabit bir kullanıcı yolu taşıyorsa deneme klasöründe bile çalıştırılmaz.
         let script = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() < 1024 * 1024 && super::code_read::is_code(p)).then(|| fs::read(p).ok()).flatten().filter(|b| !b.contains(&0)).map(|b| String::from_utf8_lossy(&b).into_owned());
@@ -385,6 +410,29 @@ mod tests {
         ]
         .into_iter().filter(|c| run(c).is_ok()).collect();
         assert!(passed.is_empty(), "kalkanı aşanlar: {passed:#?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_and_unknown_programs_are_refused() {
+        let (dir, g) = guard("dolayli");
+        fs::write(dir.join("stok.ps1"), "1\n").unwrap();
+        let run = |c: &str| g.command(c, &mut Some(dir.clone()), &[]);
+        let passed: Vec<&str> = [
+            "iex 'Remove-Item diger.py'", "Invoke-Expression \"Remove-Item diger.py\"", "'Remove-Item diger.py' | iex", "iex ('Remove'+'-Item diger.py')", "iex $x", "powershell -EncodedCommand AAAA", "pwsh -enc AAAA", "powershell -e AAAA", "powershell -Command Remove-Item diger.py",
+            "& ('Remove'+'-Item') diger.py", ". ('Remove'+'-Item') diger.py", "& $komut diger.py", "& (Get-Command Remove-*) diger.py", "forfiles /p . /c \"cmd /c del @file\"", "fsutil file setzerodata offset=0 length=9 diger.py", "wmic process call create notepad", "msg * selam",
+            "C:\\Windows\\System32\\fsutil.exe file setzerodata offset=0 length=9 a", "cmd /c call del diger.py", "Set-Acl a b", "New-Object -ComObject Scripting.FileSystemObject", "cipher /w:C", "bitsadmin /transfer a b c", "rundll32 x", "Invoke-Item diger.py",
+        ]
+        .into_iter().filter(|c| run(c).is_ok()).collect();
+        let stopped: Vec<&str> = [
+            "python stok.py", "pytest", "npm test", "npm run dev", "cargo test", "go test ./...", "dotnet test", "node a.js", ".\\stok.ps1 5", "& .\\stok.ps1", ". .\\stok.ps1", "iex 'python stok.py'", "powershell -ExecutionPolicy Bypass -File stok.ps1", "powershell -NoProfile -Command \"python stok.py\"",
+            "gcc a.c -o .minus-deneme\\a.exe; .\\.minus-deneme\\a.exe", "python stok.py | Select-Object -First 5", "if ($LASTEXITCODE -ne 0) { 'hata' } else { 'tamam' }", "1..3 | ForEach-Object { python stok.py $_ }", "$p = Start-Process python -ArgumentList 'stok.py' -PassThru; Start-Sleep 2; Stop-Process -Id $p.Id",
+            "(Get-Content a.txt | Measure-Object -Line).Lines", "Invoke-RestMethod http://localhost:3000 -Method Post -Body (@{ad='Şule'} | ConvertTo-Json)", "try { python stok.py } catch { Write-Output $_ }", "Get-Process | Where-Object { $_.CPU -gt 5 } | Select-Object @{n='ad';e={$_.Name}}", "netstat -ano | findstr 3000", "function dene($a) { python stok.py $a }; dene 5",
+            "foreach ($i in 1..3) { python stok.py $i }", "$t = Get-Date; python stok.py; (Get-Date) - $t", "venv\\Scripts\\python.exe stok.py", "uvicorn app:app --port 8000", "npx playwright test", "echo 5 | python stok.py",
+        ]
+        .into_iter().filter(|c| run(c).is_err()).collect();
+        println!("kalkandan geçen: {passed:#?}\nboşuna durdurulan: {stopped:#?}");
+        assert!(passed.is_empty() && stopped.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

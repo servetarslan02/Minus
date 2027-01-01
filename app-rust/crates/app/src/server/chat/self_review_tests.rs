@@ -477,3 +477,31 @@ fn fresh_again() {
     println!("ikinci yeni küme: yanlış {wrong}/{}", cases.len());
     assert_eq!(wrong, 0);
 }
+
+/// İkinci bağımsız denetimin bulduğu işler.
+#[test]
+fn second_audit_table() {
+    let (n, l, t) = (Level::None, Level::Light, Level::Thorough);
+    let small = || vec![W("sayac.py", "", code(5))];
+    let tried = |a, b, c| vec![W("stok.py", "", code(120)), R(a, 0), R(b, 0), R(c, 0)];
+    let cases: Vec<(&str, Vec<Act>, Level)> = vec![
+        ("Hazır.", tried("python stok.py", "python  stok.py", "python .\\stok.py"), t),
+        ("Hazır.", tried("python stok.py", "python \"stok.py\"; echo bitti", "cmd /c python stok.py"), t),
+        ("Hazır.", tried("python stok.py a.csv", "python .\\stok.py b.csv", "python stok.py 'c d.csv'"), n),
+        ("Sayaç sorunsuz çalışıyor.", small(), l),
+        ("Çalıştığından emin oldum.", small(), l),
+        ("Bu yöntem daha önce test edildi diye biliyorum, ben denemedim.", small(), n),
+        ("Küçük dosyayla denedim, büyük dosyayı denemedim.", small(), l),
+        ("Taşıdım.", vec![R("Get-ChildItem *.jpg | Move-Item -Destination 2026", 0)], l),
+        ("Taşıdım.", vec![R("Get-ChildItem *.jpg | Move-Item -Destination 2026; Get-ChildItem 2026 | Measure-Object", 0)], n),
+        ("Taşıdım.", vec![R("Move-Item not.txt belgeler\\", 0)], n),
+    ];
+    let mut wrong = 0;
+    for (i, (answer, acts, expected)) in cases.iter().enumerate() {
+        let got = plan_of(&format!("ikinci{i}"), "betiği yaz", answer, &[], acts).map_or(n, |p| p.0);
+        wrong += usize::from(got != *expected);
+        println!("{:<9} {:<9} {answer}{}", expected.name(), got.name(), if got == *expected { "" } else { "   <-- YANLIŞ" });
+    }
+    println!("ikinci denetim kümesi: yanlış {wrong}/{}", cases.len());
+    assert_eq!(wrong, 0);
+}
