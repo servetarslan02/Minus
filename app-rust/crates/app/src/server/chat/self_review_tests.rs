@@ -77,14 +77,28 @@ fn single_edit_is_not_repeated_and_later_success_clears_the_error() {
     step(&mut log, "edit_file", args.clone(), OK, Some("bir\nİKİ\nüç\n"));
     let note = log.note("iki'yi büyüt", &[], &[]);
     assert!(note.contains("a.txt: +1 -1 lines") && !note.contains("```diff"), "fark araç sonucunda zaten var: {note}");
-    assert!(!note.contains("bulunamadı") && note.contains("No command was run"), "{note}");
+    assert!(!note.contains("bulunamadı") && note.contains("No command was run") && !note.contains("never run:"), "{note}");
 
     step(&mut log, "edit_file", args.clone(), OK, Some("bir\nİKİ\nÜÇ\n"));
     let note = log.note("x", &[], &[]);
     assert!(note.contains("written 2 times") && note.contains("-iki") && note.contains("+ÜÇ") && !note.contains("-İKİ"), "ara hâl değil, baştan sona fark: {note}");
     step(&mut log, "edit_file", args, OK, Some("bir\niki\nüç\n"));
     assert!(log.note("x", &[], &[]).contains("same content as before you started"));
-    assert_eq!(log.files_changed(), 1);
+    assert_eq!(log.since(0), (4, 1));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn code_that_was_never_run_is_pointed_out() {
+    let dir = folder("kosmadi");
+    let mut log = TurnLog::default();
+    for name in ["a.py", "b.txt"] {
+        step(&mut log, "write_file", json!({ "path": dir.join(name) }), OK, Some("x"));
+    }
+    assert!(log.note("x", &[], &[]).contains("Code never run: a.py\n"));
+    step(&mut log, "powershell", json!({ "command": "python a.py" }), ("tamam", Some(0), false), None);
+    let note = log.note("x", &[], &[]);
+    assert!(note.contains("`python a.py` -> exit code 0: tamam") && !note.contains("never run:") && !note.contains("no result above"), "{note}");
     let _ = fs::remove_dir_all(&dir);
 }
 

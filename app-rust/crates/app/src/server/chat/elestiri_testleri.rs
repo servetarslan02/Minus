@@ -175,3 +175,23 @@ async fn file_checks_come_before_the_review() {
     let note = messages(&chat.requests()[4]).last().unwrap()["content"].as_str().unwrap().to_string();
     assert!(note.contains("a.json: new, 1 lines, written 2 times"), "{note}");
 }
+
+#[tokio::test]
+async fn review_survives_a_compaction_that_starts_with_it() {
+    // Uzun yanıt bağlamı doldurur; sıkıştırma tam denetim isteğinden önce çalışır.
+    let long = format!("UZUN_YANIT {}", "satır ".repeat(5000));
+    let answers = vec![write("c1", "a.txt", "x"), say(&long), say("## Done\nMODEL_ÖZETİ"), say("Kusur yok."), say("Devam.")];
+    let chat = LongChat::with_engine("elestiri_sikistirma", 7, scripted_engine(32_768, answers).await).await;
+    let events = chat.send("SON_İSTEK a.txt yaz").await;
+    let at = |needle: &str| events.find(needle).unwrap_or_else(|| panic!("{needle}: {}", &events[events.len().saturating_sub(3000)..]));
+    assert!(at("\"phase\":\"started\"") < at("\"type\":\"context_compacted\""));
+    let asked = messages(&chat.requests()[3]);
+    assert!(asked.last().unwrap()["content"].as_str().unwrap().starts_with("[SELF-REVIEW]"));
+    assert!(json!(asked).to_string().contains("SON_İSTEK"));
+    assert!(rows(&chat).last().unwrap()["content"].as_str().unwrap().ends_with("Kusur yok."));
+    // Sonraki turda ve yeniden açılışta not yeni istek sanılmaz, konuşma kaybolmaz.
+    chat::invalidate_session_prefix_cache(&chat.sid);
+    chat.send("devam").await;
+    let text = json!(messages(chat.requests().last().unwrap())).to_string();
+    assert!(text.contains("MODEL_ÖZETİ") && text.contains("UZUN_YANIT") && text.contains("Kusur yok."), "{}", &text[..2000.min(text.len())]);
+}
