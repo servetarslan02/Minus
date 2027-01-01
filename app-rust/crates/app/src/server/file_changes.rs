@@ -1,23 +1,17 @@
-//! Aracın dosyalarda yaptığı değişikliği, aracı çalıştırmadan önce ve sonra bakarak bulur.
+//! Aracın dosyalarda yaptığı değişikliği, aracı çalıştırmadan önce ve sonra bakarak bulur. Komutun klasörünü
+//! `tools_fs::with_shell_history` gezer.
 //! Arayüzdeki değişiklik listesi buna dayanır; modele giden metne karışmaz.
 use super::*;
-use minus_tools::file_watch::{folder_changes, folder_state, line_delta, FileChange, FolderState};
-use std::collections::HashSet;
+use minus_tools::file_watch::{line_delta, FileChange};
 use std::time::SystemTime;
 
 const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_FOLDER_FILES: usize = 4000;
-const FOLDER_BUDGET: Duration = Duration::from_millis(150);
 /// Toplu kopyalama yüzlerce satırı listeye doldurmasın.
 const MAX_REPORTED: usize = 200;
-
-/// Gezmesi uzun süren klasörler: her komutta yeniden denenmez.
-static TOO_BIG: std::sync::LazyLock<Mutex<HashSet<PathBuf>>> = std::sync::LazyLock::new(Default::default);
 
 pub(super) enum Watch {
     Off,
     File { path: PathBuf, before: Option<Content> },
-    Folder { root: PathBuf, before: FolderState },
 }
 
 #[derive(PartialEq)]
@@ -43,7 +37,6 @@ impl Watch {
                     _ => Watch::Off,
                 }
             }
-            "powershell" => resolve_command_cwd(state, sid, args).ok().and_then(scan).map_or(Watch::Off, |(root, before)| Watch::Folder { root, before }),
             _ => Watch::Off,
         }
     }
@@ -52,26 +45,24 @@ impl Watch {
         match self {
             Watch::Off => Vec::new(),
             Watch::File { path, before } => file_change(&path, before).into_iter().collect(),
-            Watch::Folder { root, before } => match scan(root) {
-                Some((_, after)) => folder_changes(&before, &after).into_iter().take(MAX_REPORTED).map(shell_change).collect(),
-                None => Vec::new(),
-            },
         }
     }
 }
 
-fn scan(root: PathBuf) -> Option<(PathBuf, FolderState)> {
-    let mut too_big = TOO_BIG.lock().unwrap_or_else(|e| e.into_inner());
-    if too_big.contains(&root) {
-        return None;
-    }
-    match folder_state(&root, MAX_FOLDER_FILES, FOLDER_BUDGET) {
-        Some(files) => Some((root, files)),
-        None => {
-            too_big.insert(root);
-            None
-        }
-    }
+/// Kabuk komutunun yaptığı değişiklikler. Yollar gezilen gerçek klasörden komutun verildiği klasöre çevrilir.
+pub(super) fn shell_changes(changes: Vec<FileChange>, root: &Path, cwd: &Path) -> Vec<Value> {
+    let own = |p: PathBuf| p.strip_prefix(root).map(|rest| cwd.join(rest)).unwrap_or(p);
+    changes
+        .into_iter()
+        .take(MAX_REPORTED)
+        .map(|change| match change {
+            FileChange::Created(p) => FileChange::Created(own(p)),
+            FileChange::Modified(p) => FileChange::Modified(own(p)),
+            FileChange::Deleted(p) => FileChange::Deleted(own(p)),
+            FileChange::Renamed { from, to } => FileChange::Renamed { from: own(from), to: own(to) },
+        })
+        .map(shell_change)
+        .collect()
 }
 
 fn file_change(path: &Path, before: Option<Content>) -> Option<Value> {

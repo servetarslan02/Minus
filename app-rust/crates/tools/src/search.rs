@@ -5,10 +5,12 @@ use globset::{GlobBuilder, GlobMatcher};
 use grep_matcher::{LineTerminator, Matcher};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
+use crate::file_watch::{folder_state, FolderState, SKIP_DIRS as FOLDER_STATE_SKIPS};
 use ignore::{WalkBuilder, WalkState};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 pub type PathFilter = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
@@ -30,6 +32,8 @@ const MAX_LOADED_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_SEARCHED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_LINE_CHARS: usize = 300;
 const SEARCH_DEADLINE: Duration = Duration::from_secs(15);
+/// Değişiklik listesi tek başına gezilirken komutu en çok bu kadar bekletir.
+pub(crate) const FOLDER_STATE_BUDGET: Duration = Duration::from_millis(150);
 
 fn is_dotless_i(c: char) -> bool {
     matches!(c, 'i' | 'ı' | 'I' | 'İ')
@@ -488,6 +492,108 @@ pub fn text_files(root: &Path, max_files: usize, deadline: Instant, blocked: Pat
         })
     });
     (!stopped.load(Ordering::Relaxed)).then(|| found.into_inner().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Bir gezmenin iki kullanıcıya verdiği listeler; sınırını aşanınki `None` olur.
+#[derive(Default)]
+pub struct Listing {
+    /// `text_files` ile aynı: geri alma bunu kullanır.
+    pub text: Option<Vec<(PathBuf, u64, SystemTime)>>,
+    /// `folder_state` ile aynı: değişiklik listesi bunu kullanır.
+    pub all: Option<FolderState>,
+}
+
+/// `text_files` ile `folder_state` sonuçlarını klasörü bir kez gezerek verir. İkisinin yok sayma kuralları yalnız üst
+/// klasörden gelen kurallarda ve git deposu olmayan yerdeki `.gitignore` dosyasında ayrılır; orada ayrı ayrı gezilir.
+pub fn list_once(root: &Path, max_text: usize, max_all: usize, patience: Duration, blocked: PathFilter) -> Listing {
+    let deadline = Instant::now() + patience;
+    let apart = |text| Listing { text, all: folder_state(root, max_all, FOLDER_STATE_BUDGET) };
+    let inherited = root.ancestors().skip(1).any(|d| [".gitignore", ".ignore", ".git/info/exclude"].iter().any(|f| d.join(f).exists()));
+    if inherited {
+        return apart(text_files(root, max_text, deadline, blocked));
+    }
+    let in_git = root.ancestors().any(|d| d.join(".git").exists());
+    let skipped_for_text = |name: &str| SKIP_DIRS.contains(&name) || (name.starts_with('.') && name != ".github");
+    let (text_over, all_over) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (stopped, failed, own_rules) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+    let (text, all) = (Mutex::new(Vec::new()), Mutex::new(FolderState::new()));
+    // Klasörün hangi listeye girdiği. Klasör süzgeçten içindekilerden önce geçer.
+    let folders: Arc<RwLock<HashMap<PathBuf, (bool, bool)>>> = Arc::new(RwLock::new(HashMap::from([(root.to_path_buf(), (true, true))])));
+    let flags_of = |folders: &RwLock<HashMap<PathBuf, (bool, bool)>>, path: &Path| {
+        path.parent().and_then(|p| folders.read().unwrap_or_else(|e| e.into_inner()).get(p).copied()).unwrap_or((false, false))
+    };
+    let mut wb = walker(root, true, blocked.clone());
+    let (no_text, no_all, filter_blocked, seen) = (text_over.clone(), all_over.clone(), blocked.clone(), folders.clone());
+    wb.filter_entry(move |e| {
+        if e.depth() == 0 || !e.file_type().is_some_and(|t| t.is_dir()) {
+            return true;
+        }
+        let name = e.file_name().to_string_lossy();
+        let (text_dir, all_dir) = flags_of(&seen, e.path());
+        let for_text = text_dir && !no_text.load(Ordering::Relaxed) && !skipped_for_text(&name) && !filter_blocked(e.path());
+        let for_all = all_dir && !no_all.load(Ordering::Relaxed) && !FOLDER_STATE_SKIPS.contains(&name.as_ref()) && !is_hidden(e);
+        if for_text || for_all {
+            seen.write().unwrap_or_else(|e| e.into_inner()).insert(e.path().to_path_buf(), (for_text, for_all));
+        }
+        for_text || for_all
+    });
+    wb.build_parallel().run(|| {
+        let (text, all, text_over, all_over, stopped, failed, own_rules, blocked, folders) = (&text, &all, &text_over, &all_over, &stopped, &failed, &own_rules, &blocked, &folders);
+        Box::new(move |entry| {
+            if Instant::now() >= deadline {
+                stopped.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry else {
+                failed.store(true, Ordering::Relaxed);
+                return WalkState::Continue;
+            };
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                return WalkState::Continue;
+            }
+            let (path, name) = (entry.path(), entry.file_name().to_string_lossy());
+            if !in_git && name == ".gitignore" {
+                own_rules.store(true, Ordering::Relaxed);
+            }
+            let (text_dir, all_dir) = flags_of(folders, path);
+            let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            let for_text = text_dir && (ext == "lock" || !SKIP_EXTS.contains(&ext.as_str())) && !blocked(path);
+            let for_all = all_dir && !is_hidden(&entry);
+            if (for_text || for_all) && let Ok(meta) = entry.metadata() {
+                let (size, modified) = (meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+                if for_text && !text_over.load(Ordering::Relaxed) {
+                    let mut list = text.lock().unwrap_or_else(|e| e.into_inner());
+                    if list.len() >= max_text { text_over.store(true, Ordering::Relaxed) } else { list.push((path.to_path_buf(), size, modified)) }
+                }
+                if for_all && !all_over.load(Ordering::Relaxed) {
+                    let mut list = all.lock().unwrap_or_else(|e| e.into_inner());
+                    if list.len() >= max_all { all_over.store(true, Ordering::Relaxed) } else { drop(list.insert(path.to_path_buf(), (size, modified))) }
+                }
+            }
+            if text_over.load(Ordering::Relaxed) && all_over.load(Ordering::Relaxed) { WalkState::Quit } else { WalkState::Continue }
+        })
+    });
+    let on = |flag: &AtomicBool| flag.load(Ordering::Relaxed);
+    let text = (!on(&stopped) && !on(&text_over)).then(|| text.into_inner().unwrap_or_else(|e| e.into_inner()));
+    if on(&own_rules) {
+        return apart(text);
+    }
+    Listing { text, all: (!on(&stopped) && !on(&failed) && !on(&all_over)).then(|| all.into_inner().unwrap_or_else(|e| e.into_inner())) }
+}
+
+/// `ignore` kutusunun gizli dosya ölçüsü: noktayla başlayan ad ya da Windows'un gizli işareti. Bilgi, gezmenin
+/// getirdiğinden okunur; her dosya için diske gitmek gezmeyi kat kat yavaşlatır.
+fn is_hidden(entry: &ignore::DirEntry) -> bool {
+    if entry.file_name().to_string_lossy().starts_with('.') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        entry.metadata().is_ok_and(|m| m.file_attributes() & 2 != 0)
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 /// Ada/glob'a göre dosya ve klasör bulur; en son değişen önce gelir.
