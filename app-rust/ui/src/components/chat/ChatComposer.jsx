@@ -80,10 +80,10 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                         className="h-11 w-11 object-cover rounded-lg border border-[var(--border)]"
                       />
                       <div className="text-left">
-                        <div className="text-[11.5px] font-medium text-[var(--text-primary)]">
+                        <div className="text-[12px] font-medium text-[var(--text-primary)]">
                           Ekli görsel
                         </div>
-                        <div className="text-[10px] text-[var(--text-muted)]">
+                        <div className="text-[12px] text-[var(--text-muted)]">
                           Mesajla birlikte gönderilecek
                         </div>
                       </div>
@@ -118,7 +118,7 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                         <span className="font-mono font-medium text-[var(--accent-text)] truncate max-w-[220px]" title={docLabel}>
                           📎 {docLabel}
                         </span>
-                        <span className="text-[10px] text-[var(--text-muted)] font-mono">
+                        <span className="text-[12px] text-[var(--text-muted)] font-mono">
                           {doc.chars} krk
                         </span>
                         <button
@@ -432,7 +432,7 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                         data-testid="composer-model-popover"
                         className="glass-panel absolute bottom-full mb-2 left-0 w-[348px] max-w-full @2xl:max-w-none max-h-[420px] overflow-y-auto rounded-[14px] p-1.5 z-50"
                       >
-                        <div className="px-2.5 py-1.5 text-[10.5px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                        <div className="px-2.5 py-1.5 text-[12px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
                           HuggingFace Hub LLM Modelleri
                         </div>
                         <div className="space-y-0.5">
@@ -463,7 +463,7 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
                                       <div className="text-[12.5px] font-medium text-[var(--text-primary)] truncate">
                                         {m.name}
                                       </div>
-                                      <div className="text-[11px] font-mono text-[var(--text-muted)] truncate mt-0.5">
+                                      <div className="text-[12px] font-mono text-[var(--text-muted)] truncate mt-0.5">
                                         {m.quant} · {m.size_gb} GB · parça {m.shards}
                                       </div>
                                     </div>
@@ -630,7 +630,7 @@ export default function ChatComposer({ ctx, padClassName = "" }) {
             </div>
 
             {tokenMeta && (
-              <div className="text-center text-[10.5px] text-[var(--text-muted)] mt-1.5">
+              <div className="text-center text-[12px] text-[var(--text-muted)] mt-1.5">
                 {tokenMeta}
               </div>
             )}

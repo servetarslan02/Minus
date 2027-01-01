@@ -1,6 +1,6 @@
 import React from "react";
 import { ArrowUpRight } from "lucide-react";
-import { MinusLogo, StatusDot } from "../ui.jsx";
+import { MinusLogo, Mark } from "../ui.jsx";
 import { QUICK_PROMPTS } from "./ChatWidgets.jsx";
 
 export default function ChatWelcome({ ctx }) {
@@ -15,8 +15,8 @@ export default function ChatWelcome({ ctx }) {
           <div className="flex items-center gap-2 text-[12px] text-[var(--text-muted)]">
             <span>{greeting}</span>
             <span className="opacity-40">·</span>
-            <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
-              <StatusDot state={modelUp ? "on" : "off"} className="w-1.5 h-1.5" />
+            <span className="inline-flex items-center gap-1.5 font-mono text-[12px] text-[var(--text-secondary)]">
+              <Mark state={modelUp ? "on" : "off"}/>
               <span className="truncate max-w-[220px]">{activeModel}</span>
               {activeEngineLabel ? (
                 <span className="text-[var(--text-muted)]">({activeEngineLabel})</span>
@@ -59,7 +59,7 @@ export default function ChatWelcome({ ctx }) {
         })}
       </div>
 
-      <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-[var(--text-muted)]">
+      <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[var(--text-muted)]">
         <span><code className="font-mono text-[var(--text-secondary)]">@dosya</code> ile bağlam ekle</span>
         <span><code className="font-mono text-[var(--text-secondary)]">/komut</code> ile hızlı işlem</span>
         <span><code className="font-mono text-[var(--text-secondary)]">Ctrl+K</code> Stüdyo</span>

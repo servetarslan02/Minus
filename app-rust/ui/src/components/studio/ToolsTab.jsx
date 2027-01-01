@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { api } from "../../api.js";
-import { Button } from "../ui.jsx";
-import { Empty, Field, ListItem, Mark, Output, Page, Split } from "../settings/kit.jsx";
+import { Button, Mark } from "../ui.jsx";
+import { Empty, Field, ListItem, Output, Page, Split } from "../settings/kit.jsx";
 import V4AutomationTab from "../v4/V4AutomationTab.jsx";
 import { SearchInput } from "./StudioPrimitives.jsx";
 import ToolsMcpSubTab from "./ToolsMcpSubTab.jsx";

@@ -62,7 +62,7 @@ export default function LiveErrorBanner({ onSendErrorToAgent }) {
           <div className="w-7 h-7 rounded-xl bg-[var(--danger-soft)] border border-[var(--danger-border)] flex items-center justify-center text-[var(--danger-text)] shrink-0">
             <AlertOctagon className="w-3.5 h-3.5" />
           </div>
-          <div className="min-w-0 text-[11.5px] leading-snug">
+          <div className="min-w-0 text-[12px] leading-snug">
             <span className="font-semibold text-[var(--danger-text)]">{liveErr.source}</span>
             <span className="mx-1.5 text-[var(--text-muted)]">·</span>
             <span className="text-[var(--text-secondary)] truncate font-mono">{liveErr.title}</span>
@@ -73,7 +73,7 @@ export default function LiveErrorBanner({ onSendErrorToAgent }) {
             type="button"
             onClick={sendToAgent}
             data-testid="send-error-to-agent-btn"
-            className="h-8 px-3 rounded-xl bg-[var(--danger-soft)] hover:brightness-110 border border-[var(--danger-border)] text-[11px] font-semibold text-[var(--danger-text)] inline-flex items-center gap-1.5 cursor-pointer transition"
+            className="h-8 px-3 rounded-xl bg-[var(--danger-soft)] hover:brightness-110 border border-[var(--danger-border)] text-[12px] font-semibold text-[var(--danger-text)] inline-flex items-center gap-1.5 cursor-pointer transition"
           >
             <Send className="w-3 h-3" />
             <span>Ajana Gönder</span>

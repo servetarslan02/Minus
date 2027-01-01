@@ -142,11 +142,11 @@ export default function KaggleJobsWidget({ toast }) {
             className="flex items-center gap-1.5 min-w-0 flex-1 text-left px-1.5 py-1 rounded-lg hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
           >
             <Cpu className={`w-3.5 h-3.5 shrink-0 ${readyCount > 0 ? "text-[var(--success-text)]" : "text-[var(--accent-text)]"}`} />
-            <span className="text-[11.5px] font-medium text-[var(--text-primary)] truncate">
+            <span className="text-[12px] font-medium text-[var(--text-primary)] truncate">
               {readyCount > 0 ? "Kaggle GPU" : `Kaggle GPU · ${jobs.length} iş`}
             </span>
             {readyCount > 0 && (
-              <span className="shrink-0 whitespace-nowrap leading-none text-[10px] font-medium px-1.5 py-1 rounded-full bg-[var(--success-soft)] text-[var(--success-text)]">
+              <span className="shrink-0 whitespace-nowrap leading-none text-[12px] font-medium px-1.5 py-1 rounded-full bg-[var(--success-soft)] text-[var(--success-text)]">
                 {jobs.length > readyCount ? `${readyCount}/${jobs.length} hazır` : `${readyCount} hazır`}
               </span>
             )}
@@ -204,17 +204,17 @@ export default function KaggleJobsWidget({ toast }) {
               return (
                 <div
                   key={j.kind}
-                  className="flex items-center justify-between gap-1 px-2 py-1 rounded-lg bg-[var(--bg-surface)]/70 border border-[var(--border-subtle)] hover:border-[var(--border)] hover:bg-[var(--bg-elevated)]/80 transition-colors text-[11px]"
+                  className="flex items-center justify-between gap-1 px-2 py-1 rounded-lg bg-[var(--bg-surface)]/70 border border-[var(--border-subtle)] hover:border-[var(--border)] hover:bg-[var(--bg-elevated)]/80 transition-colors text-[12px]"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="font-medium text-[var(--text-primary)] truncate">
                       {KIND_LABELS[j.kind] || j.kind}
                     </div>
-                    <div className="text-[9.5px] text-[var(--text-muted)] truncate">
+                    <div className="text-[12px] text-[var(--text-muted)] truncate">
                       {j.kimlik}
                     </div>
                   </div>
-                  <span className={`text-[9px] font-mono px-1.5 py-0.5 rounded border shrink-0 ${stClass}`}>
+                  <span className={`text-[12px] font-mono px-1.5 py-0.5 rounded border shrink-0 ${stClass}`}>
                     {j.status}
                   </span>
                   <button
@@ -242,7 +242,7 @@ export default function KaggleJobsWidget({ toast }) {
                     disabled={busy || clearing}
                     className={`p-1 rounded-md transition cursor-pointer shrink-0 ${
                       confirmKind === j.kind
-                        ? "bg-[var(--danger-soft)] text-[var(--danger-text)] px-1.5 text-[9.5px] font-semibold"
+                        ? "bg-[var(--danger-soft)] text-[var(--danger-text)] px-1.5 text-[12px] font-semibold"
                         : "text-[var(--text-muted)] hover:text-[var(--danger-text)] hover:bg-[var(--bg-hover)]"
                     }`}
                     title={confirmKind === j.kind ? "Kaldırmak için tekrar tıkla" : "Listeden kaldır"}

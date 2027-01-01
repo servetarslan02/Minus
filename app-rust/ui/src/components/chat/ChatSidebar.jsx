@@ -17,7 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../../api.js";
-import { MinusLogo, StatusDot } from "../ui.jsx";
+import { MinusLogo, Mark } from "../ui.jsx";
 import { SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 import { SIDEBAR_PX } from "../../utils/floatingDockLayout.js";
 import KaggleJobsWidget from "./KaggleJobsWidget.jsx";
@@ -309,7 +309,7 @@ export default function ChatSidebar({ ctx }) {
               />
             ) : rel.short ? (
               <span
-                className="text-[11.5px] font-mono tabular text-[var(--text-muted)] shrink-0 group-hover:hidden"
+                className="text-[12px] font-mono tabular text-[var(--text-muted)] shrink-0 group-hover:hidden"
                 title={`Son çalışma: ${rel.full}`}
               >
                 {rel.short}
@@ -493,7 +493,7 @@ export default function ChatSidebar({ ctx }) {
                     <button
                       type="button"
                       onClick={() => setSbFilter("all")}
-                      className="text-[10.5px] text-[var(--accent-text)] hover:underline cursor-pointer"
+                      className="text-[12px] text-[var(--accent-text)] hover:underline cursor-pointer"
                     >
                       Tümü
                     </button>
@@ -647,7 +647,7 @@ export default function ChatSidebar({ ctx }) {
                                 <span>{opt.label}</span>
                               </span>
                               <span
-                                className={`relative z-10 text-[10.5px] font-mono tabular px-1.5 py-0.5 rounded-md transition-colors ${
+                                className={`relative z-10 text-[12px] font-mono tabular px-1.5 py-0.5 rounded-md transition-colors ${
                                   isActive
                                     ? isLight
                                       ? "bg-black/[0.07] text-[var(--text-primary)]"
@@ -722,13 +722,12 @@ export default function ChatSidebar({ ctx }) {
               <span>Ayarlar</span>
             </span>
             <span
-              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] text-[var(--text-muted)] group-hover:text-[var(--text-secondary)] transition-colors truncate ${
+              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[12px] text-[var(--text-muted)] group-hover:text-[var(--text-secondary)] transition-colors truncate ${
                 isLight ? "bg-black/[0.035] group-hover:bg-black/[0.055]" : "bg-white/[0.04] group-hover:bg-white/[0.07]"
               }`}
             >
-              <StatusDot
-                state={modelReady ? "on" : "warn"}
-                className="w-1.5 h-1.5 shrink-0"
+              <Mark
+                state={modelReady ? "on" : "wait"}
               />
               <span className="truncate">{activeEngineLabel || (modelReady ? "Hazır" : "Bekliyor")}</span>
             </span>
@@ -761,7 +760,7 @@ export default function ChatSidebar({ ctx }) {
                 <div className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
                   {delPop.title}
                 </div>
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                <div className="text-[12px] text-[var(--text-muted)] mt-0.5">
                   Bu görüşme silinsin mi?
                 </div>
 
@@ -805,10 +804,10 @@ export default function ChatSidebar({ ctx }) {
                         {delPop.deleteFiles && <Check className="w-3 h-3 stroke-[3]" />}
                       </span>
                       <span className="min-w-0">
-                        <span className="block text-[11px] font-medium text-[var(--text-primary)] leading-tight">
+                        <span className="block text-[12px] font-medium text-[var(--text-primary)] leading-tight">
                           Dosyaları da sil
                         </span>
-                        <span className="block text-[10px] text-[var(--text-muted)] leading-tight mt-0.5 truncate">
+                        <span className="block text-[12px] text-[var(--text-muted)] leading-tight mt-0.5 truncate">
                           {sub}
                         </span>
                       </span>
@@ -823,7 +822,7 @@ export default function ChatSidebar({ ctx }) {
                       e.stopPropagation();
                       closeDelPop();
                     }}
-                    className="h-7 rounded-xl text-[11.5px] font-medium bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                    className="h-7 rounded-xl text-[12px] font-medium bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
                   >
                     İptal
                   </button>
@@ -837,7 +836,7 @@ export default function ChatSidebar({ ctx }) {
                       closeDelPop();
                       deleteSession(targetId, withFiles);
                     }}
-                    className="h-7 rounded-xl text-[11.5px] font-semibold bg-[var(--danger)] text-white hover:brightness-110 transition cursor-pointer"
+                    className="h-7 rounded-xl text-[12px] font-semibold bg-[var(--danger)] text-white hover:brightness-110 transition cursor-pointer"
                   >
                     {delPop.deleteFiles ? "Hepsini Sil" : "Sil"}
                   </button>

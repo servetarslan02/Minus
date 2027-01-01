@@ -2,9 +2,9 @@ import { confirmAction } from "../../utils/confirmDialog.js";
 import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import { Eye, EyeOff } from "lucide-react";
 import { api } from "../../api.js";
-import { Button } from "../ui.jsx";
+import { Button, Mark } from "../ui.jsx";
 import { PanelButton } from "../SidePanel.jsx";
-import { CopyButton, Empty, Facts, Group, ListItem, Mark, Notice, Output, Page, Row, Switch } from "../settings/kit.jsx";
+import { CopyButton, Empty, Facts, Group, ListItem, Notice, Output, Page, Row, Switch } from "../settings/kit.jsx";
 import V4ProxyGatewayRow from "./V4ProxyGatewayRow.jsx";
 
 const INSTALL = "winget install Cloudflare.cloudflared";

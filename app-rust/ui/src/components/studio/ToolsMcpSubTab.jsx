@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { RotateCw, Trash2 } from "lucide-react";
 import { api } from "../../api.js";
-import { Button } from "../ui.jsx";
+import { Button, Mark } from "../ui.jsx";
 import { PanelButton } from "../SidePanel.jsx";
-import { Choices, Empty, Field, Group, Mark, Switch } from "../settings/kit.jsx";
+import { Choices, Empty, Field, Group, Switch } from "../settings/kit.jsx";
 import { BulkBar, Checkbox } from "./StudioPrimitives.jsx";
 
 export default function ToolsMcpSubTab({

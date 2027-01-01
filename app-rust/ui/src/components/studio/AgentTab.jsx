@@ -1,6 +1,6 @@
 import React, { useEffect, useEffectEvent, useMemo, useState } from "react";
-import { Button } from "../ui.jsx";
-import { Choices, Editor, Mark, Notice, Page } from "../settings/kit.jsx";
+import { Button, Mark } from "../ui.jsx";
+import { Choices, Editor, Notice, Page } from "../settings/kit.jsx";
 import V4AutomationTab from "../v4/V4AutomationTab.jsx";
 
 const RULES_LIMIT = 8000;

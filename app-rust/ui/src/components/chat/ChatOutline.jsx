@@ -365,7 +365,7 @@ export default function ChatOutline({ messages = [], scrollRef, hidden = false }
                 {hoveredTurn.assistantPreview}
               </div>
             )}
-            <div className="mt-2.5 flex items-center justify-between text-[11.5px] tabular-nums text-[var(--text-muted)]">
+            <div className="mt-2.5 flex items-center justify-between text-[12px] tabular-nums text-[var(--text-muted)]">
               <span>
                 {hoveredTurn.turnNumber}/{turns.length}
               </span>

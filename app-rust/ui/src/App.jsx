@@ -21,7 +21,7 @@ class UiErrorBoundary extends React.Component {
               this.props.onRecover?.();
               this.setState({ hasError: false, message: "" });
             }}
-            className="mt-2.5 h-8 rounded-xl border border-[var(--border)] bg-[var(--bg-hover)] px-3 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-active)] transition cursor-pointer"
+            className="mt-2.5 h-8 rounded-xl border border-[var(--border)] bg-[var(--bg-hover)] px-3 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-active)] transition cursor-pointer"
           >
             Kapat ve Yeniden Dene
           </button>

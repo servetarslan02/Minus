@@ -2,11 +2,6 @@ import React, { useEffect, useRef, useState } from "react";
 import { Check, Copy, RotateCcw } from "lucide-react";
 import { ToggleGroup } from "radix-ui";
 
-/** Minus çubuğu: yeşil çalışıyor, sarı bekliyor ya da kaydedilmedi, kırmızı sorunlu, gri kapalı. */
-export function Mark({ state = "off", label, className = "" }) {
-  return <span className={`set-mark ${className}`} data-state={state} role={label ? "img" : undefined} aria-label={label} title={label} aria-hidden={label ? undefined : true} />;
-}
-
 export function Page({ title, desc, actions, wide = false, children }) {
   return (
     <div className="set-page" data-wide={wide || undefined}>

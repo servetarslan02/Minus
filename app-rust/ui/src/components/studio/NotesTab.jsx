@@ -2,9 +2,9 @@ import { confirmAction } from "../../utils/confirmDialog.js";
 import React, { useEffect, useMemo, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { foldTr } from "../../utils/chatHelpers.js";
-import { Button } from "../ui.jsx";
+import { Button, Mark } from "../ui.jsx";
 import { PanelButton } from "../SidePanel.jsx";
-import { Choices, CopyButton, Editor, Empty, Group, ListItem, Mark, Page, Split } from "../settings/kit.jsx";
+import { Choices, CopyButton, Editor, Empty, Group, ListItem, Page, Split } from "../settings/kit.jsx";
 import { Checkbox, SearchInput } from "./StudioPrimitives.jsx";
 
 export default function NotesTab({

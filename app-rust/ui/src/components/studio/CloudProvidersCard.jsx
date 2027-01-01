@@ -1,8 +1,8 @@
 import { confirmAction } from "../../utils/confirmDialog.js";
 import React, { useCallback, useEffect, useState } from "react";
 import { api } from "../../api.js";
-import { Button } from "../ui.jsx";
-import { Field, Group, Mark, Notice, Page } from "../settings/kit.jsx";
+import { Button, Mark } from "../ui.jsx";
+import { Field, Group, Notice, Page } from "../settings/kit.jsx";
 
 function isSafeHttpUrl(raw) {
   try {

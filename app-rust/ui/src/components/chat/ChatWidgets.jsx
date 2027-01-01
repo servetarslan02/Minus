@@ -43,7 +43,7 @@ export function EffortToggle({ value, onChange, streaming = false }) {
                   ? "rgba(86, 180, 233, 0.34)"
                   : undefined,
         }}
-        className={`h-8 px-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg-canvas)]/75 hover:bg-[var(--bg-hover)] flex items-center gap-2 text-[11.5px] font-semibold transition cursor-pointer ${
+        className={`h-8 px-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg-canvas)]/75 hover:bg-[var(--bg-hover)] flex items-center gap-2 text-[12px] font-semibold transition cursor-pointer ${
           current.isMax ? "ultrathink-pill border-[#9b8afb]/45" : ""
         }`}
         title={
@@ -107,12 +107,12 @@ export function EffortToggle({ value, onChange, streaming = false }) {
                   className="w-3.5 h-3.5"
                   style={{ color: current.color }}
                 />
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                <span className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                   Düşünme Eforu
                 </span>
               </div>
               <span
-                className={`text-[11px] font-mono font-bold ${current.isMax ? "ultrathink-text" : ""}`}
+                className={`text-[12px] font-mono font-bold ${current.isMax ? "ultrathink-text" : ""}`}
                 style={!current.isMax ? { color: current.color } : undefined}
               >
                 {current.label}
@@ -128,7 +128,7 @@ export function EffortToggle({ value, onChange, streaming = false }) {
                     key={opt.id}
                     type="button"
                     onClick={() => onChange(opt.id)}
-                    className={`relative h-8 rounded-lg text-[11px] font-semibold transition cursor-pointer z-10 flex items-center justify-center ${
+                    className={`relative h-8 rounded-lg text-[12px] font-semibold transition cursor-pointer z-10 flex items-center justify-center ${
                       active
                         ? "text-[var(--text-primary)]"
                         : "text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
@@ -218,7 +218,7 @@ export function CopyBtn({ text }) {
     <button
       type="button"
       onClick={handleCopy}
-      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
+      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[12px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition cursor-pointer"
     >
       {ok ? (
         <Check className="w-3.5 h-3.5 text-[var(--success-text)]" />

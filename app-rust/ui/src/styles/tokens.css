@@ -9,6 +9,10 @@
   --bg-elevated: #1a1c22;
   --bg-code: #101216;
   --bg-glass: rgba(17, 18, 21, 0.96);
+  --bg-control: #181a20;
+  --bg-control-hover: #20232b;
+  --bg-field: #0f1117;
+  --bg-popover: #1a1c22;
   --bg-hover: rgba(255, 255, 255, 0.055);
   --bg-active: rgba(255, 255, 255, 0.09);
 
@@ -18,17 +22,23 @@
 
   --text-primary: #eceef2;
   --text-secondary: #9aa0ac;
-  --text-muted: #6c727f;
+  --text-muted: #7f8592;
 
   /* Antigravity clean cobalt blue */
   --accent: #3b76f6;
-  --accent-hover: #2f65db;
+  /* Beyaz yazı taşıyan dolgu: karşıtlık 5:1 */
+  --accent-fill: #2f67e6;
+  --accent-hover: #2859cc;
   --accent-text: #7da6ff;
   --accent-soft: rgba(59, 118, 246, 0.14);
   --accent-border: rgba(59, 118, 246, 0.34);
   --accent-fg: #ffffff;
 
   /* Harmonized semantic status colors on Obsidian Graphite */
+  /* Canlı ve çalışan her şey: Minus çubuğu */
+  --live: #34d399;
+  --live-text: #6ee7b7;
+
   --success: #34d399;
   --success-text: #6ee7b7;
   --success-soft: rgba(52, 211, 153, 0.13);
@@ -69,6 +79,10 @@
   --bg-elevated: #f2f1ec;
   --bg-code: #f3f2ed;
   --bg-glass: rgba(248, 248, 245, 0.86);
+  --bg-control: #ffffff;
+  --bg-control-hover: #f5f5f2;
+  --bg-field: #ffffff;
+  --bg-popover: #ffffff;
   --bg-hover: rgba(24, 24, 27, 0.055);
   --bg-active: rgba(24, 24, 27, 0.09);
 
@@ -81,11 +95,15 @@
   --text-muted: #63636e;
 
   --accent: #3b5bdb;
+  --accent-fill: #3b5bdb;
   --accent-hover: #2f4cc4;
   --accent-text: #3451c7;
   --accent-soft: rgba(59, 91, 219, 0.10);
   --accent-border: rgba(59, 91, 219, 0.28);
   --accent-fg: #ffffff;
+
+  --live: #0d9468;
+  --live-text: #0a7552;
 
   --success: #0d9468;
   --success-text: #0a7552;
@@ -136,39 +154,10 @@ body,
   background-color: var(--bg-sidebar);
   background-image: none;
 }
-[data-theme="light"] .app-glass-bg {
-  background-color: var(--bg-sidebar);
-  background-image: none;
-}
-
-/* Hafif, sıfır GPU blur/gölge maliyetli Antigravity kart yüzeyi */
-.surface-card {
-  background: #14161b;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  transition: border-color 120ms ease, background-color 120ms ease;
-}
-.surface-card:hover {
-  border-color: rgba(255, 255, 255, 0.14);
-  background: #191b22;
-}
-[data-theme="light"] .surface-card {
-  background: #ffffff;
-  border: 1px solid rgba(24, 24, 27, 0.11);
-}
-[data-theme="light"] .surface-card:hover {
-  border-color: rgba(24, 24, 27, 0.20);
-  background: #fafaf8;
-}
-
 .glass-sidebar {
   background: var(--bg-sidebar);
   box-shadow: none;
 }
-[data-theme="light"] .glass-sidebar {
-  background: var(--bg-sidebar);
-  box-shadow: none;
-}
-
 .glass-header {
   position: relative;
   isolation: isolate;
@@ -182,25 +171,9 @@ body,
   background: var(--bg-sidebar);
   box-shadow: none;
 }
-[data-theme="light"] .glass-header::before {
-  background: var(--bg-sidebar);
-  box-shadow: none;
-}
-
-.glass-modal {
-  background: #101216;
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
-}
-[data-theme="light"] .glass-modal {
-  background: #f8f8f6;
-  border: 1px solid rgba(24, 24, 27, 0.12);
-  box-shadow: 0 18px 44px rgba(24, 24, 27, 0.16);
-}
-
 .composer-dock {
-  background: #141519;
-  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.03), 0 8px 26px -8px rgba(0, 0, 0, 0.5);
   transition: border-color 140ms ease, box-shadow 140ms ease;
 }

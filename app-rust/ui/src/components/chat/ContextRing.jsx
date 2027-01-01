@@ -129,7 +129,7 @@ export default function ContextRing({
           })}
         </div>
         <span
-          className="text-[11px] font-mono font-semibold tabular leading-none"
+          className="text-[12px] font-mono font-semibold tabular leading-none"
           style={{ color: statusColor }}
         >
           %{pct}
@@ -149,10 +149,10 @@ export default function ContextRing({
           >
             <div className="flex items-center justify-between gap-2">
               <div>
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                <div className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                   Context
                 </div>
-                <div className="text-[11px] font-mono tabular text-[var(--text-muted)] mt-0.5">
+                <div className="text-[12px] font-mono tabular text-[var(--text-muted)] mt-0.5">
                   {totalUsed.toLocaleString()} / {fmtCtx(activeLimit)} token
                 </div>
               </div>
@@ -190,7 +190,7 @@ export default function ContextRing({
                 return (
                   <div
                     key={c.id}
-                    className={`flex items-center justify-between gap-2 text-[11.5px] ${
+                    className={`flex items-center justify-between gap-2 text-[12px] ${
                       empty ? "opacity-45" : ""
                     }`}
                   >
@@ -205,7 +205,7 @@ export default function ContextRing({
                       <span className="text-[var(--text-primary)] font-medium">
                         {c.tokens > 0 ? fmtCtx(c.tokens) : "0"}
                       </span>
-                      <span className="text-[10px] text-[var(--text-muted)] w-10 text-right">
+                      <span className="text-[12px] text-[var(--text-muted)] w-10 text-right">
                         %{catPct}
                       </span>
                     </div>
@@ -213,14 +213,14 @@ export default function ContextRing({
                 );
               })}
 
-              <div className="flex items-center justify-between gap-2 text-[11.5px] pt-1.5 border-t border-[var(--border-subtle)]">
+              <div className="flex items-center justify-between gap-2 text-[12px] pt-1.5 border-t border-[var(--border-subtle)]">
                 <div className="flex items-center gap-2 min-w-0">
                   <span className="w-2 h-2 rounded-[3px] bg-[var(--bg-canvas)] border border-[var(--border-strong)] shrink-0" />
                   <span className="text-[var(--text-muted)]">Boş Alan</span>
                 </div>
                 <div className="flex items-center gap-2 font-mono tabular shrink-0">
                   <span className="text-[var(--text-secondary)] font-medium">{fmtCtx(remaining)}</span>
-                  <span className="text-[10px] text-[var(--text-muted)] w-10 text-right">
+                  <span className="text-[12px] text-[var(--text-muted)] w-10 text-right">
                     %{activeLimit > 0 ? Math.max(0, 100 - (totalUsed / activeLimit) * 100).toFixed(1) : "0.0"}
                   </span>
                 </div>
@@ -229,7 +229,7 @@ export default function ContextRing({
 
             {compactFeedback && (
               <div
-                className={`px-2.5 py-2 rounded-xl border text-[11px] leading-snug ${
+                className={`px-2.5 py-2 rounded-xl border text-[12px] leading-snug ${
                   compactFeedback.tone === "ok"
                     ? "bg-[var(--success-soft)] border-[var(--success-border)] text-[var(--success-text)]"
                     : compactFeedback.tone === "err"
@@ -270,7 +270,7 @@ export default function ContextRing({
                     });
                   }
                 }}
-                className={`w-full h-8 px-3 rounded-xl inline-flex items-center justify-center gap-1.5 text-[11.5px] font-semibold transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                className={`w-full h-8 px-3 rounded-xl inline-flex items-center justify-center gap-1.5 text-[12px] font-semibold transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                   pct >= 75
                     ? "glass-btn-accent"
                     : "glass-btn text-[var(--text-secondary)] hover:text-[var(--text-primary)]"

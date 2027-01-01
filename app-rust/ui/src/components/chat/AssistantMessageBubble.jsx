@@ -1,7 +1,7 @@
 import React from "react";
 import { AlertTriangle, CheckCircle2, ChevronRight, FileDiff, GitBranch, Layers, RotateCcw, Zap } from "lucide-react";
 import MarkdownBlock from "../MarkdownBlock.jsx";
-import { StatusDot } from "../ui.jsx";
+import { Mark } from "../ui.jsx";
 import { formatDuration, extractPlainText, groupAssistantBlocks } from "../../utils/chatHelpers.js";
 import { extractSessionFileChanges } from "../../utils/floatingDockLayout.js";
 import { LiveElapsed, CopyBtn } from "./ChatWidgets.jsx";
@@ -14,7 +14,7 @@ function CompactionDivider({ block }) {
   const sizes = block.before > 0 && block.after > 0 ? ` · ${block.before.toLocaleString()} → ${block.after.toLocaleString()} token` : "";
   return (
     <div
-      className="w-full flex items-center gap-2.5 py-1.5 text-[11.5px] text-[var(--text-muted)] select-none"
+      className="w-full flex items-center gap-2.5 py-1.5 text-[12px] text-[var(--text-muted)] select-none"
       title="Model buradan önceki mesajları özet olarak görür. Sohbet geçmişin silinmez."
     >
       {line}
@@ -133,9 +133,9 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                           : liveOut > 0;
 
                         return (
-                          <div className="inline-flex flex-wrap items-center self-start gap-x-3 gap-y-1 text-[11px] font-mono tabular text-[var(--text-muted)]">
+                          <div className="inline-flex flex-wrap items-center self-start gap-x-3 gap-y-1 text-[12px] font-mono tabular text-[var(--text-muted)]">
                             <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
-                              <StatusDot state={isReadingPhase ? "info" : "accent"} pulse className="w-1.5 h-1.5" />
+                              <Mark state={isReadingPhase ? "info" : "on"} busy />
                               <LiveElapsed startTs={m.meta?.startTs} />
                             </span>
 
@@ -199,7 +199,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                               .map((d) => `${d.ok ? "✓" : "✗"} ${d.path}: ${d.message}`)
                               .join("\n") || undefined
                           }
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11.5px] font-medium mt-1 ${
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[12px] font-medium mt-1 ${
                             m.meta.verification.passed
                               ? "border-[#3fb950]/25 bg-[#3fb950]/[0.08] text-[#3fb950]"
                               : "border-[#f0b44c]/30 bg-[#f0b44c]/[0.1] text-[#f0b44c]"
@@ -252,7 +252,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                       {/* Tamamlanan mesaj alt bilgisi — tek kaynak Strata /metrics requests[0] */}
                       {!m.live && (m.blocks?.length > 0 || m.meta?.durMs || m.meta?.inputTokens || m.meta?.outputTokens) && (
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 mt-0.5 border-t border-[var(--border-subtle)]/60">
-                          <div className="inline-flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] font-mono tabular text-[var(--text-muted)]">
+                          <div className="inline-flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px] font-mono tabular text-[var(--text-muted)]">
                             {m.meta?.durMs ? (
                               <span title="Toplam süre">{formatDuration(m.meta.durMs) || "<1sn"}</span>
                             ) : null}
@@ -302,7 +302,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                                 disabled={streaming}
                                 onClick={() => forkFromMessage(idx)}
                                 data-testid="fork-msg-btn"
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer transition"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer transition"
                                 title="Bu mesajdan yeni sohbet dalı aç (Fork)"
                               >
                                 <GitBranch className="w-3 h-3" />
@@ -314,7 +314,7 @@ const AssistantMessageBubble = React.memo(function AssistantMessageBubble({ m, i
                                 type="button"
                                 disabled={streaming}
                                 onClick={() => regenerateFromAssistant(idx)}
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer transition"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer transition"
                                 title="Bu yanıtı yeniden üret"
                               >
                                 <RotateCcw className="w-3 h-3" />

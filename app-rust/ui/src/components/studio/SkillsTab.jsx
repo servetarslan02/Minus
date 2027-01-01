@@ -1,9 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { foldTr } from "../../utils/chatHelpers.js";
-import { Button } from "../ui.jsx";
+import { Button, Mark } from "../ui.jsx";
 import { PanelButton } from "../SidePanel.jsx";
-import { Editor, Empty, Field, ListItem, Mark, Page, Split } from "../settings/kit.jsx";
+import { Editor, Empty, Field, ListItem, Page, Split } from "../settings/kit.jsx";
 import { BulkBar, Checkbox, SearchInput } from "./StudioPrimitives.jsx";
 
 export default function SkillsTab({

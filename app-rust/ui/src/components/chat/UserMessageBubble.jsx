@@ -42,7 +42,7 @@ export default function UserMessageBubble({ m, idx, ctx }) {
             className="ui-input w-full resize-y rounded-xl px-3.5 py-2.5 text-[14px] leading-relaxed"
           />
           <div className="flex items-center justify-end gap-2">
-            <span className="text-[11px] text-[var(--text-muted)] mr-auto">
+            <span className="text-[12px] text-[var(--text-muted)] mr-auto">
               Bu mesajdan sonrası yenilenecek · Ctrl+Enter gönderir
             </span>
             <Button size="xs" variant="ghost" onClick={cancelEditMessage} className="!h-8 !rounded-xl">
@@ -73,7 +73,7 @@ export default function UserMessageBubble({ m, idx, ctx }) {
           </div>
           <div className="inline-flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition pr-1">
             {m.meta?.saat ? (
-              <span className="text-[10.5px] font-mono tabular text-[var(--text-muted)] mr-1">
+              <span className="text-[12px] font-mono tabular text-[var(--text-muted)] mr-1">
                 {m.meta.saat}
               </span>
             ) : null}
@@ -81,7 +81,7 @@ export default function UserMessageBubble({ m, idx, ctx }) {
               type="button"
               disabled={streaming}
               onClick={() => startEditMessage(idx)}
-              className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer transition"
+              className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[12px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer transition"
               title="Mesajı düzenle ve yeniden gönder"
             >
               <Pencil className="w-3 h-3" />
@@ -91,7 +91,7 @@ export default function UserMessageBubble({ m, idx, ctx }) {
               type="button"
               disabled={streaming}
               onClick={() => rewindMessage(idx)}
-              className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer transition"
+              className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[12px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer transition"
               title="Mesajı geri al ve yazma kutusuna taşı"
             >
               <Undo2 className="w-3 h-3" />

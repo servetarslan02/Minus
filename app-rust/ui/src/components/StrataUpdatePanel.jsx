@@ -13,7 +13,7 @@ function ComponentRow({ item, job }) {
         {current && <RefreshCw className="w-3.5 h-3.5 text-[var(--accent-text)] animate-spin shrink-0" />}
         <span className="truncate">{item.title}</span>
       </span>
-      <span className="flex items-center gap-2 text-[11px] tabular-nums whitespace-nowrap">
+      <span className="flex items-center gap-2 text-[12px] tabular-nums whitespace-nowrap">
         {item.installed && <span className="font-mono text-[var(--text-secondary)]">{item.installed} →</span>}
         <span className="font-mono font-semibold text-[var(--accent-text)]">{item.offered}</span>
         <span className="text-[var(--text-muted)]">{formatBytes(item.download_bytes)}</span>
@@ -27,7 +27,7 @@ function JobProgress({ job, items }) {
   const downloading = job.phase === "download" && job.total_bytes > 0;
   return (
     <div className="space-y-1.5" role="status">
-      <div className="flex items-center justify-between gap-2 text-[11.5px]">
+      <div className="flex items-center justify-between gap-2 text-[12px]">
         <span className="text-[var(--text-primary)] font-medium truncate" title={job.detail || undefined}>{job.message}</span>
         {percent !== null && <span className="tabular-nums text-[var(--accent-text)] font-semibold shrink-0">%{percent}</span>}
       </div>
@@ -44,7 +44,7 @@ function JobProgress({ job, items }) {
           style={percent === null ? undefined : { width: `${percent}%` }}
         />
       </div>
-      <div className="min-h-[16px] flex items-center justify-between gap-2 text-[11px] tabular-nums text-[var(--text-muted)]">
+      <div className="min-h-[16px] flex items-center justify-between gap-2 text-[12px] tabular-nums text-[var(--text-muted)]">
         {downloading && (
           <>
             <span>{formatBytes(job.done_bytes)} / {formatBytes(job.total_bytes)}</span>
@@ -59,13 +59,13 @@ function JobProgress({ job, items }) {
 function JobFailure({ job }) {
   const tone = job.cancelled ? "border-[var(--border-subtle)] text-[var(--text-secondary)]" : "border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger-text)]";
   return (
-    <div role="alert" className={`rounded-xl border px-3 py-2 text-[11.5px] leading-snug ${tone}`}>
+    <div role="alert" className={`rounded-xl border px-3 py-2 text-[12px] leading-snug ${tone}`}>
       <div className="flex items-start gap-1.5">
         {!job.cancelled && <AlertTriangle className="w-3.5 h-3.5 mt-px shrink-0" />}
         <span>{job.message}</span>
       </div>
       {job.model_restarted === false && <div className="mt-1">Model yeniden açılamadı; Ayarlar'dan başlat.</div>}
-      {job.detail && <div className="mt-1 text-[11px] text-[var(--text-muted)] break-words line-clamp-3" title={job.detail}>{job.detail}</div>}
+      {job.detail && <div className="mt-1 text-[12px] text-[var(--text-muted)] break-words line-clamp-3" title={job.detail}>{job.detail}</div>}
     </div>
   );
 }
@@ -75,7 +75,7 @@ function ReleaseNotes({ info }) {
   const link = String(info.release_url || "").startsWith("https://github.com/") ? info.release_url : "";
   if (!notes.length && !link) return null;
   return (
-    <div className="space-y-1 text-[11.5px]">
+    <div className="space-y-1 text-[12px]">
       {notes.length > 0 && (
         <ul className="space-y-0.5 text-[var(--text-secondary)] leading-snug list-disc pl-4" lang="en">
           {notes.map((line) => (
@@ -84,7 +84,7 @@ function ReleaseNotes({ info }) {
         </ul>
       )}
       {link && (
-        <a href={link} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent-text)] hover:underline">
+        <a href={link} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--accent-text)] hover:underline">
           {info.release_tag ? `${info.release_tag} notlarının tümü` : "Notların tümü"} <ExternalLink className="w-3 h-3" />
         </a>
       )}
@@ -130,7 +130,7 @@ export default function StrataUpdatePanel({ strata }) {
         {!job && (
           <>
             <ReleaseNotes info={info} />
-            <p className="text-[11px] text-[var(--text-muted)]">Çalışan model kapanır, bitince yeniden açılır.</p>
+            <p className="text-[12px] text-[var(--text-muted)]">Çalışan model kapanır, bitince yeniden açılır.</p>
           </>
         )}
 

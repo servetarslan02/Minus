@@ -1,7 +1,7 @@
 import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import { api } from "../../api.js";
-import { Button } from "../ui.jsx";
-import { Empty, Facts, Group, Mark, Page, Row } from "../settings/kit.jsx";
+import { Button, Mark } from "../ui.jsx";
+import { Empty, Facts, Group, Page, Row } from "../settings/kit.jsx";
 import V4RagEmbedConfigCard from "./V4RagEmbedConfigCard.jsx";
 import V4RagIngestPanel from "./V4RagIngestPanel.jsx";
 

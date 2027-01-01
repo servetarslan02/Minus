@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { PanelLeft, PanelRight, Search, ChevronDown, Square, AlertTriangle, Play, Sun, Moon, Star, Download, Upload, Volume2, VolumeX, Monitor, FolderOpen } from "lucide-react";
 import { api } from "../../api.js";
-import { MinusLogo, StatusDot, Button } from "../ui.jsx";
+import { MinusLogo, Mark, Button } from "../ui.jsx";
 import { EASE_OUT_EXPO, SPRING_SNAPPY } from "../MotionPrimitives.jsx";
 
 export default function ChatTopBar({ ctx }) {
@@ -143,11 +143,11 @@ export default function ChatTopBar({ ctx }) {
               <button
                 type="button"
                 onClick={() => setCmdOpen(true)}
-                className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
+                className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
                 title="Komut Paleti (Ctrl+P)"
               >
                 <Search className="w-3.5 h-3.5" />
-                <span className="hidden @2xl:inline font-mono text-[10px] opacity-80">Ctrl+P</span>
+                <span className="hidden @2xl:inline font-mono text-[12px] opacity-80">Ctrl+P</span>
               </button>
 
               <span className="w-px h-3.5 bg-[var(--border)] mx-0.5" />
@@ -212,10 +212,9 @@ export default function ChatTopBar({ ctx }) {
                 title={!status ? "Kapalı" : !modelReady ? "Model bekleniyor" : streaming ? "Çalışıyor" : "Hazır"}
                 className="inline-flex items-center gap-1.5 h-7 px-2 rounded-lg text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition"
               >
-                <StatusDot
-                  state={!status ? "off" : modelReady ? "on" : "warn"}
-                  pulse={Boolean(modelReady && streaming)}
-                  className="w-1.5 h-1.5"
+                <Mark
+                  state={!status ? "off" : modelReady ? "on" : "wait"}
+                  busy={Boolean(modelReady && streaming)}
                 />
                 <span className="hidden @xl:inline">{!status ? "Kapalı" : !modelReady ? "Model bekleniyor" : streaming ? "Çalışıyor" : "Hazır"}</span>
               </button>
@@ -230,7 +229,7 @@ export default function ChatTopBar({ ctx }) {
                     transition={SPRING_SNAPPY}
                     className="glass-panel absolute top-10 right-0 w-72 rounded-2xl p-2 z-50 space-y-1.5"
                   >
-                    <div className="px-2 py-1 text-[10.5px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                    <div className="px-2 py-1 text-[12px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
                       Servis Kontrolleri
                     </div>
                     {[
@@ -242,12 +241,12 @@ export default function ChatTopBar({ ctx }) {
                         className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-[var(--bg-sidebar)] border border-[var(--border-subtle)]"
                       >
                         <div className="flex items-center gap-2 min-w-0">
-                          <StatusDot state={up ? "on" : "off"} className="w-1.5 h-1.5" />
+                          <Mark state={up ? "on" : "off"}/>
                           <div className="min-w-0">
                             <div className="text-xs font-medium text-[var(--text-primary)] truncate">
                               {lbl}
                             </div>
-                            <div className="text-[10.5px] font-mono text-[var(--text-muted)]">
+                            <div className="text-[12px] font-mono text-[var(--text-muted)]">
                               {port}
                             </div>
                           </div>
@@ -324,7 +323,7 @@ export default function ChatTopBar({ ctx }) {
                 <button
                   type="button"
                   onClick={() => openStudio("models")}
-                  className="px-3 py-1 rounded-full text-[11px] font-semibold border border-[var(--warning-border)] bg-[var(--bg-elevated)]/75 hover:bg-[var(--bg-elevated)] text-[var(--warning-text)] shadow-xs transition-all shrink-0 cursor-pointer"
+                  className="px-3 py-1 rounded-full text-[12px] font-semibold border border-[var(--warning-border)] bg-[var(--bg-elevated)]/75 hover:bg-[var(--bg-elevated)] text-[var(--warning-text)] shadow-xs transition-all shrink-0 cursor-pointer"
                 >
                   Model seç
                 </button>

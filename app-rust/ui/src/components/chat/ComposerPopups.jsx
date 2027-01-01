@@ -44,7 +44,7 @@ export default function ComposerPopups({ ctx }) {
                   transition={SPRING_SNAPPY}
                   className="glass-panel backdrop-blur-xl absolute bottom-full left-0 right-0 mb-2.5 max-h-72 overflow-y-auto rounded-2xl p-1.5 space-y-0.5 z-40"
                 >
-                  <div className="px-2.5 py-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                  <div className="px-2.5 py-1.5 flex items-center justify-between text-[12px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                     <span>Hızlı Komutlar (/)</span>
                     <span className="font-mono normal-case text-[var(--text-muted)]">↑↓ seç · Enter çalıştır</span>
                   </div>
@@ -80,7 +80,7 @@ export default function ComposerPopups({ ctx }) {
                           <span className="text-[var(--text-secondary)] truncate">{cmd.desc}</span>
                         </div>
                         {cmd.badge && (
-                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-muted)] shrink-0">
+                          <span className="text-[12px] font-mono px-1.5 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-muted)] shrink-0">
                             {cmd.badge}
                           </span>
                         )}
@@ -102,7 +102,7 @@ export default function ComposerPopups({ ctx }) {
                   transition={SPRING_SNAPPY}
                   className="glass-panel backdrop-blur-xl absolute bottom-full left-0 right-0 mb-2.5 max-h-64 overflow-y-auto rounded-2xl p-1.5 space-y-0.5 z-40"
                 >
-                  <div className="px-2.5 py-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                  <div className="px-2.5 py-1.5 flex items-center justify-between text-[12px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                     <span className="inline-flex items-center gap-1.5">
                       <FileCode2 className="w-3 h-3 text-[var(--accent-text)]" />
                       Sembol & Dosya Referansı (@)
@@ -136,20 +136,20 @@ export default function ComposerPopups({ ctx }) {
                         {f.isSymbol ? (
                           <>
                             <span className="inline-flex items-center gap-1.5 min-w-0">
-                              <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] text-[9.5px] uppercase font-bold shrink-0">
+                              <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] text-[12px] uppercase font-bold shrink-0">
                                 {f.kind}
                               </span>
                               <span className="font-semibold truncate">{f.name}</span>
-                              <span className="text-[10px] opacity-60 truncate">
+                              <span className="text-[12px] opacity-60 truncate">
                                 {f.rel}:{f.line}
                               </span>
                             </span>
-                            <span className="text-[10px] text-[var(--success-text)] shrink-0">sembol</span>
+                            <span className="text-[12px] text-[var(--success-text)] shrink-0">sembol</span>
                           </>
                         ) : (
                           <>
                             <span className="truncate">{f.rel}</span>
-                            <span className="text-[10px] opacity-65 shrink-0">
+                            <span className="text-[12px] opacity-65 shrink-0">
                               {Math.max(1, Math.round((f.size || 0) / 1024))} KB
                             </span>
                           </>
@@ -170,10 +170,10 @@ export default function ComposerPopups({ ctx }) {
                   className="mb-2 w-full rounded-2xl glass-panel px-2.5 py-2 flex flex-col gap-1.5"
                 >
                   <div className="flex items-center justify-between gap-2 px-1">
-                    <span className="text-[10.5px] font-mono uppercase tracking-wider text-[var(--text-muted)]">
+                    <span className="text-[12px] font-mono uppercase tracking-wider text-[var(--text-muted)]">
                       Mesaj Kuyruğu ({queuedItems.length})
                     </span>
-                    <span className="text-[10px] text-[var(--text-muted)]/80">
+                    <span className="text-[12px] text-[var(--text-muted)]/80">
                       {compacting
                         ? "Sıkıştırma bitince sırayla gönderilir"
                         : modelLoading
@@ -198,7 +198,7 @@ export default function ComposerPopups({ ctx }) {
                             <button
                               type="button"
                               onClick={() => steerMessage?.(it.content, it.id)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] hover:brightness-110 cursor-pointer shrink-0 transition"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[12px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] hover:brightness-110 cursor-pointer shrink-0 transition"
                               title="Mevcut işlemi durdurup bu mesajı hemen gönder"
                             >
                               <CornerDownRight className="w-3 h-3" />
