@@ -4,13 +4,41 @@ pub(super) fn mcps_json_path(state: &AppState) -> PathBuf {
     state.paths.data_dir.join("mcps.json")
 }
 
-fn load_mcps_json_only(state: &AppState) -> Vec<Value> {
-    let p = mcps_json_path(state);
-    fs::read_to_string(&p)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
+/// `mcps.json` içeriği: kayıt dizisi ya da başka uygulamalardan kopyalanan `{"mcpServers": {ad: kayıt}}`.
+struct McpsFile {
+    root: Value,
+    items: Vec<Value>,
+}
+
+const SERVER_KEYS: [&str; 2] = ["mcpServers", "servers"];
+
+/// Okunamayan dosya boş sayılmaz; yoksa sonraki kayıt kullanıcının bütün sunucularını silerdi.
+fn read_mcps_file(state: &AppState) -> Result<McpsFile, String> {
+    let path = mcps_json_path(state);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("mcps.json okunamadı: {e}")),
+    };
+    let text = text.trim_start_matches('\u{feff}').trim();
+    let root: Value = if text.is_empty() { json!([]) } else { serde_json::from_str(text).map_err(|e| format!("mcps.json bozuk, düzeltilmeden değiştirilmez: {e}"))? };
+    let items = match &root {
+        Value::Array(items) => items.clone(),
+        _ => SERVER_KEYS.iter().find_map(|k| root.get(*k)?.as_object()).ok_or("mcps.json bir sunucu listesi içermiyor; düzeltilmeden değiştirilmez.")?
+            .iter().filter(|(_, cfg)| cfg.is_object()).map(|(name, cfg)| {
+                let mut item = cfg.clone();
+                item["name"] = json!(name);
+                if let Some(off) = item.get("disabled").and_then(Value::as_bool) {
+                    item["enable"] = json!(!off);
+                }
+                item
+            }).collect(),
+    };
+    Ok(McpsFile { root, items })
+}
+
+pub(super) fn mcps_json_error(state: &AppState) -> Option<String> {
+    read_mcps_file(state).err()
 }
 
 /// Bir MCP kaydının etkin olup olmadığını döndürür (`enable` ve `enabled` alanlarını destekler; yoksa varsayılan `true`).
@@ -34,29 +62,34 @@ pub(super) fn extract_mcp_args(mcp_cfg: &Value) -> Vec<String> {
         mcp_cfg
             .get("args")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .split_whitespace()
-            .map(String::from)
-            .collect()
+            .map(|text| minus_mcp_server::split_cli_tokens(text).unwrap_or_else(|_| text.split_whitespace().map(String::from).collect()))
+            .unwrap_or_default()
     }
 }
 
+fn is_named(item: &Value, name: &str) -> bool {
+    item.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(name.trim()))
+}
+
 pub(super) fn load_mcps(state: &AppState) -> Vec<Value> {
-    let mut items = load_mcps_json_only(state);
+    let mut items = read_mcps_file(state).map(|f| f.items).unwrap_or_else(|e| {
+        eprintln!("[minus-mcp] {e}");
+        Vec::new()
+    });
+    items.retain(Value::is_object);
     for it in &mut items {
         if let Some(obj) = it.as_object_mut() {
             obj.entry("source".to_string()).or_insert_with(|| json!("json"));
-            obj.entry("permission_mode".to_string())
-                .or_insert_with(|| json!("ask_before_changes"));
+            obj.entry("permission_mode".to_string()).or_insert_with(|| json!("ask_before_changes"));
         }
     }
-    let reg = McpRegistryStore::new(&state.paths.data_dir);
-    for entry in reg.list() {
-        let ename = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        if !ename.is_empty()
-            && !items
-                .iter()
-                .any(|x| x.get("name").and_then(|v| v.as_str()).is_some_and(|s| s.eq_ignore_ascii_case(ename)))
+    let registered = McpRegistryStore::new(&state.paths.data_dir).list().unwrap_or_else(|e| {
+        eprintln!("[minus-mcp] {e}");
+        Vec::new()
+    });
+    for entry in registered {
+        if let Some(name) = entry["name"].as_str().filter(|n| !items.iter().any(|x| is_named(x, n))).map(String::from)
+            && !name.is_empty()
         {
             items.push(entry);
         }
@@ -64,29 +97,62 @@ pub(super) fn load_mcps(state: &AppState) -> Vec<Value> {
     items
 }
 
-pub(super) fn save_mcps_unlocked(state: &AppState, items: &[Value]) -> Result<(), String> {
-    let clean: Vec<Value> = items
-        .iter()
-        .filter(|it| it.get("source").and_then(|s| s.as_str()) != Some("registry_db"))
-        .map(|it| {
-            let mut v = it.clone();
-            if let Some(obj) = v.as_object_mut()
-                && obj.get("source").and_then(|s| s.as_str()) == Some("json") {
-                    obj.remove("source");
+/// Dosyayı bulunduğu biçimde yazar; sunucu listesi dışındaki alanlara dokunmaz.
+fn write_mcps_file(state: &AppState, mut file: McpsFile) -> Result<(), String> {
+    for obj in file.items.iter_mut().filter_map(Value::as_object_mut) {
+        obj.remove("source");
+    }
+    match SERVER_KEYS.iter().find(|k| file.root.get(**k).is_some_and(Value::is_object)) {
+        Some(key) => {
+            file.root[*key] = file.items.into_iter().filter_map(|mut item| {
+                let obj = item.as_object_mut()?;
+                let name = obj.remove("name")?.as_str()?.to_string();
+                if obj.contains_key("enable") {
+                    obj.remove("disabled");
                 }
-            v
-        })
-        .collect();
-    let s = serde_json::to_string_pretty(&Value::Array(clean)).map_err(|e| e.to_string())?;
-    write_atomic(&mcps_json_path(state), s.as_bytes()).map_err(|e| e.to_string())
+                Some((name, item))
+            }).collect::<Map<String, Value>>().into();
+        }
+        None => file.root = Value::Array(file.items),
+    }
+    let text = serde_json::to_string_pretty(&file.root).map_err(|e| e.to_string())?;
+    write_atomic(&mcps_json_path(state), text.as_bytes()).map_err(|e| e.to_string())
+}
+
+const MASK: &str = "••••••";
+
+/// Değişkenler ve başlıklar anahtar taşır; arayüze değeri değil, yalnızca adı gider. `${AD}` sır değildir.
+fn masked(mut items: Vec<Value>) -> Vec<Value> {
+    let secrets = items.iter_mut().flat_map(|item| item.as_object_mut().into_iter().flatten()).filter(|(k, _)| *k == "env" || *k == "headers");
+    for value in secrets.filter_map(|(_, v)| v.as_object_mut()).flat_map(|m| m.values_mut()) {
+        if !value.as_str().is_some_and(|v| v.contains("${")) {
+            *value = json!(MASK);
+        }
+    }
+    items
+}
+
+/// Gelen `env` / `headers` nesnesi; maskeli gelen değer kayıtlı olanla değiştirilir.
+fn merged_secrets(new: &Value, old: Option<&Value>) -> Result<Value, String> {
+    let map = new.as_object().ok_or("env ve headers bir nesne olmalı")?;
+    let has_control = minus_mcp_server::has_control_chars;
+    map.iter().map(|(key, value)| {
+        let value = if value == MASK { old.and_then(|o| o.get(key)).ok_or_else(|| format!("'{key}' için değer gerekli"))? } else { value };
+        let text = value.as_str().filter(|v| !has_control(v)).ok_or_else(|| format!("'{key}' değeri kontrol karaktersiz bir metin olmalı"))?;
+        if key.trim().is_empty() || key.contains('=') || has_control(key) {
+            return Err(format!("Geçersiz ad: '{key}'"));
+        }
+        Ok((key.clone(), json!(text)))
+    }).collect::<Result<Map<_, _>, _>>().map(Value::Object)
+}
+
+fn mcp_refusal(status: StatusCode, error: impl Into<String>) -> Response {
+    (status, Json(json!({ "ok": false, "error": error.into() }))).into_response()
 }
 
 pub(super) async fn api_mcps_list(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let mcps = load_mcps(&state);
-    let pool = tokio::task::spawn_blocking(mcp_client::pool_status)
-        .await
-        .unwrap_or_default();
-    Json(json!({ "ok": true, "mcps": mcps, "pool": pool }))
+    let (mcps, pool, error) = tokio::task::spawn_blocking(move || (masked(load_mcps(&state)), mcp_client::pool_status(), mcps_json_error(&state))).await.unwrap_or_default();
+    Json(json!({ "ok": true, "mcps": mcps, "pool": pool, "config_error": error }))
 }
 
 pub(super) async fn api_mcps_pool_get() -> Json<Value> {
@@ -116,158 +182,112 @@ pub(super) async fn api_mcps_add(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    if !minus_mcp_server::is_valid_mcp_server_name(&name) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Geçersiz MCP sunucu adı (yalnızca harf, rakam, '-', '_' ve '.' kabul edilir)" })),
-        )
-            .into_response();
-    }
-    let command = body.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let args_str = body.get("args").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    if command.is_empty() && url.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "command veya url gerekli" })),
-        )
-            .into_response();
-    }
-    if minus_mcp_server::has_control_chars(&command)
-        || minus_mcp_server::has_control_chars(&args_str)
-        || minus_mcp_server::has_control_chars(&url)
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "command, args veya url içinde kontrol karakterine izin verilmez" })),
-        )
-            .into_response();
-    }
-    if !url.is_empty()
-        && let Err(msg) = validate_mcp_url(&url)
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": msg })),
-        )
-            .into_response();
-    }
-    let enable = body
-        .get("enable")
-        .or_else(|| body.get("enabled"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let requested_perm = body
-        .get("permission_mode")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_ascii_lowercase());
-    if let Some(ref pm) = requested_perm
-        && !matches!(pm.as_str(), "ask_before_changes" | "always_ask" | "always_allow")
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "permission_mode yalnızca ask_before_changes, always_ask veya always_allow olabilir" })),
-        )
-            .into_response();
-    }
-    let entry = {
-        let _lock = MCPS_JSON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut json_items = load_mcps_json_only(&state);
-        let existing_perm = json_items
-            .iter()
-            .find(|it| it.get("name").and_then(|v| v.as_str()).is_some_and(|s| s.eq_ignore_ascii_case(&name)))
-            .and_then(|it| it.get("permission_mode").and_then(|v| v.as_str()).map(String::from))
-            .unwrap_or_else(|| "ask_before_changes".to_string());
-        let perm_mode = requested_perm.unwrap_or(existing_perm);
-        json_items.retain(|it| !it.get("name").and_then(|v| v.as_str()).is_some_and(|s| s.eq_ignore_ascii_case(&name)));
-        let entry = json!({
-            "name": name,
-            "command": command,
-            "args": args_str,
-            "url": url,
-            "permission_mode": perm_mode,
-            "enable": enable,
-            "source": "json"
-        });
-        json_items.push(entry.clone());
-        if let Err(e) = save_mcps_unlocked(&state, &json_items) {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response();
-        }
-        entry
+    let saved = {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || save_mcp(&state, &body)).await.unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))
     };
-    let name_for_reset = name.clone();
-    let pool_closed = tokio::task::spawn_blocking(move || mcp_client::pool_reset(Some(&name_for_reset)))
-        .await
-        .unwrap_or(0);
-    let merged = load_mcps(&state);
-    Json(json!({
-        "ok": true,
-        "mcp": entry,
-        "mcps": merged,
-        "pool_closed": pool_closed
-    }))
-    .into_response()
+    let entry = match saved {
+        Ok(entry) => entry,
+        Err((status, error)) => return mcp_refusal(status, error),
+    };
+    let pool_closed = mcp_call::forget(&state, entry["name"].as_str().unwrap_or_default()).await;
+    let mcp = masked(vec![entry]).pop();
+    Json(json!({ "ok": true, "mcp": mcp, "mcps": masked(load_mcps(&state)), "pool_closed": pool_closed })).into_response()
+}
+
+/// Kaydı ekler ya da günceller. İstekte bulunmayan alanlar (değişkenler, başlıklar, izin) kayıtlı hâliyle kalır.
+fn save_mcp(state: &AppState, body: &Value) -> Result<Value, (StatusCode, String)> {
+    let bad = |error: &str| (StatusCode::BAD_REQUEST, error.to_string());
+    let text = |key: &str| body.get(key).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let (name, command, url) = (text("name"), text("command"), text("url"));
+    if !minus_mcp_server::is_valid_mcp_server_name(&name) {
+        return Err(bad("Geçersiz MCP sunucu adı (yalnızca harf, rakam, '-', '_' ve '.' kabul edilir)"));
+    }
+    if command.is_empty() && url.is_empty() {
+        return Err(bad("command veya url gerekli"));
+    }
+    let args = body.get("args").filter(|a| a.is_array()).cloned().unwrap_or_else(|| json!(text("args")));
+    let arg_texts: Vec<Option<&str>> = args.as_array().map_or_else(|| vec![args.as_str()], |items| items.iter().map(Value::as_str).collect());
+    if arg_texts.iter().any(Option::is_none) {
+        return Err(bad("args yalnızca metin içerebilir"));
+    }
+    if [&command, &url].into_iter().map(String::as_str).chain(arg_texts.into_iter().flatten()).any(minus_mcp_server::has_control_chars) {
+        return Err(bad("command, args veya url içinde kontrol karakterine izin verilmez"));
+    }
+    if !url.is_empty() {
+        validate_mcp_url(&url).map_err(|e| bad(&e))?;
+    }
+    let permission = body.get("permission_mode").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase());
+    if permission.as_deref().is_some_and(|p| !matches!(p, "ask_before_changes" | "always_ask" | "always_allow")) {
+        return Err(bad("permission_mode yalnızca ask_before_changes, always_ask veya always_allow olabilir"));
+    }
+
+    let _lock = MCPS_JSON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut file = read_mcps_file(state).map_err(|e| (StatusCode::CONFLICT, e))?;
+    let old = load_mcps(state).into_iter().find(|m| is_named(m, &name));
+    if old.is_none() && minus_mcp_server::RESERVED_SERVER_NAMES.iter().any(|r| r.eq_ignore_ascii_case(&name)) {
+        return Err(bad(&format!("'{name}' Minus'un kendi araçlarının adıdır; '{name}-mcp' gibi başka bir ad ver")));
+    }
+    let same = |key: &str, new: &str| old.as_ref().is_some_and(|o| o.get(key).and_then(Value::as_str).unwrap_or("").trim() == new);
+    // Başka bir programa ya da adrese geçen kayda eskisinin anahtarları verilmez.
+    let mut entry = if same("command", &command) && same("url", &url) { old.clone().unwrap_or_default() } else { json!({}) };
+    for key in ["env", "headers"] {
+        if let Some(new) = body.get(key) {
+            entry[key] = merged_secrets(new, entry.get(key)).map_err(|e| bad(&e))?;
+        }
+    }
+    // Arayüz argümanları tek metin olarak geri yollar; değişmediyse ayrık hâli korunur.
+    let shown = |v: &Value| v.as_array().map_or_else(|| v.as_str().unwrap_or("").to_string(), |a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "));
+    let unchanged = !args.is_array() && entry.get("args").or_else(|| entry.get("args_list")).is_some_and(|old| shown(old) == shown(&args));
+    if !unchanged {
+        entry.as_object_mut().map(|e| e.remove("args_list"));
+        entry["args"] = args;
+    }
+    entry["name"] = json!(name);
+    entry["command"] = json!(command);
+    entry["url"] = json!(url);
+    entry["enable"] = json!(body.get("enable").or_else(|| body.get("enabled")).and_then(Value::as_bool).unwrap_or(true));
+    entry.as_object_mut().map(|e| e.remove("enabled"));
+    let permission = permission.or_else(|| old.as_ref()?.get("permission_mode")?.as_str().map(String::from));
+    entry["permission_mode"] = json!(permission.as_deref().unwrap_or("ask_before_changes"));
+    match file.items.iter_mut().find(|m| is_named(m, &name)) {
+        Some(slot) => *slot = entry.clone(),
+        None => file.items.push(entry.clone()),
+    }
+    write_mcps_file(state, file).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    entry["source"] = json!("json");
+    Ok(entry)
 }
 
 pub(super) async fn api_mcps_delete(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    let removed_json = {
-        let _lock = MCPS_JSON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut json_items = load_mcps_json_only(&state);
-        let before = json_items.len();
-        json_items.retain(|it| !it.get("name").and_then(|v| v.as_str()).is_some_and(|s| s.eq_ignore_ascii_case(&name)));
-        let removed = json_items.len() != before;
-        if removed
-            && let Err(e) = save_mcps_unlocked(&state, &json_items) {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": format!("mcps.json kaydedilemedi: {e}") })),
-                )
-                    .into_response();
-            }
-        removed
+    let removed = {
+        let (state, name) = (state.clone(), name.clone());
+        tokio::task::spawn_blocking(move || delete_mcp(&state, &name)).await.unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))
     };
-    let reg = McpRegistryStore::new(&state.paths.data_dir);
-    let mut removed_db = match reg.delete(&name) {
-        Ok(v) => v,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "ok": false, "error": format!("MCP kayıt defterinden silinemedi: {e}") })),
-            )
-                .into_response();
-        }
-    };
-    if !removed_db
-        && let Some(exact) = reg
-            .list()
-            .into_iter()
-            .find_map(|m| {
-                let n = m.get("name")?.as_str()?;
-                if n.eq_ignore_ascii_case(&name) { Some(n.to_string()) } else { None }
-            })
-    {
-        removed_db = match reg.delete(&exact) {
-            Ok(v) => v,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": format!("MCP kayıt defterinden silinemedi: {e}") })),
-                )
-                    .into_response();
-            }
-        };
+    match removed {
+        Ok(true) => {}
+        Ok(false) => return mcp_refusal(StatusCode::NOT_FOUND, "MCP bulunamadı"),
+        Err((status, error)) => return mcp_refusal(status, error),
     }
-    if !removed_json && !removed_db {
-        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "MCP bulunamadı" }))).into_response();
+    mcp_call::forget(&state, &name).await;
+    Json(json!({ "ok": true, "deleted": name, "mcps": masked(load_mcps(&state)) })).into_response()
+}
+
+fn delete_mcp(state: &AppState, name: &str) -> Result<bool, (StatusCode, String)> {
+    let failed = |e: String| (StatusCode::INTERNAL_SERVER_ERROR, e);
+    let _lock = MCPS_JSON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut file = read_mcps_file(state).map_err(|e| (StatusCode::CONFLICT, e))?;
+    let before = file.items.len();
+    file.items.retain(|m| !is_named(m, name));
+    let in_file = file.items.len() != before;
+    if in_file {
+        write_mcps_file(state, file).map_err(|e| failed(format!("mcps.json kaydedilemedi: {e}")))?;
     }
-    let name_for_reset = name.clone();
-    let _ = tokio::task::spawn_blocking(move || mcp_client::pool_reset(Some(&name_for_reset))).await;
-    let items = load_mcps(&state);
-    Json(json!({ "ok": true, "deleted": name, "mcps": items })).into_response()
+    let in_db = McpRegistryStore::new(&state.paths.data_dir).delete(name).map_err(|e| failed(format!("MCP kayıt defterinden silinemedi: {e}")))?;
+    Ok(in_file || in_db)
 }
 
 pub(super) async fn api_health_report(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -353,7 +373,7 @@ pub(super) async fn api_post_config(State(state): State<Arc<AppState>>, Json(bod
         }
     }
     if browser.is_some() {
-        let _ = tokio::task::spawn_blocking(|| mcp_client::pool_reset(Some("playwright"))).await;
+        let _ = tokio::task::spawn_blocking(|| mcp_client::pool_reset(Some("playwright")) + reset_playwright()).await;
     }
     if rules.is_some() {
         crate::server::chat::clear_all_session_prefix_caches();
@@ -449,5 +469,68 @@ mod tests {
         assert!(validate_mcp_url(&with_auth).is_err());
         assert!(validate_mcp_url(&file_uri).is_err());
     }
-}
 
+    async fn add(state: &Arc<AppState>, body: Value) -> (StatusCode, Value) {
+        let res = api_mcps_add(State(state.clone()), Json(body)).await;
+        let status = res.status();
+        (status, serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap())
+    }
+
+    fn on_disk(state: &AppState) -> Value {
+        serde_json::from_str(&fs::read_to_string(mcps_json_path(state)).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_broken_mcps_file_is_never_overwritten() {
+        let (state, dir) = crate::server::tests::make_test_state("mcps_bozuk");
+        for broken in ["[{\"name\": \"degerli\", \"command\": \"npx\",}]", "\"metin\"", "{\"baska\": 1}"] {
+            fs::write(mcps_json_path(&state), broken).unwrap();
+            let (status, _) = add(&state, json!({ "name": "yeni", "command": "npx" })).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(api_mcps_delete(State(state.clone()), AxumPath("degerli".into())).await.status(), StatusCode::CONFLICT);
+            assert_eq!(fs::read_to_string(mcps_json_path(&state)).unwrap(), broken);
+            assert!(api_mcps_list(State(state.clone())).await.0["config_error"].is_string());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn toggling_a_server_keeps_its_arguments_variables_and_permission() {
+        let (state, dir) = crate::server::tests::make_test_state("mcps_ayar");
+        let server = json!({ "name": "Git", "command": "npx", "args": ["-y", "C:/iki kelime/x"], "env": { "GIT_TOKEN": "gizli-deger", "YOL": "${HOME}" }, "permission_mode": "always_ask", "aciklama": "not" });
+        // PowerShell ile kaydedilen dosya BOM ile başlar.
+        fs::write(mcps_json_path(&state), format!("\u{feff}{}", json!([server]))).unwrap();
+
+        let (status, reply) = add(&state, json!({ "name": "git", "command": "npx", "args": "-y C:/iki kelime/x", "url": "", "enable": false })).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert!(!reply.to_string().contains("gizli-deger"), "sır arayüze gitmemeli: {reply}");
+        assert_eq!(reply["mcp"]["env"]["YOL"], "${HOME}");
+        let saved = on_disk(&state)[0].clone();
+        assert_eq!((saved["args"].clone(), saved["env"].clone(), saved["aciklama"].clone()), (server["args"].clone(), server["env"].clone(), json!("not")));
+        assert_eq!((saved["permission_mode"].clone(), saved["enable"].clone()), (json!("always_ask"), json!(false)));
+
+        // Maskeli gelen değer eskisini korur, yeni değer yazılır; başka programa geçen kayıt anahtarları almaz.
+        add(&state, json!({ "name": "git", "command": "npx", "args": "", "env": { "GIT_TOKEN": MASK, "EK": "1" } })).await;
+        assert_eq!(on_disk(&state)[0]["env"], json!({ "GIT_TOKEN": "gizli-deger", "EK": "1" }));
+        add(&state, json!({ "name": "git", "command": "baska.exe" })).await;
+        assert!(on_disk(&state)[0].get("env").is_none());
+
+        assert_eq!(add(&state, json!({ "name": "memory", "command": "npx" })).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(extract_mcp_args(&json!({ "args": r#"-y "C:\Program Files\x.js" --a"# })), ["-y", r"C:\Program Files\x.js", "--a"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_file_copied_from_another_client_is_used_and_keeps_its_form() {
+        let (state, dir) = crate::server::tests::make_test_state("mcps_nesne");
+        let original = json!({ "mcpServers": { "a": { "command": "npx", "args": ["x"] }, "b": { "command": "uvx", "disabled": true } }, "tema": "koyu" });
+        fs::write(mcps_json_path(&state), original.to_string()).unwrap();
+        let loaded = load_mcps(&state);
+        assert_eq!(loaded.iter().map(|m| (m["name"].as_str().unwrap(), mcp_is_enabled(m))).collect::<Vec<_>>(), [("a", true), ("b", false)]);
+        add(&state, json!({ "name": "b", "command": "uvx", "enable": true })).await;
+        let saved = on_disk(&state);
+        assert_eq!((saved["tema"].clone(), saved["mcpServers"]["a"].clone()), (json!("koyu"), original["mcpServers"]["a"].clone()));
+        assert!(load_mcps(&state).iter().all(mcp_is_enabled), "{saved}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

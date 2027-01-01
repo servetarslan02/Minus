@@ -113,7 +113,7 @@ fn check_mcp_ip(ip: std::net::IpAddr, label: &str) -> Result<(), String> {
     }
 }
 
-fn validate_and_resolve_mcp_url(url: &str, label: &str) -> Result<(String, Vec<std::net::SocketAddr>), String> {
+pub(super) fn validate_and_resolve_mcp_url(url: &str, label: &str) -> Result<(String, Vec<std::net::SocketAddr>), String> {
     let parsed = reqwest::Url::parse(url.trim())
         .map_err(|_| format!("HTTP MCP ({label}) geçersiz URL biçimi."))?;
     let scheme = parsed.scheme();
@@ -160,57 +160,6 @@ fn validate_and_resolve_mcp_url(url: &str, label: &str) -> Result<(String, Vec<s
             Ok((host_trimmed.to_string(), addrs))
         }
     }
-}
-
-/// HTTP MCP sunucusuna yönlendirmesiz (anti-SSRF + DNS pinning), boyut-tavanlı (4 MB) JSON-RPC POST isteği atar.
-pub(super) async fn post_mcp_json_bounded(
-    _http: &reqwest::Client,
-    url: &str,
-    rpc: &Value,
-    timeout_secs: u64,
-    label: &str,
-) -> Result<Value, String> {
-    const MAX_HTTP_MCP_RESP_BYTES: usize = 4 * 1024 * 1024;
-    let url_owned = url.to_string();
-    let label_owned = label.to_string();
-    let (host, addrs) = tokio::task::spawn_blocking(move || validate_and_resolve_mcp_url(&url_owned, &label_owned))
-        .await
-        .map_err(|e| format!("HTTP MCP ({label}) doğrulama hatası: {e}"))??;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(&host, &addrs)
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|e| format!("HTTP MCP ({label}) istemci oluşturulamadı: {e}"))?;
-    let mut resp = client
-        .post(url)
-        .json(rpc)
-        .send()
-        .await
-        .map_err(|e| format!("HTTP MCP ({label}) bağlantı hatası: {e}"))?;
-    if resp.status().is_redirection() {
-        return Err(format!("HTTP MCP ({label}) HTTP yönlendirmesi ({}) güvenlik nedeniyle engellendi.", resp.status()));
-    }
-    if !resp.status().is_success() {
-        return Err(format!("HTTP MCP ({label}) HTTP {} hatası döndürdü.", resp.status()));
-    }
-    if let Some(len) = resp.content_length()
-        && len > MAX_HTTP_MCP_RESP_BYTES as u64
-    {
-        return Err(format!("HTTP MCP ({label}) yanıtı 4 MB sınırını aşıyor."));
-    }
-    let mut buf = Vec::with_capacity(4096);
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("HTTP MCP ({label}) gövde okuma hatası: {e}"))?
-    {
-        if buf.len().saturating_add(chunk.len()) > MAX_HTTP_MCP_RESP_BYTES {
-            return Err(format!("HTTP MCP ({label}) yanıtı 4 MB sınırını aşıyor."));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice::<Value>(&buf).map_err(|e| format!("HTTP MCP ({label}) JSON hatası: {e}"))
 }
 
 pub(super) async fn api_mcp_call(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
@@ -266,7 +215,7 @@ pub(super) async fn api_mcp_call(State(state): State<Arc<AppState>>, Json(body):
         return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": format!("'{ns}' bu uçtan çağrılamaz.") }))).into_response();
     };
     // Güvenlik: onay ve read_only bayrakları ASLA HTTP gövdesinden okunmaz; izin matrisi fail-closed uygulanır.
-    if let Err(error) = mcp_call::check_http_permission(&state, mode, &ns, &tool) {
+    if let Err(error) = mcp_call::check_http_permission(&state, mode, &ns, &tool).await {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({

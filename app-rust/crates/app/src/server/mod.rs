@@ -57,7 +57,7 @@ use minus_memory::{
     upsert_memory_edge, with_db_write,
 };
 use minus_tools::{
-    audit_and_maintenance, bridge, dispatch_builtin_tool, guard, hooks, mcp_client,
+    audit_and_maintenance, bridge, dispatch_builtin_tool, guard, hooks, mcp_client::{self, McpTarget},
     read_text_file_safe, screen_policy, search_tools_with_root, todos, tool_cache,
     unity_bridge, web_search, write_text_file_safe,
 };

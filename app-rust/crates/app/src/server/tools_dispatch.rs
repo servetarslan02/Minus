@@ -260,7 +260,7 @@ pub(super) async fn dispatch_universal_tool(
 ) -> Result<Value, String> {
     let ns = ns.trim();
     if let Some(mode) = mcp_call::permission_mode(state, ns) {
-        mcp_call::check_http_permission(state, mode, ns, tool)?;
+        mcp_call::check_http_permission(state, mode, ns, tool).await?;
         return mcp_call::invoke(state, ns, tool, args).await;
     }
     let terminator = ns.eq_ignore_ascii_case("terminator");
