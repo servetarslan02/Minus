@@ -4,6 +4,7 @@ pub(super) mod compaction;
 pub(super) mod context_prep;
 mod open_files;
 pub(super) mod prefix_pin;
+pub(super) mod self_review;
 mod stream_round;
 pub(super) mod tool_runner;
 
@@ -537,13 +538,19 @@ pub(super) async fn api_send_message(
         let max_agent_rounds = read_max_iterations_from_yaml(&state_bg.paths.qwen_yaml);
         // Doluysa araçlar kapatılır ve model bu gerekçeyle son özetini yazar.
         let mut forced_finish: Option<String> = None;
+        let review_on = self_review::enabled(&state_bg.paths.data_dir);
+        let mut turn_log = self_review::TurnLog::default();
+        let mut review: Option<self_review::Review> = None;
         // Araç çalışmış bir turda yalnızca son bölümün metni ayrıca kaydedilir; ondan önce yazılıp kullanıcının gördüğü
         // metinler araç geçmişiyle birlikte saklanır.
-        let keep_text = async |history: &mut Vec<Value>, text: &str| {
+        let keep_text = async |history: &mut Vec<Value>, text: &str, review_note: Option<&str>| {
             if history.is_empty() || text.trim().is_empty() {
                 return;
             }
-            let item = json!({ "role": "assistant", "content": text });
+            let mut item = json!({ "role": "assistant", "content": text });
+            if let Some(note) = review_note {
+                item["self_review"] = self_review::marker(text, note);
+            }
             history.push(item.clone());
             if user_msg_persisted_in_db {
                 let (db, sid, agent, model) = (state_bg.paths.session_db.clone(), sid_bg.clone(), agent_name.clone(), active_model.clone());
@@ -715,7 +722,7 @@ pub(super) async fn api_send_message(
             if let Some(loop_warn) = outcome.text_loop_warning {
                 text_loop_nudges = text_loop_nudges.saturating_add(1);
                 if text_loop_nudges <= 3 {
-                    keep_text(&mut db_tool_history, &outcome.round_text).await;
+                    keep_text(&mut db_tool_history, &outcome.round_text, None).await;
                     if !outcome.round_text.trim().is_empty() {
                         messages.push(json!({ "role": "assistant", "content": outcome.round_text }));
                     }
@@ -794,7 +801,7 @@ pub(super) async fn api_send_message(
             if calls_to_run.is_empty() {
                 let pending_recalls = crate::server::bg_jobs::take_pending_bg_recalls(&sid_bg);
                 if !pending_recalls.is_empty() {
-                    keep_text(&mut db_tool_history, &round_text).await;
+                    keep_text(&mut db_tool_history, &round_text, None).await;
                     if !round_text.trim().is_empty() {
                         messages.push(json!({ "role": "assistant", "content": round_text }));
                     }
@@ -803,6 +810,7 @@ pub(super) async fn api_send_message(
                     }
                     continue;
                 }
+                let mut failed_checks: Vec<String> = Vec::new();
                 // Deterministic Task Verification Gate: tur boyunca yazılan/düzenlenen dosyaları doğrula
                 if !turn_mutated_paths.is_empty() {
                     let paths_for_verify = turn_mutated_paths.clone();
@@ -826,7 +834,7 @@ pub(super) async fn api_send_message(
                             if is_adaptive_effort {
                                 effective_effort = escalate_effort(&effective_effort);
                             }
-                            keep_text(&mut db_tool_history, &round_text).await;
+                            keep_text(&mut db_tool_history, &round_text, None).await;
                             if !round_text.trim().is_empty() {
                                 messages.push(json!({ "role": "assistant", "content": round_text }));
                             }
@@ -834,6 +842,42 @@ pub(super) async fn api_send_message(
                             append_user_message_merged(&mut messages, &feedback);
                             continue;
                         }
+                        failed_checks.extend(report.items.iter().filter(|i| !i.ok).map(|i| format!("{}: {}", i.path, i.message)));
+                    }
+                }
+                // Biten işi model bir kez, turda olanların kaydına bakarak eleştirir.
+                let stopped = job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled;
+                if review_on && review.is_none() && !stopped && round + 1 < max_agent_rounds && turn_log.is_finished_work(&round_text) {
+                    let (log, request, todos_p) = (std::mem::take(&mut turn_log), content_bg.clone(), session_todos_path(&state_bg, Some(&sid_bg)));
+                    let noted = tokio::task::spawn_blocking(move || {
+                        let open = todos::load_todos(&todos_p).iter().filter(|t| t["durum"] != "bitti").filter_map(|t| t["aciklama"].as_str().map(String::from)).collect::<Vec<_>>();
+                        let note = log.note(&request, &open, &failed_checks);
+                        (log, note)
+                    })
+                    .await;
+                    if let Ok((log, note)) = noted {
+                        turn_log = log;
+                        review = Some(self_review::Review {
+                            answer: round_text.clone(),
+                            note: note.clone(),
+                            first_round: round + 1,
+                            mark: turn_log.mark(),
+                            tokens_before: total_gen_tok,
+                            row: db_tool_history.len(),
+                            started: std::time::Instant::now(),
+                        });
+                        keep_text(&mut db_tool_history, &round_text, Some(&note)).await;
+                        messages.push(json!({ "role": "assistant", "content": round_text }));
+                        append_user_message_merged(&mut messages, &note);
+                        // Düzeltmeden sonra aynı komutu yeniden çalıştırmak tekrar sayılmaz.
+                        progress.reset_seen();
+                        rep_guard.reset_calls();
+                        if let Some(sentence) = sentence_buf.flush() {
+                            push(Bytes::from(format!("data: {}\n\n", json!({ "type": "tts_sentence", "sentence": sentence }))));
+                        }
+                        push(Bytes::from_static(b"data: {\"type\":\"self_review\",\"phase\":\"started\"}\n\n"));
+                        push(Bytes::from_static(b"data: {\"type\":\"agent_choice\",\"content\":\"\\n\\n\"}\n\n"));
+                        continue;
                     }
                 }
                 final_round_text = round_text.clone();
@@ -852,6 +896,12 @@ pub(super) async fn api_send_message(
                 .map(|(cid, name, args, _)| (cid.clone(), name.clone(), args.clone()))
                 .collect();
             let prev_hist_len = db_tool_history.len();
+            let before_tools = if review_on {
+                let (st, sid, calls) = (state_bg.clone(), sid_bg.clone(), round_call_snapshot.clone());
+                tokio::task::spawn_blocking(move || self_review::look_before(&st, &sid, &calls)).await.unwrap_or_default()
+            } else {
+                Default::default()
+            };
             let ctx_usage_pct = round_live_ctx
                 .saturating_mul(100)
                 .checked_div(ctx_size)
@@ -873,6 +923,9 @@ pub(super) async fn api_send_message(
                 &mut db_tool_history,
             )
             .await;
+            if review_on {
+                turn_log.record(before_tools, &round_call_snapshot, &db_tool_history[prev_hist_len..]);
+            }
             if db_tool_history.len() == prev_hist_len {
                 // Araç başlamadan durduruldu: bu bölümün metni başka hiçbir yerde kalmaz.
                 final_round_text = round_text.clone();
@@ -955,6 +1008,9 @@ pub(super) async fn api_send_message(
                 }
                 turn_mutated_paths.push(p);
             }
+            if review.as_ref().is_some_and(|r| round + 1 >= r.first_round + self_review::MAX_REVIEW_ROUNDS) {
+                forced_finish.get_or_insert_with(|| format!("Kendini denetleme en çok {} adım sürer", self_review::MAX_REVIEW_ROUNDS));
+            }
             if round + 1 == max_agent_rounds {
                 forced_finish.get_or_insert_with(|| format!("Maksimum araç turu sınırına ({max_agent_rounds} tur) ulaşıldı"));
             }
@@ -1016,6 +1072,19 @@ pub(super) async fn api_send_message(
             }
         }
 
+        if let Some(r) = &review {
+            let (tool_calls, files_changed) = turn_log.since(r.mark);
+            let event = json!({
+                "type": "self_review",
+                "phase": "finished",
+                "completed": !had_stream_error && !final_round_text.trim().is_empty() && !job_bg.inner.lock().unwrap_or_else(|e| e.into_inner()).cancelled,
+                "tool_calls": tool_calls,
+                "files_changed": files_changed,
+                "output_tokens": total_gen_tok.saturating_sub(r.tokens_before),
+                "duration_ms": r.started.elapsed().as_millis() as u64
+            });
+            push(Bytes::from(format!("data: {event}\n\n")));
+        }
         if let Some(rem_sentence) = sentence_buf.flush() {
             let ev_s = json!({
                 "type": "tts_sentence",
@@ -1156,11 +1225,28 @@ pub(super) async fn api_send_message(
             })
             .await;
         }
-        let assistant_to_save = if db_tool_history.is_empty() {
+        let mut assistant_to_save = if db_tool_history.is_empty() {
             full_text.clone()
         } else {
             final_round_text.clone()
         };
+        // Sohbete yazılan son satır. Denetim yalnızca söz söylediyse denetlenen yanıtla birlikte tek satır olur.
+        let mut saved_text = assistant_to_save.clone();
+        let mut merge_review: Option<(String, String)> = None;
+        if let Some(r) = review.filter(|r| db_tool_history.len() == r.row + 1) {
+            db_tool_history.pop();
+            if assistant_to_save.trim().is_empty() {
+                // Durdurulan ya da hata veren denetim iz bırakmaz: geçerli olan, kullanıcının gördüğü yanıttır.
+                messages.pop_if(|m| m["role"] == "user" && m["content"] == json!(r.note));
+                assistant_to_save = r.answer.clone();
+                saved_text = r.answer.clone();
+                merge_review = Some((r.answer, String::new()));
+            } else {
+                assistant_to_save = assistant_to_save.trim_start().to_string();
+                saved_text = format!("{}\n\n{assistant_to_save}", r.answer);
+                merge_review = Some((r.answer, r.note));
+            }
+        }
         // Episodic Memory: çok adımlı başarılı görevleri 0-LLM maliyetle kaydet
         if !was_cancelled && !had_stream_error && total_tool_calls >= 2 && !turn_tools_used.is_empty() {
             let ep_db = state_bg.paths.memory_db.clone();
@@ -1171,7 +1257,7 @@ pub(super) async fn api_send_message(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| content_bg.chars().take(280).collect());
             let ep_tools = turn_tools_used.clone();
-            let ep_lessons: String = assistant_to_save.trim().chars().take(500).collect();
+            let ep_lessons: String = saved_text.trim().chars().take(500).collect();
             tokio::task::spawn_blocking(move || {
                 let _ = minus_memory::record_episodic_run(
                     &ep_db,
@@ -1220,7 +1306,7 @@ pub(super) async fn api_send_message(
             let llm_user_save = llm_user_text_bg.clone();
             let tools_save = db_tool_history.clone();
             let reasoning_save = full_reasoning.clone();
-            let asst_save = assistant_to_save.clone();
+            let asst_save = saved_text;
             let save_ok = tokio::task::spawn_blocking(move || {
                 if user_msg_persisted_in_db {
                     let _ = finalize_turn_assistant_message(
@@ -1233,6 +1319,9 @@ pub(super) async fn api_send_message(
                         actual_in as i64,
                         actual_out as i64,
                     );
+                    if let Some((answer, note)) = merge_review {
+                        self_review::merge_saved_rows(&db_path, &sid_save, &answer, &note);
+                    }
                 } else {
                     save_direct_turn_to_session_db_with_llm_user(
                         &db_path,

@@ -16,6 +16,7 @@ data/embed-config.json
 data/memory-extract-config.json
 data/tarayici-ayar.json
 data/io_guard.json
+data/self-review-config.json
 
 # === Tarayıcı Profilleri, Önbellekler ve Çalışma Veritabanları ===
 data/veri/cdp-profile/

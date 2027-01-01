@@ -76,6 +76,7 @@ async fn text_written_before_a_failed_file_check_is_saved() {
         json!({ "content": "IKINCI" }),
     ];
     let chat = LongChat::with_engine("dogrulama", 0, scripted_engine(32768, answers).await).await;
+    review_off(&chat.state);
     let events = chat.send("dosyayı yaz").await;
     assert!(events.contains("\"passed\":false"), "{events}");
     let texts: Vec<Value> = rows(&chat).iter().map(|m| m["content"].clone()).collect();

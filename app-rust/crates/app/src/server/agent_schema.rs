@@ -380,6 +380,8 @@ pub(super) fn load_session_messages(session_db: &Path, sid: &str, summary: Optio
     let mut out: Vec<Value> = Vec::with_capacity(raw_msgs.len());
     let mut expected_tool_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut active_tc_start_idx: Option<usize> = None;
+    // Denetim notu, ancak ardından modelin bir sözü geldiyse geçmişte yer alır (canlı turla aynı).
+    let mut review_note: Option<String> = None;
 
     let flush_incomplete_tc = |out: &mut Vec<Value>,
                                expected: &mut std::collections::HashSet<String>,
@@ -399,6 +401,7 @@ pub(super) fn load_session_messages(session_db: &Path, sid: &str, summary: Optio
         match role {
             "user" => {
                 flush_incomplete_tc(&mut out, &mut expected_tool_ids, &mut active_tc_start_idx);
+                review_note = None;
                 let content = v
                     .get("llm_content")
                     .and_then(|x| x.as_str())
@@ -413,7 +416,18 @@ pub(super) fn load_session_messages(session_db: &Path, sid: &str, summary: Optio
             }
             "assistant" => {
                 flush_incomplete_tc(&mut out, &mut expected_tool_ids, &mut active_tc_start_idx);
+                if let Some(note) = review_note.take() {
+                    out.push(json!({ "role": "user", "content": note }));
+                }
                 let content = extract_message_content_text(&v);
+                if let Some((answer, note, criticism)) = chat::self_review::split_saved_row(&content, &v["self_review"]) {
+                    out.push(json!({ "role": "assistant", "content": answer }));
+                    match criticism {
+                        Some(criticism) => out.extend([json!({ "role": "user", "content": note }), json!({ "role": "assistant", "content": criticism })]),
+                        None => review_note = Some(note),
+                    }
+                    continue;
+                }
                 let valid_tcs: Vec<Value> = v
                     .get("tool_calls")
                     .and_then(|x| x.as_array())
