@@ -39,8 +39,19 @@ pub(super) fn local_backend_turn_lock(backend_base: &str) -> Arc<tokio::sync::Mu
         .clone()
 }
 
+/// Düzey göndermeyen turların (ön okuma, sıkıştırma, zamanlanmış görev) düzeyi: ekranda modelin yanında görünen değer.
 fn default_reasoning_effort(state: &AppState, model: &str) -> String {
-    read_reasoning_effort_from_yaml(&state.paths.qwen_yaml, model).unwrap_or_else(|| "high".to_string())
+    let ini = parse_ini_sections(&fs::read_to_string(&state.paths.modeller_ini).unwrap_or_default());
+    let shown = match ini.get(model) {
+        Some(section) => section.get("reasoning-effort").cloned(),
+        None => minus_agent::find_strata_config_for_model(model).and_then(|c| c["effort"].as_str().map(str::to_string)),
+    };
+    shown
+        .map(|level| level.trim().to_ascii_lowercase())
+        .map(|level| if level == "none" { "off".into() } else { level })
+        .filter(|level| matches!(level.as_str(), "off" | "low" | "medium" | "high" | "xhigh"))
+        .or_else(|| read_reasoning_effort_from_yaml(&state.paths.qwen_yaml, model))
+        .unwrap_or_else(|| "high".to_string())
 }
 
 fn next_session_turn_epoch(sid: &str) -> u64 {
@@ -381,7 +392,10 @@ pub(super) async fn api_send_message(
         let cloud_provider = backend.cloud_provider.clone();
         let ctx_size = resolve_ctx_size(&state_bg, &backend, ctx_size).await;
         let compaction_pct = read_compaction_threshold_from_yaml(&state_bg.paths.qwen_yaml, &active_model);
-        let max_tokens_cfg = read_max_tokens_from_yaml(&state_bg.paths.qwen_yaml, &active_model);
+        let max_tokens_cfg = match &cloud_provider {
+            Some(cloud) => Some(cloud.max_tokens).filter(|&n| n > 0),
+            None => read_max_tokens_from_yaml(&state_bg.paths.qwen_yaml, &active_model),
+        };
         let compaction_trigger = compaction::trigger_tokens(ctx_size, compaction_pct);
         let tools_schema = builtin_agent_tools_schema();
         let tools_tok: u64 = if tools_schema.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
@@ -1445,6 +1459,10 @@ pub(super) fn escalate_effort(cur: &str) -> String {
         other => other.to_string(),
     }
 }
+
+#[cfg(test)]
+#[path = "ayar_testleri.rs"]
+mod ayar_testleri;
 
 #[cfg(test)]
 mod tests {

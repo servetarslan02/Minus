@@ -637,6 +637,10 @@ pub(super) async fn api_models_configure(
         }
     }
 
+    if let Err(e) = minus_agent::validate_strata_patch(&body) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response();
+    }
+
     let explicit_cfg = if let Some(raw_cfg) = get_str_field("strata_config_path").filter(|s| !s.is_empty() && !id.is_empty()) {
         let p = PathBuf::from(&raw_cfg);
         let Ok(canon) = std::fs::canonicalize(&p) else {
@@ -765,6 +769,7 @@ pub(super) async fn api_models_configure(
 
     let mut strata_note: Option<String> = None;
     let mut strata_cfg_updated: Option<Value> = None;
+    let mut restart_required = false;
     if !id.is_empty() && is_strata_id {
         let resolved_cfg = explicit_cfg.or_else(|| {
             find_strata_config_for_model(&id)
@@ -782,6 +787,9 @@ pub(super) async fn api_models_configure(
             }
         }
 
+        restart_required = strata_cfg_updated.as_ref().is_some_and(|c| c["needs_restart"] == true)
+            && resolved_cfg.as_deref().is_some_and(minus_agent::strata_mgr::is_active_strata_config)
+            && port_open(state.paths.strata_port);
         let restart_strata = body
             .get("restart_strata")
             .and_then(|v| v.as_bool())
@@ -861,8 +869,13 @@ pub(super) async fn api_models_configure(
                 });
             }
         } else if strata_cfg_updated.is_some() {
-            strata_note = Some("Strata yapılandırması doğrudan güncellendi.".to_string());
+            strata_note = Some(if restart_required {
+                "Kaydedildi. Model yeniden başlatılınca geçerli olur.".to_string()
+            } else {
+                "Kaydedildi.".to_string()
+            });
         }
+        restart_required &= !started_server;
     }
 
     if (activate || load_vram) && !id.is_empty() && !is_strata_id {
@@ -895,6 +908,7 @@ pub(super) async fn api_models_configure(
         }
         if port_open(state.paths.llama_port) {
             load_triggered = true;
+            reread_llama_settings(&state.http, &state.paths.llama_base()).await;
             let res = state
                 .http
                 .post(format!("{}/models/load", state.paths.llama_base()))
@@ -955,10 +969,18 @@ pub(super) async fn api_models_configure(
         "strata_running": port_open(state.paths.strata_port),
         "strata_managed": is_strata_managed_by_minus(&state),
         "strata_config": strata_cfg_updated,
+        "restart_required": restart_required,
         "note": strata_note.map(Value::String).unwrap_or(Value::Null),
         "error": load_error
     }))
     .into_response()
+}
+
+/// llama-server `modeller.ini` dosyasını yalnızca açılırken okur; bu istek olmadan, açıkken değişen ayar eski hâliyle yüklenir.
+async fn reread_llama_settings(http: &reqwest::Client, base: &str) {
+    if let Err(e) = http.get(format!("{base}/models?reload=1")).timeout(Duration::from_secs(20)).send().await {
+        eprintln!("[minus-llama] ayar dosyası yeniden okutulamadı: {e}");
+    }
 }
 
 fn warm_up_if_started(state: &Arc<AppState>, result: &Value) {
@@ -1479,6 +1501,38 @@ mod tests {
         std::fs::write(&yaml, "models: {a: {max_tokens: 1}}\n").unwrap();
         assert!(update_model_in_yaml(&yaml, "a", false, Some("5"), None, None, None, None, None).is_err(), "kaydedilemeyen ayar başarı sayılmaz");
         let _ = std::fs::remove_file(&yaml);
+    }
+
+    #[tokio::test]
+    async fn llama_reads_the_changed_settings_before_it_loads_a_model() {
+        use super::*;
+        let (base, dir) = crate::server::tests::make_test_state("llama_ayar");
+        let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (list, load) = (calls.clone(), calls.clone());
+        let app = Router::new()
+            .route("/models", get(move |uri: axum::http::Uri| { list.lock().unwrap().push(uri.to_string()); async { "{}" } }))
+            .route("/models/load", post(move || { load.lock().unwrap().push("yükle".into()); async { "{}" } }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut paths = base.paths.clone();
+        paths.llama_port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let state = Arc::new(AppState {
+            paths,
+            http: Client::new(),
+            metrics_lock: Mutex::new(()),
+            supervisor: ProcessSupervisor::new(),
+            active_streams: Mutex::new(HashMap::new()),
+            live_metrics: Mutex::new(LiveMetrics::default()),
+        });
+        let save = |body: Value| api_models_configure(State(state.clone()), Json(body));
+        assert_eq!(save(json!({ "id": "yerel", "ctx-size": "16384", "activate": true })).await.status(), StatusCode::OK);
+        assert_eq!(*calls.lock().unwrap(), ["/models?reload=1", "yükle"]);
+        // Motorun tanımadığı değer hiçbir dosyaya yazılmaz.
+        let ini = fs::read_to_string(&state.paths.modeller_ini).unwrap();
+        assert_eq!(save(json!({ "id": "yerel", "ctx-size": "8192", "strata_prefill": "abc" })).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(fs::read_to_string(&state.paths.modeller_ini).unwrap(), ini);
+        server.abort();
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

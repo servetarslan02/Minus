@@ -230,12 +230,29 @@ pub(super) async fn resolve_ctx_size(state: &Arc<AppState>, backend: &Backend, c
         return cloud.context_size.max(8192);
     }
     if !backend.use_strata {
-        return configured;
+        return llama_chat_ctx(state, &backend.request_model, configured).await;
     }
     let port = state.paths.strata_port;
     let loaded = fetch_strata_loaded_ctx(&state.http, port).await;
     let monitored = fetch_strata_monitor_json_fresh(&state.http, port, false).await.and_then(|m| m.pointer("/context/maxTokens")?.as_u64());
     [loaded, monitored].into_iter().flatten().filter(|&v| v > 0).min().unwrap_or(configured)
+}
+
+/// llama-server bağlamı aynı anda yanıtlanan isteklere böler; bir sohbete düşen payı kendisi bildirir.
+async fn llama_chat_ctx(state: &Arc<AppState>, model: &str, configured: u64) -> u64 {
+    let reported = async {
+        let url = format!("{}/v1/models", state.paths.llama_base());
+        let list: Value = state.http.get(url).timeout(Duration::from_secs(2)).send().await.ok()?.json().await.ok()?;
+        let entry = list["data"].as_array()?.iter().find(|m| m["id"] == model)?.clone();
+        entry["context_length"].as_u64().or_else(|| entry.pointer("/meta/n_ctx")?.as_u64()).filter(|&n| n > 0)
+    };
+    if let Some(ctx) = reported.await {
+        return ctx.min(configured);
+    }
+    let ini = parse_ini_sections(&fs::read_to_string(&state.paths.modeller_ini).unwrap_or_default());
+    let setting = |key: &str| [model, "*"].iter().find_map(|section| ini.get(*section)?.get(key).cloned());
+    let slots = setting("parallel").and_then(|n| n.parse::<u64>().ok()).filter(|&n| n > 0).unwrap_or(1);
+    if setting("kv-unified").is_some_and(|v| matches!(v.as_str(), "true" | "on" | "1")) { configured } else { configured / slots }
 }
 
 /// Sohbetin son bağlam uzunluğu ve ölçülen gerçek/tahmini belirteç oranı.

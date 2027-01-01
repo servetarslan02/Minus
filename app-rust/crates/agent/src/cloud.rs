@@ -35,6 +35,9 @@ pub struct CloudProviderConfig {
     pub model: String,
     #[serde(default = "default_ctx")]
     pub context_size: u64,
+    /// Bu sağlayıcının en uzun yanıtı; 0 ise sınırı sağlayıcı koyar. Yerel modelin sınırı buluta gitmez.
+    #[serde(default)]
+    pub max_tokens: u64,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -52,6 +55,7 @@ impl std::fmt::Debug for CloudProviderConfig {
             .field("account_id", &self.account_id)
             .field("model", &self.model)
             .field("context_size", &self.context_size)
+            .field("max_tokens", &self.max_tokens)
             .field("enabled", &self.enabled)
             .field("active", &self.active)
             .finish()
@@ -142,6 +146,7 @@ impl CloudProviderConfig {
             "has_account_id": !self.account_id.trim().is_empty(),
             "model": self.resolved_model(),
             "context_size": self.context_size,
+            "max_tokens": self.max_tokens,
             "enabled": self.enabled,
             "active": self.active,
             "env_detected": env_detected,
@@ -164,6 +169,7 @@ fn seed_defaults() -> Vec<CloudProviderConfig> {
             account_id: String::new(),
             model: default_model_for("gemini").into(),
             context_size: 1_000_000,
+            max_tokens: 0,
             enabled: false,
             active: false,
         },
@@ -176,6 +182,7 @@ fn seed_defaults() -> Vec<CloudProviderConfig> {
             account_id: String::new(),
             model: default_model_for("openai").into(),
             context_size: 128_000,
+            max_tokens: 0,
             enabled: false,
             active: false,
         },
@@ -188,6 +195,7 @@ fn seed_defaults() -> Vec<CloudProviderConfig> {
             account_id: String::new(),
             model: default_model_for("anthropic").into(),
             context_size: 200_000,
+            max_tokens: 0,
             enabled: false,
             active: false,
         },
@@ -200,6 +208,7 @@ fn seed_defaults() -> Vec<CloudProviderConfig> {
             account_id: String::new(),
             model: default_model_for("cloudflare").into(),
             context_size: 128_000,
+            max_tokens: 0,
             enabled: false,
             active: false,
         },
@@ -2016,6 +2025,7 @@ mod tests {
             api_key: "sk-super-secret-redirect-test".into(),
             model: "test".into(),
             context_size: 4096,
+            max_tokens: 0,
             active: true,
             enabled: true,
         };
@@ -2042,6 +2052,7 @@ mod tests {
             account_id: String::new(),
             model: "gpt-4o".into(),
             context_size: 128_000,
+            max_tokens: 0,
             enabled: true,
             active: true,
         };
