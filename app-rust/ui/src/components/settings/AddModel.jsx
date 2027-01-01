@@ -32,7 +32,7 @@ export function PathField({ label, value, onChange, placeholder, from, span = 6,
       <span>{label}</span>
       <div className="flex gap-1.5">
         <input aria-label={label} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} className="ui-input min-w-0 flex-1 font-mono !text-[12px]" />
-        <Button aria-label={`${label}: dosya seç`} title="Dosya seç" className="!h-[34px] !px-2.5" onClick={async () => { const p = await pickPath("file", label, value || from, toast); if (p) onChange(p); }}>
+        <Button aria-label={`${label}: dosya seç`} title="Dosya seç" className="!px-2.5" onClick={async () => { const p = await pickPath("file", label, value || from, toast); if (p) onChange(p); }}>
           <FolderOpen className="w-3.5 h-3.5" />
         </Button>
       </div>
@@ -102,10 +102,10 @@ export default function AddModel({ startPath = "", port, toast, onAdded }) {
             <input autoFocus value={path} onChange={(e) => setPath(e.target.value)} onKeyDown={(e) => e.key === "Enter" && runScan()} placeholder="D:\modeller\qwen4-35b-a3b" className="ui-input font-mono !text-[12.5px]" />
           </Field>
         </div>
-        <Button className="!h-[34px]" onClick={async () => { const p = await pickPath("folder", "Model klasörünü seç", path, toast); if (p) runScan(p); }}>
+        <Button onClick={async () => { const p = await pickPath("folder", "Model klasörünü seç", path, toast); if (p) runScan(p); }}>
           <FolderOpen className="w-3.5 h-3.5" /> Klasör seç
         </Button>
-        <Button className="!h-[34px]" disabled={Boolean(busy) || !path.trim()} onClick={() => runScan()}>{busy === "scan" ? "Taranıyor" : "Tara"}</Button>
+        <Button disabled={Boolean(busy) || !path.trim()} onClick={() => runScan()}>{busy === "scan" ? "Taranıyor" : "Tara"}</Button>
       </div>
       {error && <Notice tone="danger">{error}</Notice>}
       {builds.map((b) => (

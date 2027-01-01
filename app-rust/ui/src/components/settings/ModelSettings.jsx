@@ -44,15 +44,15 @@ function SsdCard({ toast }) {
     <Module id="ssd" sub={!guard ? "Okunuyor" : config.enabled ? `Açık, en çok ${config.max_mb_s} MB/sn` : "Kapalı"} actions={t && (t.pause_count > 0 || t.peak_mb_s > 0) && <Button variant="ghost" onClick={() => change({ reset_stats: true })}>Ölçümü sıfırla</Button>}>
       <Row id="ssd-guard" title="SSD koruması" desc="Model yüklenirken disk ısınmasın diye hızı sınırlar.">
         {t?.throttling && <span className="set-tag" data-tone="warn">Yavaşlatıyor</span>}
-        <Switch label="SSD koruması" checked={config.enabled} disabled={busy || !guard} onChange={(v) => change({ enabled: v })} />
+        {guard && <Switch label="SSD koruması" checked={config.enabled} disabled={busy} onChange={(v) => change({ enabled: v })} />}
       </Row>
       <Row id="ssd-limit" title="En yüksek disk hızı" desc="25 ile 1200 arası, önerilen 800.">
-        <Choices label="En yüksek disk hızı" value={config.max_mb_s ?? 800} disabled={busy || !guard} onChange={setLimit} options={SSD_LIMITS} />
-        <OtherValue label="En yüksek disk hızı" value={config.max_mb_s ?? 800} options={SSD_LIMITS} onCommit={setLimit} disabled={busy || !guard} />
+        <Choices label="En yüksek disk hızı" value={config.max_mb_s} disabled={busy || !guard} onChange={setLimit} options={SSD_LIMITS} />
+        <OtherValue label="En yüksek disk hızı" value={config.max_mb_s} options={SSD_LIMITS} onCommit={setLimit} disabled={busy || !guard} />
         <span className="set-unit">MB/sn</span>
       </Row>
       <Row id="ssd-priority" title="Motoru düşük öncelikte çalıştır" desc="SSD koruması açıkken Windows ve tarayıcı akıcı kalır.">
-        <Switch label="Motoru düşük öncelikte çalıştır" checked={config.low_priority ?? true} disabled={busy || !guard} onChange={(v) => change({ low_priority: v })} />
+        {guard && <Switch label="Motoru düşük öncelikte çalıştır" checked={config.low_priority} disabled={busy} onChange={(v) => change({ low_priority: v })} />}
       </Row>
       {t && (
         <p className="set-note pt-3">

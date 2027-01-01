@@ -29,7 +29,7 @@ function TestResult({ test }) {
 export default function V4RagEmbedConfigCard({ embedCfg, setEmbedCfg, embedTest, busy, testEmbedCfg, saveEmbedCfg, changed, source, children }) {
   const { provider } = embedCfg;
   const input = (key, label, span, more) => (
-    <Field label={label} span={span}>
+    <Field wide label={label} span={span}>
       <input value={embedCfg[key]} onChange={(e) => setEmbedCfg((p) => ({ ...p, [key]: e.target.value }))} className="ui-input" {...more} />
     </Field>
   );
@@ -47,7 +47,7 @@ export default function V4RagEmbedConfigCard({ embedCfg, setEmbedCfg, embedTest,
       }
     >
       <div className="set-form" data-setting="embed">
-        <Field label="Kaynak" span={provider === "auto" ? 4 : 6} hint={keys ? `Gemini: ${embedCfg.gemini_env_keys_count || "yok"}${embedCfg.gemini_env_keys_count ? " anahtar" : ""}. Cloudflare: ${embedCfg.cloudflare_env_ready ? "hazır" : "yok"}.` : ""}>
+        <Field wide label="Kaynak" span={provider === "auto" ? 4 : 6} hint={keys ? `Gemini: ${embedCfg.gemini_env_keys_count || "yok"}${embedCfg.gemini_env_keys_count ? " anahtar" : ""}. Cloudflare: ${embedCfg.cloudflare_env_ready ? "hazır" : "yok"}.` : ""}>
           <select value={provider} onChange={(e) => setEmbedCfg((p) => ({ ...p, provider: e.target.value }))} className="ui-input">
             {PROVIDERS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
           </select>

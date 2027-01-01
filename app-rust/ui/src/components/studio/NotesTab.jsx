@@ -104,11 +104,11 @@ export default function NotesTab({
               onChange={(e) => setNewTodoText(e.target.value)}
               onKeyDown={(e) => { if (e.key === "Enter" && !isBusy("addTodo") && newTodoText?.trim()) addTodo(); }}
               placeholder="Yeni iş ekle"
-              className="ui-input !h-[34px] min-w-0 flex-1"
+              className="ui-input min-w-0 flex-1"
             />
-            <Button className="!h-[34px]" disabled={isBusy("addTodo") || !newTodoText?.trim()} onClick={addTodo}>Ekle</Button>
+            <Button disabled={isBusy("addTodo") || !newTodoText?.trim()} onClick={addTodo}>Ekle</Button>
           </div>
-          {visibleTodos.length === 0 && <Empty title={todoFilter === "done" ? "Biten iş yok" : "Açık iş yok"} />}
+          {visibleTodos.length === 0 && <Empty title={todoFilter === "done" ? "Biten iş yok" : "Yapılacak işi yukarıdan ekle"} />}
           <More items={visibleTodos} first={8} noun="iş" reset={todoFilter} render={(item, idx) => {
             const done = isTodoDone(item);
             const title = item?.aciklama || item?.title || item?.text || (typeof item === "string" ? item : "Adsız iş");
@@ -173,7 +173,7 @@ export default function NotesTab({
             {noteName || noteContent ? (
               <>
                 <div className="set-split-bar">
-                  <input value={noteName} aria-label="Not adı" onChange={(e) => setNoteName(e.target.value)} placeholder="not-adi.md" className="ui-input !h-8 min-w-0 flex-1" />
+                  <input value={noteName} aria-label="Not adı" onChange={(e) => setNoteName(e.target.value)} placeholder="not-adi.md" className="ui-input min-w-0 flex-1" />
                   {noteVersions.length > 0 && noteName === savedNote.name && (
                     <PanelMenu
                       label="Notun geçmişi"

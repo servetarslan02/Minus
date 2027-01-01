@@ -279,7 +279,7 @@ export default function CloudProvidersCard({ cloud }) {
             </Field>
           ))}
           <div data-span={2} className="flex justify-end">
-            <Button type="submit" variant="primary" className="!h-[34px]" disabled={Boolean(busyMap.custom) || !customForm.id.trim() || !customForm.base_url.trim()}>Ekle</Button>
+            <Button type="submit" variant="primary" disabled={Boolean(busyMap.custom) || !customForm.id.trim() || !customForm.base_url.trim()}>Ekle</Button>
           </div>
         </form>
       </Module>

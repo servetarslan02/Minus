@@ -8,7 +8,7 @@ import { copyText } from "../../utils/clipboard.js";
 import { MODULE } from "./sections.js";
 
 /** Renkli simge kutusu: başlıkta, kartta ve pencerede aynı şeyi aynı renkle gösterir. */
-export function Tile({ icon: Icon, tone = "gray", size = 34 }) {
+export function Tile({ icon: Icon, tone = "gray", size = 28 }) {
   return (
     <span className="set-tile" data-tone={tone} style={{ width: size, height: size, borderRadius: Math.round(size * 0.3) }} aria-hidden="true">
       <Icon style={{ width: size * 0.54, height: size * 0.54 }} strokeWidth={1.9} />
@@ -102,8 +102,12 @@ export function Sheet({ title, sub, icon, wide = false, footer, onClose, childre
   );
 }
 
+/** Sayfanın yenileme düğmesi; başlık satırının sonunda durur, kaydırınca kartların üstüne binmez. */
+export const PageTools = createContext(null);
+
 /** Ana başlığın sayfası: üstte adı, altında iki sütun kart. */
 export function SectionPage({ title, desc, actions, left, right, children }) {
+  const tools = useContext(PageTools);
   return (
     <div className="set-page">
       <header className="set-page-head">
@@ -111,7 +115,7 @@ export function SectionPage({ title, desc, actions, left, right, children }) {
           <h2>{title}</h2>
           {desc && <p>{desc}</p>}
         </div>
-        {actions && <div className="set-actions">{actions}</div>}
+        {(actions || tools) && <div className="set-actions">{actions}{tools}</div>}
       </header>
       {children}
       {left && (
@@ -273,10 +277,10 @@ export function Range({ value, onChange, min, max, step, digits = 2, label, disa
   );
 }
 
-/** Üstünde adı yazan form alanı. */
-export function Field({ label, hint, span, children }) {
+/** Üstünde adı yazan form alanı. `wide`: dar kartta satırın tamamını alır, uzun değer kesilmez. */
+export function Field({ label, hint, span, wide = false, children }) {
   return (
-    <label className="set-field" data-span={span}>
+    <label className="set-field" data-span={span} data-wide={wide || undefined}>
       <span>{label}</span>
       {children}
       {hint && <small>{hint}</small>}

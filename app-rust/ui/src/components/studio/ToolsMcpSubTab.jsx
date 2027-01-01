@@ -89,7 +89,7 @@ export default function ToolsMcpSubTab({
               const command = m.url || `${m.command || ""} ${Array.isArray(m.args) ? m.args.join(" ") : m.args || ""}`.trim();
               const state = !on ? "Kapalı" : m.url ? "Açık" : warm ? (warm.busy ? "Çalışıyor" : `Bağlı, ${warm.call_count || 0} çağrı`) : "Gerektiğinde açılır";
               return (
-                <div key={m.name} className="set-item cv-row py-2.5">
+                <div key={m.name} className="set-item cv-row py-1.5">
                   <Checkbox checked={selectedMcps.includes(m.name)} label={`${m.name} seç`} onChange={(val) => setSelectedMcps((prev) => (val ? [...prev, m.name] : prev.filter((x) => x !== m.name)))} />
                   <Mark state={warm && on ? "on" : "off"} />
                   <div className="min-w-0 flex-1">
@@ -131,7 +131,7 @@ export default function ToolsMcpSubTab({
               <Field label="Komut" span={2}>
                 <input value={mcpForm.command} onChange={(e) => setMcpForm({ ...mcpForm, command: e.target.value })} placeholder="npx" className="ui-input font-mono" />
               </Field>
-              <Field label="Parametreler" span={5}>
+              <Field wide label="Parametreler" span={5}>
                 <input value={mcpForm.args} onChange={(e) => setMcpForm({ ...mcpForm, args: e.target.value })} placeholder="-y @modelcontextprotocol/server-github" className="ui-input font-mono" />
               </Field>
             </>
@@ -141,7 +141,7 @@ export default function ToolsMcpSubTab({
             </Field>
           )}
           <div data-span={2} className="flex justify-end">
-            <Button type="submit" variant="primary" className="!h-[34px]" disabled={isBusy("saveMcp") || !mcpForm.name.trim()}>Ekle</Button>
+            <Button type="submit" variant="primary" disabled={isBusy("saveMcp") || !mcpForm.name.trim()}>Ekle</Button>
           </div>
         </form>
       </Module>

@@ -4,7 +4,7 @@ import { Button } from "../ui.jsx";
 import BackupsSubTab from "./BackupsSubTab.jsx";
 import { Empty, Facts, Many, Module, Notice, Output, Row } from "../settings/kit.jsx";
 
-export default function SystemHistorySubTab({ fileHist, snapshotCount, said, backupsTaken, cacheStats, scanRetention, loadFileHist, runAutoClean, backupAll, loadCacheStats, clearToolCache, undoFile, runQuickAction, quickOut, isBusy }) {
+export default function SystemHistorySubTab({ page, fileHist, snapshotCount, said, backupsTaken, cacheStats, scanRetention, loadFileHist, runAutoClean, backupAll, loadCacheStats, clearToolCache, undoFile, runQuickAction, quickOut, isBusy }) {
   const [ran, setRan] = useState("");
   const quick = (kind) => {
     setRan(kind);
@@ -12,7 +12,7 @@ export default function SystemHistorySubTab({ fileHist, snapshotCount, said, bac
   };
   const told = (at) => said[at] && <Notice>{said[at]}</Notice>;
   const result = (kind) => ran === kind && !isBusy(`qa_${kind}`) && quickOut && <Output text={quickOut} className="my-3" />;
-  return (
+  if (page === "maintenance") return (
     <>
       <Module id="backups" sub="Hafıza, sohbetler, beceriler, notlar ve ayarlar">
         <div data-setting="backup">
@@ -40,6 +40,10 @@ export default function SystemHistorySubTab({ fileHist, snapshotCount, said, bac
         </Row>
         {told("care")}
       </Module>
+    </>
+  );
+  return (
+    <>
       <Module id="cache" sub={`${cacheStats?.entries ?? 0} kayıt, %${cacheStats?.hit_rate_pct ?? 0} kullanıldı`} actions={<><Button variant="ghost" onClick={loadCacheStats}>Yenile</Button><Button variant="danger" onClick={clearToolCache}>Boşalt</Button></>}>
         <div data-setting="tool-cache" className="py-3">
           <Facts items={[["Kayıt", cacheStats?.entries ?? 0], ["Kullanılma", `%${cacheStats?.hit_rate_pct ?? 0}`], ["Aynısı bulundu", cacheStats?.hits ?? 0], ["Benzeri bulundu", cacheStats?.semantic_hits ?? 0], ["Bulunamadı", cacheStats?.misses ?? 0]]} />

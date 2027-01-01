@@ -34,7 +34,7 @@ export default function MemoryGraphSubTab({ edges, newEdge, setNewEdge, addEdge,
             </Field>
           ))}
           <div data-span={2} className="flex justify-end">
-            <Button type="submit" variant="primary" className="!h-[34px]">Ekle</Button>
+            <Button type="submit" variant="primary">Ekle</Button>
           </div>
         </form>
         <Row title="Eski hâlleri de göster" desc="Değişen bilgiler silinmez, geçmişte kalır.">

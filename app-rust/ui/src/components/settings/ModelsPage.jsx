@@ -71,19 +71,16 @@ function canStart(m, status) {
 
 function Gauge({ name, pct, detail }) {
   const p = Math.min(100, Math.max(0, Math.round(Number(pct) || 0)));
-  const r = 27;
+  const r = 13;
   const c = 2 * Math.PI * r;
   return (
     <div className="set-gauge" data-level={p >= 92 ? "full" : p >= 80 ? "high" : undefined} role="meter" aria-label={name} aria-valuenow={p} aria-valuemin={0} aria-valuemax={100}>
-      <span className="set-gauge-ring">
-        <svg width="66" height="66" viewBox="0 0 66 66" fill="none" strokeWidth="6" aria-hidden="true">
-          <circle cx="33" cy="33" r={r} className="set-gauge-track" />
-          {p > 0 && <circle cx="33" cy="33" r={r} className="set-gauge-fill" strokeLinecap="round" strokeDasharray={`${(c * p) / 100} ${c}`} transform="rotate(-90 33 33)" />}
-        </svg>
-        <b>%{p}</b>
-      </span>
+      <svg width="32" height="32" viewBox="0 0 32 32" fill="none" strokeWidth="4" aria-hidden="true">
+        <circle cx="16" cy="16" r={r} className="set-gauge-track" />
+        {p > 0 && <circle cx="16" cy="16" r={r} className="set-gauge-fill" strokeLinecap="round" strokeDasharray={`${(c * p) / 100} ${c}`} transform="rotate(-90 16 16)" />}
+      </svg>
       <span className="set-gauge-text">
-        {name}
+        <span><span className="truncate">{name}</span><b>%{p}</b></span>
         <small>{detail}</small>
       </span>
     </div>
@@ -98,7 +95,7 @@ function Hardware({ hardware, guard }) {
   const bytes = t ? (t.read_bytes_s ?? t.read_mb_s * 1048576) + (t.write_bytes_s ?? t.write_mb_s * 1048576) : 0;
   if (!gpu && !cpu && !ram) return null;
   return (
-    <div className="set-run-side">
+    <>
       <div className="set-gauges">
         {gpu && <Gauge name="Ekran belleği" pct={(gpu.vram_used_mb / gpu.vram_total_mb) * 100} detail={`${gb(gpu.vram_used_mb)} / ${gb(gpu.vram_total_mb)} GB`} />}
         {ram && <Gauge name="RAM" pct={(ram.used_gb / ram.total_gb) * 100} detail={`${ram.used_gb} / ${ram.total_gb} GB`} />}
@@ -111,7 +108,7 @@ function Hardware({ hardware, guard }) {
           {t && <span>SSD {speedText(bytes)}{!guard.config?.enabled ? ", koruma kapalı" : t.throttling ? ", yavaşlatılıyor" : `, sınır ${guard.config.max_mb_s} MB/sn`}</span>}
         </p>
       )}
-    </div>
+    </>
   );
 }
 
@@ -122,83 +119,81 @@ function RunningModel({ engine, running, candidate, status, guard, busy, engineA
   const log = engine.starting && engine.svc.log_tail?.at?.(-1);
   return (
     <section className="set-run" data-state={engine.up ? "on" : engine.starting ? "wait" : "off"} data-setting="engine-status" aria-label="Çalışan model">
-      <div className="set-run-main">
-        <div className="set-run-head">
-          <span className="set-run-icon"><ModelBrandIcon name={title} size={36} /></span>
-          <div className="min-w-0">
-            <h3 title={title}>{title}</h3>
-            <div className="set-run-state" role="status">
-              <Mark state={engine.up ? "on" : engine.starting ? "wait" : "off"} busy={engine.starting || ["reading", "generating"].includes(live?.state)} />
-              {engine.doing}
-              {(engine.up || engine.starting || shown) && <EngineTag engine={shown ? engineOf(shown) : engine.kind} />}
-              {unsaved && <span className="set-tag" data-tone="warn">Kaydedilmedi</span>}
-            </div>
+      <div className="set-run-head">
+        <span className="set-run-icon"><ModelBrandIcon name={title} size={25} /></span>
+        <div className="set-run-name">
+          <h3 title={title}>{title}</h3>
+          <div className="set-run-state" role="status">
+            <Mark state={engine.up ? "on" : engine.starting ? "wait" : "off"} busy={engine.starting || ["reading", "generating"].includes(live?.state)} />
+            {engine.doing}
+            {(engine.up || engine.starting || shown) && <EngineTag engine={shown ? engineOf(shown) : engine.kind} />}
+            {unsaved && <span className="set-tag" data-tone="warn">Kaydedilmedi</span>}
           </div>
         </div>
-        {engine.up && live?.ctx_limit > 0 && (
-          <div className="set-run-ctx">
-            <div><span>Sohbet belleği</span><b>{Number(live.ctx_used || 0).toLocaleString("tr-TR")} / {shortCtx(live.ctx_limit)}</b></div>
-            <span className="set-run-bar"><i style={{ width: `${Math.min(100, ((live.ctx_used || 0) / live.ctx_limit) * 100)}%` }} /></span>
-          </div>
-        )}
-        {engine.up && !managed && engine.kind === "strata" && <p className="set-note">Bu model Minus dışında başlatıldı.</p>}
-        {log && <p className="set-run-log" title={log}>{log}</p>}
         <div className="set-actions">
           {!engine.up && !engine.starting && shown && canStart(shown, status) && (
-            <Button variant="primary" size="md" disabled={busy} onClick={() => engineAction("start", shown)}>
-              <Play className="w-3.5 h-3.5 fill-current" /> Başlat
+            <Button variant="primary" disabled={busy} onClick={() => engineAction("start", shown)}>
+              <Play className="w-3 h-3 fill-current" /> Başlat
             </Button>
           )}
           {shown && (
-            <Button variant={engine.up ? "primary" : "secondary"} size="md" onClick={() => openModel(shown)}>
+            <Button variant={engine.up ? "primary" : "secondary"} onClick={() => openModel(shown)}>
               <SlidersHorizontal className="w-3.5 h-3.5" /> Ayarlar
             </Button>
           )}
           {engine.up && (
-            <Button size="md" disabled={busy} onClick={() => engineAction("restart", running || candidate)}>
+            <Button disabled={busy} onClick={() => engineAction("restart", running || candidate)}>
               <RotateCcw className="w-3.5 h-3.5" /> Yeniden başlat
             </Button>
           )}
           {(engine.up || engine.starting) && (
-            <Button size="md" disabled={busy} onClick={() => engineAction("stop", running || candidate)}>
+            <Button disabled={busy} onClick={() => engineAction("stop", running || candidate)}>
               <Square className="w-3 h-3" /> {engine.up ? "Durdur" : "Vazgeç"}
             </Button>
           )}
         </div>
       </div>
+      {engine.up && live?.ctx_limit > 0 && (
+        <div className="set-run-ctx">
+          <span>Sohbet belleği</span>
+          <span className="set-run-bar"><i style={{ width: `${Math.min(100, ((live.ctx_used || 0) / live.ctx_limit) * 100)}%` }} /></span>
+          <b>{Number(live.ctx_used || 0).toLocaleString("tr-TR")} / {shortCtx(live.ctx_limit)}</b>
+        </div>
+      )}
+      {engine.up && !managed && engine.kind === "strata" && <p className="set-note">Bu model Minus dışında başlatıldı.</p>}
+      {log && <p className="set-run-log" title={log}>{log}</p>}
       <Hardware hardware={status?.hardware} guard={guard} />
     </section>
   );
 }
 
-function ModelCard({ m, status, unsaved, busy, engineUp, onOpen, onStart, onFinish }) {
+/** Listedeki model: adı, altında motoru ve ölçüleri, sağda başlatma düğmesi. */
+function ModelRow({ m, status, unsaved, busy, engineUp, onOpen, onStart, onFinish }) {
   const name = modelTitle(m);
   const llama = engineOf(m) === "llama";
   const ready = llama || m.has_strata_config;
   const blocked = llama && (m.missing_on_disk ? "Dosyası diskte yok" : m.is_complete === false ? "Dosyaları eksik" : canStart(m, status) ? "" : "llama.cpp kurulu değil");
+  const warn = blocked || (!ready ? "Kurulumu bitmedi" : unsaved ? "Kaydedilmedi" : "");
+  const ctx = shortCtx(m.strata_config?.max_context ?? m.ini_config?.["ctx-size"]);
   return (
-    <div className="set-model">
-      <div className="set-model-head">
-        <span className="set-model-icon"><ModelBrandIcon name={name} size={24} /></span>
-        <button type="button" className="set-model-open" title={name} aria-label={`${name}: ayarları aç`} onClick={onOpen}>
-          <span>{name}</span>
-          {blocked ? <small><Mark state="wait" /> {blocked}</small> : !ready ? <small><Mark state="wait" /> Kurulumu bitmedi</small> : unsaved ? <small><Mark state="wait" /> Kaydedilmedi</small> : null}
-        </button>
-        <ChevronRight className="w-[18px] h-[18px] shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
-      </div>
-      <dl className="set-model-facts">
-        <div><dt>Bağlam</dt><dd>{shortCtx(m.strata_config?.max_context ?? m.ini_config?.["ctx-size"]) || "Seçilmedi"}</dd></div>
-        <div><dt>Boyut</dt><dd>{m.size_gb} GB</dd></div>
-        <div><dt>Biçim</dt><dd title={m.quant}>{m.quant || "Bilinmiyor"}</dd></div>
-      </dl>
-      <div className="set-model-foot">
-        <EngineTag engine={engineOf(m)} />
-        {ready ? (
-          <Button disabled={busy || Boolean(blocked)} onClick={onStart}>{engineUp ? "Buna geç" : "Başlat"}</Button>
-        ) : (
-          <Button onClick={onFinish}>Kurulumu tamamla</Button>
-        )}
-      </div>
+    <div className="set-list-row set-model-row">
+      <span className="set-list-logo"><ModelBrandIcon name={name} size={18} /></span>
+      <button type="button" className="set-model-open" title={name} aria-label={`${name}: ayarları aç`} onClick={onOpen}>
+        <span>{name}</span>
+        <small>
+          {warn && <span><Mark state="wait" /> {warn}</span>}
+          {!blocked && <span>{ENGINE[engineOf(m)].name}</span>}
+          {ctx && <span title="Bağlam uzunluğu">{ctx} bağlam</span>}
+          <span>{m.size_gb} GB</span>
+          {m.quant && <span title="Biçim">{m.quant}</span>}
+        </small>
+      </button>
+      {ready ? (
+        <Button disabled={busy || Boolean(blocked)} onClick={onStart}>{engineUp ? "Buna geç" : "Başlat"}</Button>
+      ) : (
+        <Button onClick={onFinish}>Kurulumu tamamla</Button>
+      )}
+      <ChevronRight className="w-4 h-4 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
     </div>
   );
 }
@@ -220,7 +215,7 @@ function Models({ models, total, query, setQuery, sort, setSort, running, render
           </div>
         )}
       </div>
-      <More items={models} first={12} step={24} noun="model" reset={`${query}|${sort}`} className="set-models" render={render} />
+      {models.length > 0 && <More items={models} first={12} step={24} noun="model" reset={`${query}|${sort}`} className="set-card set-list" render={render} />}
       {loaded && models.length === 0 && (total > 0 || !running) && (
         <div className="set-card">
           <Empty title={total ? `"${query}" adında model yok` : "Henüz model yok"} desc={total ? "" : "Model klasörünü göster; Minus dosyaları tanıyıp hazırlar. Dosyaların yerinde kalır."} action={!total && <Button variant="primary" onClick={onAdd}>Model ekle</Button>} />
@@ -239,17 +234,17 @@ function Engines({ engines, strataUpdate, openSheet }) {
         {engines.map((e) =>
           e.ready ? (
             <button key={e.id} type="button" className="set-list-row" data-open-sheet="engine" onClick={() => openSheet("engine")}>
-              <Tile icon={Zap} tone="green" size={36} />
+              <Tile icon={Zap} tone="green" size={28} />
               <span className="set-list-text">
                 {e.name}
                 <small>{strataUpdate.active ? "Güncelleniyor" : strataUpdate.hasUpdate ? "Güncelleme var" : e.installed === false ? "Kurulu değil" : e.running ? `Çalışıyor, ${e.models} model` : `${e.models} model`}</small>
               </span>
               {(strataUpdate.hasUpdate || strataUpdate.active) && <Mark state="info" label="Güncelleme var" />}
-              <ChevronRight className="w-[18px] h-[18px] shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
+              <ChevronRight className="w-4 h-4 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
             </button>
           ) : (
             <div key={e.id} className="set-list-row" aria-disabled="true">
-              <Tile icon={Cog} tone="gray" size={36} />
+              <Tile icon={Cog} tone="gray" size={28} />
               <span className="set-list-text">{e.name}<small>{e.note}</small></span>
             </div>
           ),
@@ -275,7 +270,7 @@ function CloudList({ cloud, openSheet }) {
           const active = p.id === activeId;
           return (
             <div key={p.id} className="set-list-row">
-              <span className="set-list-logo"><ModelBrandIcon name={`${p.provider} ${p.name}`} size={20} /></span>
+              <span className="set-list-logo"><ModelBrandIcon name={`${p.provider} ${p.name}`} size={17} /></span>
               <button type="button" className="set-list-text" title={p.name} onClick={() => openSheet("cloud")}>
                 <span className="truncate">{p.name}</span>
                 <small>{active ? `Kullanılıyor: ${p.model}` : p.has_key ? "Anahtar kayıtlı" : "Bağlı değil"}</small>
@@ -335,18 +330,18 @@ export default function ModelsPage({ status, modelsData, selectedModel, drafts, 
       actions={
         <>
           {onOpenCompare && models.length > 1 && (
-            <Button size="md" data-testid="open-compare-btn" data-setting="compare" onClick={onOpenCompare}>
+            <Button data-testid="open-compare-btn" data-setting="compare" onClick={onOpenCompare}>
               <Columns2 className="w-3.5 h-3.5" /> Karşılaştır
             </Button>
           )}
-          <Button size="md" variant="primary" data-open-sheet="add" onClick={() => openAdd("")}>
+          <Button variant="primary" data-open-sheet="add" onClick={() => openAdd("")}>
             <FolderPlus className="w-3.5 h-3.5" /> Model ekle
           </Button>
         </>
       }
     >
-      {update.id !== "none" && (
-        <Notice tone={update.id === "failed" ? "danger" : "info"} action={<Button onClick={() => openSheet("engine")}>{update.id === "offer" ? "İncele" : "Göster"}</Button>}>{update.title}</Notice>
+      {!["none", "offer"].includes(update.id) && (
+        <Notice tone={update.id === "failed" ? "danger" : "info"} action={<Button onClick={() => openSheet("engine")}>Göster</Button>}>{update.title}</Notice>
       )}
       <RunningModel engine={engine} running={running} candidate={candidate} status={status} guard={guard} busy={isBusy("engine")} engineAction={engineAction} openModel={open} managed={engine.svc.managed_by_minus ?? modelsData?.strata_managed} unsaved={Boolean(top && drafts[modelKey(top)])} />
       <div className="set-models-cols">
@@ -361,7 +356,7 @@ export default function ModelsPage({ status, modelsData, selectedModel, drafts, 
           loaded={Boolean(modelsData)}
           onAdd={() => openAdd("")}
           render={(m) => (
-            <ModelCard
+            <ModelRow
               key={modelKey(m)}
               m={m}
               status={status}

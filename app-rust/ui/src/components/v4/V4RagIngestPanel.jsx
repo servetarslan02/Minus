@@ -27,7 +27,7 @@ export default function V4RagIngestPanel({ ingestMode, setIngestMode, folderPath
             <span>{isFolder ? "Klasör" : "Dosya"}</span>
             <div className="flex gap-1.5">
               <input aria-label={isFolder ? "Klasör" : "Dosya"} value={path} onChange={(e) => setPath(e.target.value)} placeholder={isFolder ? "D:\\Belgeler\\Notlar" : "D:\\Belgeler\\rapor.pdf"} className="ui-input min-w-0 flex-1 font-mono !text-[12.5px]" />
-              <Button className="!h-[34px]" onClick={async () => { const p = await pickPath(isFolder ? "folder" : "file", isFolder ? "Klasör seç" : "Dosya seç", path, toast); if (p) setPath(p); }}>
+              <Button onClick={async () => { const p = await pickPath(isFolder ? "folder" : "file", isFolder ? "Klasör seç" : "Dosya seç", path, toast); if (p) setPath(p); }}>
                 <FolderOpen className="w-3.5 h-3.5" /> Seç
               </Button>
             </div>

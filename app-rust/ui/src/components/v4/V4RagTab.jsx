@@ -308,8 +308,8 @@ export default function V4RagTab({ toast, onStatusChange }) {
       <Module id="docs" sub={`${stats?.stats?.documents ?? 0} belge, arama ${stats?.embed_server_running ? "bu bilgisayarda" : cloud ? "bulutta" : "yalnız kelimeyle"}`} actions={<Button variant="ghost" onClick={loadStats}>Yenile</Button>}>
         <Facts items={[["Belge", stats?.stats?.documents ?? 0], ["Parça", stats?.stats?.chunks ?? 0], ["Arama", stats?.embed_server_running ? "bu bilgisayarda" : cloud ? "bulutta" : "yalnız kelimeyle"]]} />
         <form className="flex gap-2 py-3" data-setting="rag-search" onSubmit={(e) => { e.preventDefault(); if (!busy.search) runSearch(); }}>
-          <input value={query} aria-label="Aranacak" onChange={(e) => setQuery(e.target.value)} placeholder="Ne arıyorsun?" className="ui-input !h-[34px] min-w-0 flex-1" />
-          <Button type="submit" className="!h-[34px]" disabled={busy.search || !query.trim()}>{busy.search ? "Aranıyor" : "Ara"}</Button>
+          <input value={query} aria-label="Aranacak" onChange={(e) => setQuery(e.target.value)} placeholder="Ne arıyorsun?" className="ui-input min-w-0 flex-1" />
+          <Button type="submit" disabled={busy.search || !query.trim()}>{busy.search ? "Aranıyor" : "Ara"}</Button>
         </form>
         {searchMeta && hits.length === 0 && <Empty title="Sonuç yok" desc="Başka kelimelerle dene ya da belge ekle." />}
         {hits.map((h, i) => (

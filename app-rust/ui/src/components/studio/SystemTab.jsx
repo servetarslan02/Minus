@@ -87,7 +87,7 @@ export default function SystemTab({
   };
 
   useEffect(() => {
-    if (page !== "maintenance") return;
+    if (page !== "history") return;
     loadFileHist();
     loadCacheStats();
   }, [page]);
@@ -173,9 +173,9 @@ export default function SystemTab({
             onChange={(e) => setPsCmd(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && !isBusy("ps") && psCmd?.trim()) runPs(); }}
             placeholder="Komut yaz"
-            className="ui-input !h-9 min-w-0 flex-1 font-mono !text-[12.5px]"
+            className="ui-input min-w-0 flex-1 font-mono !text-[12.5px]"
           />
-          <Button variant="primary" className="!h-9" disabled={isBusy("ps") || !psCmd?.trim()} onClick={runPs}>{isBusy("ps") ? "Çalışıyor" : "Çalıştır"}</Button>
+          <Button variant="primary" disabled={isBusy("ps") || !psCmd?.trim()} onClick={runPs}>{isBusy("ps") ? "Çalışıyor" : "Çalıştır"}</Button>
         </div>
         <div className="flex flex-wrap items-center gap-1">
           <span className="set-note pr-1">Hazır komutlar</span>
@@ -211,6 +211,6 @@ export default function SystemTab({
     );
   }
   return (
-    <SystemHistorySubTab fileHist={fileHist} snapshotCount={snapshotCount} said={said} backupsTaken={backupsTaken} cacheStats={cacheStats} scanRetention={scanRetention} loadFileHist={loadFileHist} runAutoClean={runAutoClean} backupAll={backupAll} loadCacheStats={loadCacheStats} clearToolCache={clearToolCache} undoFile={undoFile} runQuickAction={runQuickAction} quickOut={psOut} isBusy={isBusy} />
+    <SystemHistorySubTab page={page} fileHist={fileHist} snapshotCount={snapshotCount} said={said} backupsTaken={backupsTaken} cacheStats={cacheStats} scanRetention={scanRetention} loadFileHist={loadFileHist} runAutoClean={runAutoClean} backupAll={backupAll} loadCacheStats={loadCacheStats} clearToolCache={clearToolCache} undoFile={undoFile} runQuickAction={runQuickAction} quickOut={psOut} isBusy={isBusy} />
   );
 }

@@ -304,7 +304,7 @@ export default function V4CreativeTab({ part, toast, onStatusChange, autoSpeak, 
             <input value={charForm.first_message} onChange={(e) => setCharForm({ ...charForm, first_message: e.target.value })} placeholder="İsteğe bağlı" className="ui-input" />
           </Field>
           <div data-span={3} className="flex justify-end">
-            <Button type="submit" variant="primary" className="!h-[34px]" disabled={busy.char || !charForm.name.trim()}>Karakteri kaydet</Button>
+            <Button type="submit" variant="primary" disabled={busy.char || !charForm.name.trim()}>Karakteri kaydet</Button>
           </div>
         </form>
         <Many items={characters} noun="karakter" text={(c) => `${c.name} ${c.tags || ""}`} render={(c) => itemRow(c, c.name, c.system_prompt, c.tags, deleteCharacter, c.id && <StartCharacterChat character={c} toast={toast} />)} empty={adding !== "char" && "Henüz karakter yok"} />

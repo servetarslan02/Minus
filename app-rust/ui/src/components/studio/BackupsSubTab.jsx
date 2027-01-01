@@ -18,7 +18,7 @@ const EFFECTS = [
 function PartRow({ part, checked, disabled, onToggle }) {
   const changes = partChanges(part);
   return (
-    <div className="px-4 py-3 rounded-xl bg-[var(--bg-code)] border border-[var(--border-subtle)]">
+    <div className="px-3 py-2 rounded-lg bg-[var(--bg-code)] border border-[var(--border-subtle)]">
       <div className="flex items-center gap-2.5">
         <Checkbox checked={checked} onChange={() => !disabled && onToggle()} label={`${part.label} bölümünü seç`} />
         <span className="text-xs font-semibold text-[var(--text-primary)]">{part.label}</span>
@@ -125,23 +125,25 @@ export default function BackupsSubTab({ backupAll, message, refreshKey }) {
 
   const toggle = (id) => setChosen((old) => (old.includes(id) ? old.filter((x) => x !== id) : [...old, id]));
   const restoring = busy === "restore";
+  // Seçim ya da ileti yokken ayrıntı bölümü yer tutmaz.
+  const detail = Boolean(selected || notice || message);
 
   return (
     <div className="@container">
-    <div className="my-3 rounded-xl border border-[var(--border-subtle)] overflow-hidden grid grid-cols-1 @3xl:grid-cols-12">
-      <div className="@3xl:col-span-4 min-h-0 border-b @3xl:border-b-0 @3xl:border-r border-[var(--border-subtle)] bg-[var(--bg-canvas)]/30 flex flex-col">
-        <div className="h-[52px] px-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 shrink-0">
-          <span className="text-xs font-semibold text-[var(--text-primary)]">Yedekler</span>
+    <div className={`rounded-[10px] border border-[var(--border-subtle)] overflow-hidden grid grid-cols-1 ${detail ? "@3xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]" : ""}`}>
+      <div className={`min-h-0 flex flex-col ${detail ? "border-b @3xl:border-b-0 @3xl:border-r border-[var(--border-subtle)]" : ""}`}>
+        <div className="h-10 pl-3 pr-1.5 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 shrink-0">
+          <span className="text-xs text-[var(--text-secondary)]">{backups?.length ? "Geri dönmek için birini seç" : "Yedekler"}</span>
           <div className="flex items-center gap-1.5">
-            <Button size="xs" variant="secondary" onClick={load} title="Listeyi yenile" aria-label="Listeyi yenile" className="!h-8 !w-8 !p-0 !rounded-xl">
+            <Button size="xs" variant="secondary" onClick={load} title="Listeyi yenile" aria-label="Listeyi yenile" className="!w-8 !p-0">
               <RefreshCw className="w-3.5 h-3.5" />
             </Button>
-            <Button size="xs" variant="primary" disabled={Boolean(busy)} onClick={backupAll} className="!h-8 !rounded-xl">
+            <Button size="xs" variant="primary" disabled={Boolean(busy)} onClick={backupAll}>
               <FolderArchive className="w-3.5 h-3.5" /> Yedek al
             </Button>
           </div>
         </div>
-        <div className="max-h-80 overflow-y-auto p-2.5 space-y-1">
+        <div className="max-h-72 overflow-y-auto p-1.5 space-y-0.5">
           {backups?.length === 0 && (
             <Empty title="Henüz yedek yok" desc="Minus her gün kendiliğinden bir tam yedek alır. İstersen şimdi de alabilirsin." />
           )}
@@ -155,7 +157,7 @@ export default function BackupsSubTab({ backupAll, message, refreshKey }) {
                 disabled={restoring}
                 onClick={() => open(backup)}
                 title={backup.errors?.length ? `Alınamayanlar: ${backup.errors.join("; ")}` : undefined}
-                className={`w-full text-left px-3 py-2.5 rounded-xl transition cursor-pointer flex items-center justify-between gap-2 ${
+                className={`w-full text-left px-2.5 py-1.5 rounded-lg transition cursor-pointer flex items-center justify-between gap-2 ${
                   active
                     ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
                     : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -176,31 +178,29 @@ export default function BackupsSubTab({ backupAll, message, refreshKey }) {
         </div>
       </div>
 
-      <div className="@3xl:col-span-8 min-h-0 flex flex-col">
-        <div className="max-h-96 overflow-y-auto p-4 space-y-2.5">
+      {detail && (
+      <div className="min-h-0 flex flex-col">
+        <div className="max-h-96 overflow-y-auto p-3 space-y-2">
           {message && (
-            <div className="px-4 py-2.5 rounded-xl bg-[var(--bg-code)] border border-[var(--accent-border)] text-xs text-[var(--accent-text)] break-words">
+            <div className="px-3 py-2 rounded-lg bg-[var(--bg-code)] border border-[var(--accent-border)] text-xs text-[var(--accent-text)] break-words">
               {message}
             </div>
           )}
           {notice && (
             <div
               role="status"
-              className="px-4 py-3 rounded-xl border text-xs leading-relaxed break-words flex flex-wrap items-center justify-between gap-2"
+              className="px-3 py-2 rounded-lg border text-xs leading-5 break-words flex flex-wrap items-center justify-between gap-2"
               style={notice.bad
                 ? { background: "var(--danger-soft)", borderColor: "var(--danger-border)", color: "var(--danger-text)" }
                 : { background: "var(--success-soft)", borderColor: "var(--success-border)", color: "var(--success-text)" }}
             >
               <span className="flex-1 min-w-[200px]">{notice.text}</span>
               {notice.done && (
-                <Button size="xs" variant="secondary" onClick={() => window.location.reload()} className="!h-8 !rounded-xl">
+                <Button size="xs" variant="secondary" onClick={() => window.location.reload()}>
                   Ekranı yenile
                 </Button>
               )}
             </div>
-          )}
-          {!selected && !notice && (
-            <Empty title="Listeden bir yedek seç" desc="Geri yüklemeden önce neyin silineceğini, değişeceğini ve geri geleceğini burada görürsün." />
           )}
           {busy === "preview" && <div className="text-xs text-[var(--text-muted)]">Yedek açılıyor ve denetleniyor…</div>}
           {parts && (
@@ -224,15 +224,16 @@ export default function BackupsSubTab({ backupAll, message, refreshKey }) {
           )}
         </div>
         {parts && (
-          <div className="px-4 py-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="px-3 py-2 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/35 flex flex-wrap items-center justify-between gap-2 shrink-0">
             <span className="text-xs text-[var(--text-muted)]">{chosen.length} bölüm seçili</span>
-            <Button size="sm" variant="danger" disabled={!chosen.length || Boolean(busy)} onClick={restore} className="!h-8 !rounded-xl">
+            <Button size="sm" variant="danger" disabled={!chosen.length || Boolean(busy)} onClick={restore}>
               <ArchiveRestore className="w-3.5 h-3.5" />
               {restoring ? "Geri yükleniyor…" : "Seçilenleri geri yükle"}
             </Button>
           </div>
         )}
       </div>
+      )}
     </div>
     </div>
   );

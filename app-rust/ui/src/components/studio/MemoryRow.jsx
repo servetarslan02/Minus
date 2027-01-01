@@ -9,10 +9,10 @@ const MemoryRow = React.memo(function MemoryRow({ m, checked, isCopied, onToggle
   const active = m.status === "active";
   const project = m.workspace ? String(m.workspace).split(/[\\/]/).filter(Boolean).pop() || m.workspace : "";
   return (
-    <div className="set-item cv-row !items-start py-2.5" data-active={checked || undefined}>
+    <div className="set-item cv-row !items-start py-1.5" data-active={checked || undefined}>
       <span className="pt-0.5"><Checkbox checked={checked} label="Kaydı seç" onChange={(val) => onToggle(m.id, val)} /></span>
       <div className="min-w-0 flex-1">
-        <p className="break-words leading-5">{m.content}</p>
+        <p className="break-words text-[12.5px] leading-[18px]">{m.content}</p>
         <p className="set-item-desc">
           {m.category || "genel"}
           {project && <span title={m.workspace}>, {project}</span>}

@@ -17,14 +17,14 @@ export default function V4AudioPipelineCard({ audioStatus, audioCtrl, ttsText, s
               <Button variant={svc.up ? "danger" : "secondary"} disabled={busy[`${svc.id}_${svc.up ? "stop" : "start"}`]} onClick={() => audioCtrl(svc.id, svc.up ? "stop" : "start")}>{svc.up ? "Durdur" : "Başlat"}</Button>
             </Row>
           ))}
+          <Row id="auto-speak" title="Yanıtları sesli oku" desc="Her yanıt bitince kendiliğinden okunur.">
+            <Switch label="Yanıtları sesli oku" checked={autoSpeak} onChange={onToggleAutoSpeak} />
+          </Row>
         </div>
-        <Row id="auto-speak" title="Yanıtları sesli oku" desc="Her yanıt bitince kendiliğinden okunur.">
-          <Switch label="Yanıtları sesli oku" checked={autoSpeak} onChange={onToggleAutoSpeak} />
-        </Row>
       </Module>
       <Module id="voice-try" sub="Yazdığını sesli okutur">
         <div data-setting="voice-test" className="flex flex-col gap-3 pt-3">
-          <input value={ttsText} aria-label="Okunacak metin" onChange={(e) => setTtsText(e.target.value)} className="ui-input !h-[34px]" />
+          <input value={ttsText} aria-label="Okunacak metin" onChange={(e) => setTtsText(e.target.value)} className="ui-input" />
           <div className="set-actions">
             <Button onClick={speakBrowser}>Windows sesiyle oku</Button>
             <Button disabled={busy.tts || !audioStatus.tts_running} title={audioStatus.tts_running ? undefined : "Önce Audio.cpp motorunu başlat"} onClick={testTtsServer}>Audio.cpp motorunu dene</Button>

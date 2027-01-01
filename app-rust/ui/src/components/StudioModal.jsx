@@ -9,7 +9,7 @@ import { FIELD, fieldsOf, modelKey, traitsOf } from "../utils/modelSettings.js";
 import { Button, Mark } from "./ui.jsx";
 import ModelBrandIcon from "./ModelBrandIcon.jsx";
 import { PanelButton } from "./SidePanel.jsx";
-import { Choices, Empty, Module, ModuleLink, ModuleState, Row, SectionPage, Sheet, Tile } from "./settings/kit.jsx";
+import { Choices, Empty, Module, ModuleLink, ModuleState, PageTools, Row, SectionPage, Sheet, Tile } from "./settings/kit.jsx";
 import { MODULE, MODULES, SECTION, SECTIONS, findSettings, placeOf } from "./settings/sections.js";
 import ModelsPage, { engineState, modelTitle } from "./settings/ModelsPage.jsx";
 import ModelSettings, { EngineSettings } from "./settings/ModelSettings.jsx";
@@ -58,7 +58,7 @@ function Results({ query, found, at, onOpen }) {
           const look = x.module ? MODULE[x.module] : SECTION[x.section];
           return (
             <button key={`${x.section}/${x.module}/${x.id}`} id={`set-result-${i}`} type="button" role="option" aria-selected={i === at} className="set-result" data-at={i === at || undefined} onClick={() => onOpen(x)}>
-              <Tile icon={look.icon} tone={look.tone} size={32} />
+              <Tile icon={look.icon} tone={look.tone} size={28} />
               <span>{x.label}<small>{x.where}</small></span>
             </button>
           );
@@ -248,6 +248,17 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
   );
   const data = SECTION[section].data;
   const loading = data.some((d) => isBusy(d));
+  const refresh = data.length > 0 && (
+    <PanelButton
+      icon={RefreshCw}
+      label="Sayfayı yenile"
+      iconClassName={`!w-3.5 !h-3.5 ${loading ? "animate-spin" : ""}`}
+      onClick={() => {
+        data.forEach((d, i) => loadNow(d, i === 0));
+        onRefreshStatus?.();
+      }}
+    />
+  );
 
   const pages = {
     models: () => <ModelsPage {...shared} {...core} status={status} onPollStatus={onPollStatus} strataUpdate={strataUpdate} onOpenCompare={onOpenCompare} openSheet={setSheet} openAdd={openAdd} cloud={cloud} />,
@@ -257,7 +268,6 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
         desc="Nasıl konuşacağı, neleri bileceği"
         actions={
           <Button
-            size="md"
             variant="primary"
             onClick={() => {
               if (!unsaved.assistant) {
@@ -316,6 +326,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
     look: () => (
       <SectionPage
         title="Ses ve görünüm"
+        desc="Tema, konuşma ve seslendirme"
         left={
           <Module id="colors" sub={theme === "light" ? "Açık tema" : "Koyu tema"}>
             <Row id="theme" title="Tema" desc="Anında uygulanır.">
@@ -336,32 +347,33 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
             <ModuleLink id="logs" sub={kn.logs.length ? `${kn.logs.length} dosya, ${sizeText(kn.logs.reduce((n, l) => n + Number(l.size || 0), 0))}` : "Bir sorun olduğunda önce buraya bak"} />
             <ModuleLink id="console" sub="PowerShell komutu çalıştır" />
             <ModuleLink id="files-raw" sub="qwen4.yaml ve tarayici-ayar.json" badge={filesDirty && dirtyTag} />
+            <SystemTab page="history" {...shared} {...kn} />
             <V4AutomationTab part="git" toast={toast} />
           </>
         }
       />
     ),
   };
-  const tile = (id) => <Tile icon={MODULE[id].icon} tone={MODULE[id].tone} size={42} />;
+  const tile = (id) => <Tile icon={MODULE[id].icon} tone={MODULE[id].tone} size={30} />;
   /** Pencereler. `wide` iki sütunlu düzenleyiciler içindir. */
   const sheets = {
     model: () => ({
       title: selectedModel ? modelTitle(selectedModel) : "Model ayarları",
-      icon: <span className="set-run-icon" data-small><ModelBrandIcon name={selectedModel ? modelTitle(selectedModel) : ""} size={26} /></span>,
+      icon: <span className="set-run-icon" data-small><ModelBrandIcon name={selectedModel ? modelTitle(selectedModel) : ""} size={19} /></span>,
       sub: selectedModel && <><Mark state={engine.isLive(selectedModel) ? (engine.up ? "on" : "wait") : "off"} /> {engine.isLive(selectedModel) ? engine.doing : "Kapalı"}</>,
       footer: saveBar || restartBar,
       body: <ModelSettings {...shared} {...core} status={status} onRefreshStatus={onRefreshStatus} onReloadModels={loadModels} openAdd={openAdd} />,
     }),
     engine: () => ({
       title: "Strata",
-      icon: <Tile icon={Zap} tone="green" size={42} />,
+      icon: <Tile icon={Zap} tone="green" size={30} />,
       sub: <><Mark state={engine.up ? "on" : engine.starting ? "wait" : "off"} /> {engine.up ? `Çalışıyor, port ${engine.port}` : engine.doing}</>,
       body: <EngineSettings {...shared} {...core} status={status} strataUpdate={strataUpdate} />,
     }),
     cloud: () => ({ title: "Bulut modelleri", icon: tile("cloud"), body: <CloudProvidersCard cloud={cloud} /> }),
     add: () => ({
       title: "Model ekle",
-      icon: <Tile icon={FolderPlus} tone="green" size={42} />,
+      icon: <Tile icon={FolderPlus} tone="green" size={30} />,
       sub: "Dosyaların yerinde kalır",
       body: (
         <AddModel
@@ -460,7 +472,7 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
                       scrollRef.current?.scrollTo?.(0, 0);
                     }}
                   >
-                    <Tile icon={s.icon} tone={s.tone} size={32} />
+                    <Tile icon={s.icon} tone={s.tone} size={26} />
                     <span className="set-nav-text">
                       <span>{s.label}</span>
                       <small>{hints[s.id] || s.hint}</small>
@@ -479,21 +491,8 @@ export default function StudioModal({ open, initialTab, onClose, toast, askConfi
 
             <main className="set-main">
               <div ref={scrollRef} className="set-scroll">
-                {query.trim() ? <Results query={query.trim()} found={found} at={at} onOpen={openResult} /> : <React.Fragment key={section}>{pages[section]()}</React.Fragment>}
+                {query.trim() ? <Results query={query.trim()} found={found} at={at} onOpen={openResult} /> : <PageTools.Provider key={section} value={refresh}>{pages[section]()}</PageTools.Provider>}
               </div>
-              {data.length > 0 && !query && (
-                <div className="set-refresh">
-                  <PanelButton
-                    icon={RefreshCw}
-                    label="Sayfayı yenile"
-                    iconClassName={`!w-3.5 !h-3.5 ${loading ? "animate-spin" : ""}`}
-                    onClick={() => {
-                      data.forEach((d, i) => loadNow(d, i === 0));
-                      onRefreshStatus?.();
-                    }}
-                  />
-                </div>
-              )}
               {section === "models" && !query && !shownSheet && (saveBar || restartBar)}
             </main>
 

@@ -207,7 +207,7 @@ export default function V4AutomationTab({ part = "schedule", toast, onStatusChan
     return (
       <Module id="project" sub="Yalnız okur, bir şey değiştirmez">
         <div data-setting="git" className="flex flex-col gap-3 pt-3">
-          <input value={gitPath} aria-label="Proje klasörü" onChange={(e) => setGitPath(e.target.value)} placeholder="Proje klasörü, boşsa Minus'un kendisi" className="ui-input !h-[34px] font-mono !text-[12.5px]" />
+          <input value={gitPath} aria-label="Proje klasörü" onChange={(e) => setGitPath(e.target.value)} placeholder="Proje klasörü, boşsa Minus'un kendisi" className="ui-input font-mono !text-[12.5px]" />
           <div className="set-actions">{GIT_OPS.map(([op, label]) => <Button key={op} disabled={busy.git} onClick={() => runGit(op)}>{label}</Button>)}</div>
           {gitOut && <Output text={gitOut} className="max-h-64" />}
         </div>
@@ -234,7 +234,7 @@ export default function V4AutomationTab({ part = "schedule", toast, onStatusChan
       <div className="set-col">
       <Module id="tasks" sub={tasks.length ? `${tasks.length} görevin ${tasks.filter((t) => t.enabled).length} tanesi açık` : "Henüz görev yok"} actions={<Button variant="ghost" onClick={loadAll}>Yenile</Button>}>
         <div data-setting="schedule-list">
-        {tasks.length === 0 && <Empty title="Henüz görev yok" desc="Görev ekle kartından ilkini kurabilirsin." />}
+        {tasks.length === 0 && <Empty title="İlk görevini Görev ekle kartından kur" />}
         <Many items={tasks} noun="görev" text={(t) => t.name} render={(t) => (
           <ScheduledTaskRow key={t.id} task={t} busy={busy[`toggle_task_${t.id}`]} onToggle={toggleTask} onDelete={deleteTask} onChanged={loadAll} toast={toast} />
         )} />
@@ -244,7 +244,7 @@ export default function V4AutomationTab({ part = "schedule", toast, onStatusChan
       <div className="set-col">
       <Module id="task-new" sub="Minus açıkken belirlediğin saatte çalışır">
         <form className="set-form" data-setting="schedule" onSubmit={(e) => { e.preventDefault(); createTask(); }}>
-          <Field label="Adı" span={4}>
+          <Field label="Adı" span={3}>
             <input value={taskForm.name} onChange={(e) => setPlan({ name: e.target.value })} placeholder="Sabah özeti" className="ui-input" />
           </Field>
           <Field label="Ne yapsın" span={3}>
@@ -270,17 +270,17 @@ export default function V4AutomationTab({ part = "schedule", toast, onStatusChan
             </Field>
           )}
           {taskForm.every === "once" && (
-            <Field label="Gün ve saat" span={2}>
+            <Field label="Gün ve saat" span={3}>
               <input type="datetime-local" value={taskForm.at} onChange={(e) => setPlan({ at: e.target.value })} className="ui-input" />
             </Field>
           )}
           {taskForm.every === "cron" ? (
-            <Field label="Cron" span={2}>
+            <Field label="Cron" span={3}>
               <input value={taskForm.cron} onChange={(e) => setPlan({ cron: e.target.value })} placeholder="0 9 * * *" className="ui-input font-mono" />
             </Field>
           ) : (
             !["hour", "once"].includes(taskForm.every) && (
-              <Field label="Saat" span={2}>
+              <Field label="Saat" span={taskForm.every === "week" ? 2 : 3}>
                 <input type="time" value={taskForm.time} onChange={(e) => setPlan({ time: e.target.value })} className="ui-input" />
               </Field>
             )
@@ -295,7 +295,7 @@ export default function V4AutomationTab({ part = "schedule", toast, onStatusChan
       </Module>
       <Module id="running" sub={toolTasks.some((t) => t.status === "running") ? `${toolTasks.filter((t) => t.status === "running").length} araç çalışıyor` : "Şu an çalışan yok"}>
         <div data-setting="background">
-          {toolTasks.length === 0 && <p className="set-note py-3">Şu an çalışan yok.</p>}
+          {toolTasks.length === 0 && <p className="set-note">Uzun süren araçlar burada görünür, istersen durdurursun.</p>}
           <More items={toolTasks} first={8} noun="araç" render={(tt, i) => (
             <Row key={tt.id || i} title={tt.tool_name || tt.name || tt.id} desc={{ running: "Çalışıyor", completed: "Bitti", failed: "Başarısız", cancelled: "Durduruldu" }[tt.status] || tt.status}>
               {tt.status === "running" && <Button variant="danger" onClick={() => cancelToolTask(tt.id)}>Durdur</Button>}

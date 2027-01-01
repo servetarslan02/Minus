@@ -102,7 +102,7 @@ export default function ToolsTab({
           listHead={
             <>
               <SearchInput value={toolsQ} onChange={setToolsQ} placeholder="Araç ara" className="flex-1" />
-              <select aria-label="Grup" value={toolsNs} onChange={(e) => setToolsNs(e.target.value)} className="ui-input !h-8 !w-28 !py-0">
+              <select aria-label="Grup" value={toolsNs} onChange={(e) => setToolsNs(e.target.value)} className="ui-input !w-28 !py-0">
                 <option value="">Tümü</option>
                 {namespaces.map((ns) => <option key={ns.key} value={ns.key}>{ns.key}{ns.count !== undefined ? ` (${ns.count})` : ""}</option>)}
               </select>

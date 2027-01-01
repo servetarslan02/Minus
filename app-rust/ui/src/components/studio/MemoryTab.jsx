@@ -311,12 +311,12 @@ export default function MemoryTab({
               ["Yedek", (memData?.backups || []).length],
             ]}
           />
-            <div className="flex flex-wrap items-center gap-2 py-3" data-setting="memory-list">
-              <select aria-label="Kategori" value={memCat} onChange={(e) => setMemCat(e.target.value)} className="ui-input !h-8 !w-auto !py-0">
+            <div className="flex flex-wrap items-center gap-2 py-2" data-setting="memory-list">
+              <select aria-label="Kategori" value={memCat} onChange={(e) => setMemCat(e.target.value)} className="ui-input !w-auto !py-0">
                 <option value="">Bütün kategoriler</option>
                 {memCategories.map((c) => <option key={c} value={c}>{c}{catCounts[c] !== undefined ? ` (${catCounts[c]})` : ""}</option>)}
               </select>
-              <select aria-label="Proje" data-testid="memory-workspace-filter" value={wsFilter} onChange={(e) => setWsFilter(e.target.value)} className="ui-input !h-8 !w-auto !py-0">
+              <select aria-label="Proje" data-testid="memory-workspace-filter" value={wsFilter} onChange={(e) => setWsFilter(e.target.value)} className="ui-input !w-auto !py-0">
                 <option value="all">Bütün projeler</option>
                 <option value="__global__">Her yerde geçerli</option>
                 {distinctWorkspaces.map((w) => <option key={w} value={w} title={w}>{tail(w)}</option>)}
@@ -359,7 +359,7 @@ export default function MemoryTab({
                 <input value={newMem.keywords} onChange={(e) => setNewMem({ ...newMem, keywords: e.target.value })} onKeyDown={(e) => { if (e.key === "Enter" && !isBusy("addMem") && newMem.content?.trim()) addMemory(); }} placeholder="virgülle ayır" className="ui-input" />
               </Field>
               <div data-span={2} className="flex justify-end">
-                <Button variant="primary" className="!h-[34px]" disabled={isBusy("addMem") || !newMem.content?.trim()} onClick={addMemory}>Ekle</Button>
+                <Button variant="primary" disabled={isBusy("addMem") || !newMem.content?.trim()} onClick={addMemory}>Ekle</Button>
               </div>
             </div>
           </Module>
