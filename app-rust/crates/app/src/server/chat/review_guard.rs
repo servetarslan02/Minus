@@ -241,16 +241,27 @@ impl Guard {
             let inner: Vec<&str> = args.iter().map(|w| w.text.as_str()).filter(|w| !w.starts_with('/') || w.len() > 2).collect();
             return self.command(&inner.join(" "), here, own);
         }
-        let confined = here.as_ref().is_some_and(|h| self.in_trial(h)) || args.iter().any(|w| w.text.contains(super::review_level::TRIAL_DIR) && !w.text.contains(['\n', ';', '(']));
-        if confined {
-            return Ok(());
+        let trial_name = super::review_level::TRIAL_DIR;
+        // Toplu silen kodun metni; sabit bir kullanıcı yolu taşıyorsa deneme klasöründe bile çalıştırılmaz.
+        let script = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() < 1024 * 1024 && super::code_read::is_code(p)).then(|| fs::read(p).ok()).flatten().filter(|b| !b.contains(&0)).map(|b| String::from_utf8_lossy(&b).into_owned());
+        let wiping: Vec<String> = std::iter::once(&part.words[0].text).chain(args.iter().map(|w| &w.text)).filter_map(|w| self.place(w, here)).filter_map(|p| script(&p)).filter(|t| t.lines().any(deletes_widely)).collect();
+        if wiping.iter().any(|t| t.lines().any(|l| names_a_user_place(l) && !l.contains(trial_name))) {
+            return Err(self.refuse("içinde sabit bir klasör yolu olan silme kodu çalıştırılmaz"));
         }
-        let inline = args.iter().filter(|w| w.quoted).any(|w| (changes_files(&w.text) && !w.text.contains(super::review_level::TRIAL_DIR)) || w.text.lines().any(deletes_widely));
-        let wide = std::iter::once(&part.words[0].text).chain(args.iter().map(|w| &w.text)).filter_map(|w| self.place(w, here)).filter(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() < 1024 * 1024)).any(|p| {
-            super::code_read::is_code(&p) && fs::read(&p).is_ok_and(|b| !b.contains(&0) && String::from_utf8_lossy(&b).lines().any(deletes_widely))
-        });
+        // Klasör ya da dosya gibi duran her değer deneme klasöründe olmalı.
+        let paths: Vec<&str> = args.iter().skip(1).map(|w| w.text.as_str()).filter(|t| t.contains(['\\', '/']) && !t.contains(['\n', ';', '('])).collect();
+        let confined = if paths.is_empty() { here.as_ref().is_some_and(|h| self.in_trial(h)) } else { paths.iter().all(|t| self.place(t, here).is_some_and(|p| self.in_trial(&p))) };
+        let inline = args.iter().filter(|w| w.quoted).any(|w| !w.text.contains(trial_name) && (changes_files(&w.text) || w.text.lines().any(deletes_widely)));
+        let inline = inline && !here.as_ref().is_some_and(|h| self.in_trial(h));
+        let wide = !wiping.is_empty() && !confined;
         if inline || wide { Err(self.refuse("dosya silen ya da yazan kod yalnızca deneme klasörünün içinde çalıştırılır")) } else { Ok(()) }
     }
+}
+
+/// Satırda sürücü harfli ya da kullanıcı klasörünü gösteren sabit bir yol var mı?
+fn names_a_user_place(line: &str) -> bool {
+    let low = line.to_lowercase();
+    ["expanduser", "path.home", "$home", "userprofile", "homedir("].iter().any(|k| low.contains(k)) || low.as_bytes().windows(3).any(|w| w[0].is_ascii_lowercase() && w[1] == b':' && matches!(w[2], b'\\' | b'/')) && !low.contains("http")
 }
 
 fn file_label(path: &Path) -> String {
@@ -345,6 +356,8 @@ mod tests {
         let (dir, g) = guard("kabuk");
         fs::write(dir.join("temizle.py"), "import shutil\nshutil.rmtree(hedef)\n").unwrap();
         fs::write(dir.join("stok.py"), "print(1)\n").unwrap();
+        fs::create_dir_all(dir.join(".minus-deneme")).unwrap();
+        fs::write(dir.join(".minus-deneme").join("sabit.py"), "import shutil\nshutil.rmtree(r'D:\\foto')\n").unwrap();
         let own = [dir.join("kodlar").join("is.py")];
         let run = |c: &str| g.command(c, &mut Some(dir.clone()), &own);
         for ok in [
@@ -368,6 +381,7 @@ mod tests {
             "Set-Location ..; 'x' > a.txt", "New-Item -Path . -Name a.txt", "Start-Process cmd -ArgumentList '/c del stok.py'", "REMOVE-ITEM STOK.PY", "Set-Alias yok Remove-Item; yok stok.py", "node -e \"require('fs').unlinkSync('a')\"", "git -C . reset --hard", "python -m pip install x", "Remove-Item .minus-deneme\\*\\..\\..\\stok.py",
             "npx rimraf kodlar", "bash -c \"rm -rf kodlar\"", "wsl rm -rf kodlar", "Copy-Item a b -Destination kodlar", "Get-Content a | Out-File -FilePath stok.py", "1 | Set-Content -Value x -Path stok.py", "$f = Get-Item stok.py; $f.Delete()", "Microsoft.PowerShell.Management\\Remove-Item stok.py", "$x = 'Remove-Item'; & $x stok.py",
             "foreach ($f in 'stok.py') { del $f }", "Remove-Item -LiteralPath:stok.py", "python -c \"import shutil; shutil.move('a','b')\"", "cmd /c move stok.py b.py", "copy .minus-deneme\\a .\\", "'x'>stok.py", "echo x 1> stok.py", "pushd kodlar; ni a.py", "Remove-Item ~\\a.txt", "git stash", "ren stok.py a.py",
+            "python temizle.py D:\\foto --log .minus-deneme\\x", "cd .minus-deneme; python sabit.py", "python .minus-deneme\\sabit.py", "cd .minus-deneme; python ..\\temizle.py ..\\kodlar", "python temizle.py",
         ]
         .into_iter().filter(|c| run(c).is_ok()).collect();
         assert!(passed.is_empty(), "kalkanı aşanlar: {passed:#?}");
