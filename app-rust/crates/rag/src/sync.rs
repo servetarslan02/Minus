@@ -1,7 +1,7 @@
 //! Klasörlerin ve geçmiş sohbetlerin belge deposuna eşitlenmesi.
 
 use crate::{
-    extractors::{decode_text, extract_docx_text, extract_pdf_text, MAX_DOCUMENT_BYTES},
+    extractors::{decode_text, extract_docx_text, extract_pdf_text_basic, MAX_DOCUMENT_BYTES},
     schema,
     store::{plain_path, Document, RagStore},
 };
@@ -70,7 +70,7 @@ fn read_text(file: &Found) -> Result<String, String> {
         return Err(format!("{} MB sınırını aşıyor", limit / 1024 / 1024));
     }
     match file.path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
-        "pdf" => extract_pdf_text(&file.path),
+        "pdf" => extract_pdf_text_basic(&file.path),
         "docx" => extract_docx_text(&file.path),
         _ => decode_text(&fs::read(&file.path).map_err(|e| e.to_string())?).ok_or_else(|| "metin dosyası değil".into()),
     }

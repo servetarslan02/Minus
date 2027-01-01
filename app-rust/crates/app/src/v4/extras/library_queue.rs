@@ -6,7 +6,7 @@ use axum::{
 };
 use minus_agent::{AppState, GenerationRunStore};
 use minus_memory::{CharacterStore, LibraryStore};
-use minus_rag::{decode_text, extract_docx_text, extract_image_ocr_windows, extract_pdf_text, RagStore, MAX_DOCUMENT_BYTES};
+use minus_rag::{decode_text, extract_docx_text, extract_image_ocr_windows, extract_pdf_text_basic, RagStore, MAX_DOCUMENT_BYTES};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc};
 
@@ -109,7 +109,7 @@ fn validate_and_extract_rag_ingest_file(
     }
     let text = match ext.as_str() {
         "docx" => extract_docx_text(&canon),
-        "pdf" => extract_pdf_text(&canon),
+        "pdf" => extract_pdf_text_basic(&canon),
         "png" | "jpg" | "jpeg" | "bmp" | "webp" => extract_image_ocr_windows(&canon),
         _ => {
             use std::io::Read as _;

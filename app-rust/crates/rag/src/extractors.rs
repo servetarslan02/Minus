@@ -165,7 +165,7 @@ fn word_text(xml: &[u8]) -> Result<String, String> {
 }
 
 /// PDF metni. Parola isteyen, metin katmanı olmayan (taranmış) ve okunamayan dosya açık bir hatadır.
-pub fn extract_pdf_text(path: &Path) -> Result<String, String> {
+pub fn extract_pdf_text_basic(path: &Path) -> Result<String, String> {
     let bytes = read_document(path, "PDF")?;
     // Başlık dosyanın ilk 1 KB'ı içinde herhangi bir yerde olabilir.
     if !bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-") {
@@ -294,7 +294,7 @@ mod tests {
         }
         for bytes in [&b""[..], b"zip degil"] {
             let path = temp("kotu.docx", bytes);
-            assert!(extract_docx_text(&path).is_err() && extract_pdf_text(&path).is_err());
+            assert!(extract_docx_text(&path).is_err() && extract_pdf_text_basic(&path).is_err());
             let _ = fs::remove_file(path);
         }
     }
@@ -314,17 +314,17 @@ mod tests {
 
     #[test]
     fn pdf_keeps_turkish_letters_and_table_rows() {
-        let text = extract_pdf_text(&sample("rapor.pdf")).unwrap();
+        let text = extract_pdf_text_basic(&sample("rapor.pdf")).unwrap();
         assert!(text.contains("Isıtma Sistemi Raporu") && text.contains("İstanbul'daki ığdır ve şırnak"), "{text}");
         assert!(text.lines().any(|l| l.contains("Kazan") && l.contains("90.000")), "tablo satırı bölündü: {text}");
     }
 
     #[test]
     fn password_scan_and_broken_pdfs_say_why() {
-        assert!(extract_pdf_text(&sample("parolali.pdf")).unwrap_err().contains("parola"));
-        assert!(extract_pdf_text(&sample("taranmis.pdf")).unwrap_err().contains("taranmış"));
+        assert!(extract_pdf_text_basic(&sample("parolali.pdf")).unwrap_err().contains("parola"));
+        assert!(extract_pdf_text_basic(&sample("taranmis.pdf")).unwrap_err().contains("taranmış"));
         let path = temp("cop.pdf", b"%PDF-1.7\n1 0 obj << /Type /Catalog (metin gibi gorunen cop veri) >>");
-        assert!(extract_pdf_text(&path).is_err());
+        assert!(extract_pdf_text_basic(&path).is_err());
         let _ = fs::remove_file(path);
     }
 
@@ -332,7 +332,7 @@ mod tests {
     fn a_pdf_cut_off_at_the_end_is_still_read() {
         let bytes = fs::read(sample("rapor.pdf")).unwrap();
         let path = temp("kesik.pdf", &bytes[..bytes.len() - 400]);
-        assert!(extract_pdf_text(&path).unwrap().contains("Kazan"));
+        assert!(extract_pdf_text_basic(&path).unwrap().contains("Kazan"));
         let _ = fs::remove_file(path);
     }
 
