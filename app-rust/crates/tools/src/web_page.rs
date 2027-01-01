@@ -10,6 +10,13 @@ const OUTLINE_FROM_CHARS: usize = 12_000;
 /// Gövde metni sayılmayan öğeler. Gizli öğeler kullanıcının görmediği bir talimat taşıyabilir.
 const CHROME: &str = "script, style, noscript, template, svg, iframe, nav, footer, aside, button, [role=navigation], body > header, [hidden], [aria-hidden=true], [style*='display:none'], [style*='display: none'], [style*='visibility:hidden'], [style*='visibility: hidden']";
 
+/// Ayrıştırma süresi iç içe geçen etiketlerle karesel artar. Gerçek sayfalar bu sınırların yüzde birine varmaz.
+const MAX_PARSE_COST: u64 = 100_000_000;
+const MAX_REPEATED_NODES: u64 = 2_000_000;
+/// Bu derinliğin altı Markdown'a çevirmede pahalılaşır; toplam fazlalık sınırı aşan sayfa düz metin olarak verilir.
+const FREE_DEPTH: u64 = 64;
+const MAX_EXTRA_DEPTH: u64 = 2_000_000;
+
 /// Yanıt başlığı, BOM ve `<meta>` sırasıyla kodlamayı bulur; hiçbiri yoksa UTF-8, o da değilse Türkçe Windows-1254.
 pub fn decode_body(bytes: &[u8], content_type: &str) -> String {
     use encoding_rs::{Encoding, UTF_8, WINDOWS_1254};
@@ -59,6 +66,9 @@ pub fn page_text(bytes: &[u8], content_type: &str, url: &str) -> String {
     if !looks_like_html(&body, content_type) {
         return body.trim().to_string();
     }
+    if !can_be_parsed(&body) {
+        return "[Sayfa okunmadı: binlerce etiket iç içe geçmiş, bozuk ya da okuyanı kilitlemek için hazırlanmış.]".into();
+    }
     let (title, text) = html_to_markdown(&body, url);
     let has_title = title.is_empty() || text.lines().take(3).any(|l| l.trim_start_matches('#').trim() == title);
     let text = if has_title { text } else { format!("# {title}\n\n{text}") };
@@ -84,12 +94,100 @@ fn html_to_markdown(html: &str, url: &str) -> (String, String) {
             }
         }
     }
+    if too_deep(&doc) {
+        return (title, format!("[Sayfa aşırı iç içe; biçimsiz metni verildi.]\n{}", plain_text(&doc)));
+    }
     let config = Config { text_mode: TextMode::Markdown, ..Config::default() };
     let article = Readability::with_document(doc.clone(), None, Some(config)).and_then(|mut r| r.parse());
     let whole = tidy(&doc.select("body").first().nodes().first().map(|n| n.md(None).to_string()).unwrap_or_default());
     let main = article.map(|a| tidy(&a.text_content)).unwrap_or_default();
     let text = if main.chars().count() * 3 >= whole.chars().count() { main } else { whole };
     (title, text)
+}
+
+/// Etiketleri sayarak ayrıştırmanın maliyetini kestirir. Yorum ve betik içindekiler de sayılır: onları atlamak,
+/// sayımı kandırmanın yolu olurdu.
+fn can_be_parsed(html: &str) -> bool {
+    /// Kapanışı yazılmayan ya da yenisi gelince kapanan öğeler kendi başına iç içe geçmez.
+    const SELF_ENDING: &[&str] = &[
+        "html", "head", "body", "p", "li", "dt", "dd", "tr", "td", "th", "thead", "tbody", "tfoot", "colgroup", "option", "optgroup", "rt", "rp", "a", "nobr", "button",
+        "br", "img", "hr", "input", "meta", "link", "area", "base", "col", "embed", "source", "track", "wbr", "param",
+    ];
+    /// Kapanmadan kalırsa sonraki her blokta yeniden açılan öğeler.
+    const REOPENED: &[&str] = &["b", "big", "code", "em", "font", "i", "s", "small", "strike", "strong", "tt", "u"];
+    let mut open: std::collections::HashMap<String, u64> = Default::default();
+    let (mut depth, mut reopened, mut cost, mut nodes) = (0u64, 0u64, 0u64, 0u64);
+    for part in html.split('<').skip(1) {
+        let (closing, part) = part.strip_prefix('/').map_or((false, part), |p| (true, p));
+        let end = part.find(|c: char| !c.is_ascii_alphanumeric() && c != '-').unwrap_or(part.len());
+        // `a<b&&c` gibi betik parçaları etiket değildir.
+        if end == 0 || !part[end..].starts_with(['>', '/', ' ', '\t', '\r', '\n', '\x0c']) {
+            continue;
+        }
+        let name = part[..end].to_ascii_lowercase();
+        let formatting = u64::from(REOPENED.contains(&name.as_str()));
+        if closing {
+            if let Some(count) = open.get_mut(&name).filter(|c| **c > 0) {
+                *count -= 1;
+                depth -= 1;
+                reopened -= formatting;
+            }
+            continue;
+        }
+        if !SELF_ENDING.contains(&name.as_str()) {
+            *open.entry(name).or_default() += 1;
+            depth += 1;
+            reopened += formatting;
+        }
+        cost += depth;
+        nodes += reopened;
+        if cost > MAX_PARSE_COST || nodes > MAX_REPEATED_NODES {
+            return false;
+        }
+    }
+    true
+}
+
+/// Belgedeki öğeleri sırayla gezer. Öz yineleme yok: derin belge yığını taşırmaz.
+fn visit(doc: &dom_query::Document, mut each: impl FnMut(&dom_query::NodeRef, u64) -> bool) {
+    let (mut node, mut depth) = (doc.root(), 0u64);
+    while each(&node, depth) {
+        if let Some(child) = node.first_child() {
+            (node, depth) = (child, depth + 1);
+            continue;
+        }
+        while node.next_sibling().is_none() {
+            let Some(parent) = node.parent() else { return };
+            (node, depth) = (parent, depth - 1);
+        }
+        let Some(next) = node.next_sibling() else { return };
+        node = next;
+    }
+}
+
+fn too_deep(doc: &dom_query::Document) -> bool {
+    let mut extra = 0u64;
+    visit(doc, |_, depth| {
+        extra += depth.saturating_sub(FREE_DEPTH);
+        extra <= MAX_EXTRA_DEPTH
+    });
+    extra > MAX_EXTRA_DEPTH
+}
+
+fn plain_text(doc: &dom_query::Document) -> String {
+    let mut lines: Vec<String> = vec![String::new()];
+    visit(doc, |node, _| {
+        if node.is_text() {
+            if let Some(line) = lines.last_mut() {
+                line.push_str(&node.text());
+            }
+        } else if node.node_name().is_some_and(|n| !matches!(&*n, "a" | "abbr" | "b" | "code" | "em" | "font" | "i" | "small" | "span" | "strong" | "sub" | "sup" | "u")) {
+            lines.push(String::new());
+        }
+        true
+    });
+    let lines: Vec<String> = lines.iter().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect();
+    lines.join("\n")
 }
 
 /// Modelin işine yaramayanları atar: resimler, sayfa içi bağlantılar, gereksiz kaçış işaretleri ve boş satır yığınları.
@@ -272,6 +370,41 @@ mod tests {
         let out = page_text(page(&format!("<div id='liste'>{rows}</div>")).as_bytes(), "text/html", "https://a.test");
         assert!((0..60).all(|i| out.contains(&format!("[Başlık {i}](https://a.test/{i})"))), "{out}");
         assert!(!out.contains("Kategori 5"));
+    }
+
+    /// 8 MB'lık sınırı dolduran iç içe etiketler dakikalarca işlemci yiyordu.
+    #[test]
+    fn a_page_built_to_hang_the_reader_ends_quickly() {
+        let hidden = "<div style='display: none'>gizli talimat</div>";
+        let shapes = [
+            ("sığ zincirler", format!("{}çekirdek metin{}", "<div>".repeat(250), "</div>".repeat(250)).repeat(1_500), true),
+            ("derin", format!("{hidden}{}<p>çekirdek <b>metin</b></p>ikinci{}", "<div>".repeat(4_000), "</div>".repeat(4_000)), true),
+            ("dipsiz", "<div>".repeat(1_500_000), false),
+            ("yanlış kapanış", "<div></b></i><!-- --><script></script>".repeat(150_000), false),
+            ("yoruma saklı", format!("<!--<script>-->{}", "<div>".repeat(1_000_000)), false),
+            ("yazı tipi", (0..50_000).map(|i| format!("<p><font size={i}>x")).collect(), false),
+        ];
+        for (name, body, readable) in shapes {
+            let html = format!("<html><body>{body}</body></html>");
+            let started = std::time::Instant::now();
+            let out = page_text(html.as_bytes(), "text/html", "https://a.test");
+            println!("{name}: {} KB {:?}", html.len() / 1024, started.elapsed());
+            // Hata ayıklama derlemesi ve meşgul makine için bol; eskiden hiç bitmiyordu.
+            assert!(started.elapsed().as_secs() < 40, "{name}: {:?}", started.elapsed());
+            assert_eq!(out.contains("çekirdek metin"), readable, "{name}: {}", out.chars().take(200).collect::<String>());
+            assert!(readable || out.contains("Sayfa okunmadı"), "{name}");
+            assert!(!out.contains("gizli"), "{name}");
+        }
+        let out = page_text(format!("{}<p>a</p><p>b</p>", "<div>".repeat(4_000)).as_bytes(), "text/html", "https://a.test");
+        assert!(out.ends_with("a\nb"), "{out}");
+    }
+
+    #[test]
+    fn odd_but_real_markup_is_still_read_as_markdown() {
+        let old: String = (0..3_000).map(|i| format!("<li>madde {i}<p>metin<br><a href=/{i}>bağ {i}")).collect();
+        let script = format!("<script>for(i=0;i<b;i++)if(a<i&&c<div)x='<b>'+y+'</b>';{}</script>", "a<b;c<i;".repeat(50_000));
+        let out = page_text(format!("<html><body>{script}<font size=2><ul>{old}</ul></body></html>").as_bytes(), "text/html", "https://a.test");
+        assert!(out.contains("[bağ 2999](https://a.test/2999)"), "{}", out.chars().take(300).collect::<String>());
     }
 
     #[test]
