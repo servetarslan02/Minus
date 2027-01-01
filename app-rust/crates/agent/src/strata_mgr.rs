@@ -811,7 +811,7 @@ pub fn find_strata_config_for_folder(folder_dir: &Path, folder_name: &str) -> Op
 
 /// Strata `native-instances/*.json` içindeki motor ayarlarını `api_key` ve dosya yollarına dokunmadan günceller.
 pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<Value, String> {
-    strata_settings::validate_strata_patch(patch)?;
+    strata_settings::validate_strata_patch(patch, parse_strata_native_config_summary(config_path).as_ref())?;
     let raw = fs::read_to_string(config_path)
         .map_err(|e| format!("Strata yapılandırması okunamadı ({}): {e}", config_path.display()))?;
     let mut cfg: Value = serde_json::from_str(strip_utf8_bom(&raw))
@@ -1372,7 +1372,7 @@ pub fn update_strata_native_config(config_path: &Path, patch: &Value) -> Result<
     }
 
     strata_settings::apply_advanced(obj, patch)?;
-    strata_settings::release_old_pins(obj, patch);
+    strata_settings::release_old_pins(obj, &before, patch);
     strata_settings::align(obj);
     let restart = strata_settings::needs_restart(&before, &cfg);
     write_strata_profile(config_path, &cfg)?;

@@ -77,8 +77,12 @@ fn set_pinned(obj: &mut Map<String, Value>, name: &str, values: Option<Vec<Value
     }
 }
 
-/// Minus'tan değişen ayar, profilde elle sabitlenmiş eski değere yenilmesin.
-pub(crate) fn release_old_pins(obj: &mut Map<String, Value>, patch: &Value) {
+/// Minus'tan değişen ayar, profilde elle sabitlenmiş ya da Strata'nın ölçtüğü eski değere yenilmesin.
+pub(crate) fn release_old_pins(obj: &mut Map<String, Value>, before: &Value, patch: &Value) {
+    let min_p = ["strata_spec_min_p", "spec_min_p"].iter().find_map(|key| patch.get(*key)?.as_str().map(str::trim));
+    if let Some(min_p) = min_p.filter(|p| !p.is_empty() && *p != spec_min_p(before)) {
+        set_pinned(obj, "--spec-min-p", Some(vec![json!(min_p)]));
+    }
     let (args, pins) = (groups(obj.get("args")), groups(obj.get("user_args")));
     for (name, keys) in MANAGED {
         if pins.iter().any(|g| flag(g) == name) && keys.iter().any(|key| patch.get(*key).is_some_and(|v| !v.is_null() && v != "")) {
@@ -104,14 +108,15 @@ pub(crate) fn align(obj: &mut Map<String, Value>) {
     }
     let args = groups(obj.get("args"));
     let pinned = |name: &str| groups(obj.get("user_args")).iter().any(|g| flag(g) == name);
-    let per_request = obj.get("batchMtp").and_then(Value::as_bool).unwrap_or_else(|| args.iter().any(|g| flag(g) == "--batch-mtp"));
+    let per_request = obj.get("batchMtp").and_then(Value::as_bool).unwrap_or_else(|| pinned("--batch-mtp") || args.iter().any(|g| flag(g) == "--batch-mtp"));
     let (batch_pinned, min_p_pinned) = (pinned("--batch-mtp"), pinned("--spec-min-p"));
     if per_request != batch_pinned {
         set_pinned(obj, "--batch-mtp", per_request.then(Vec::new));
     }
-    // Qwen4 başlatıcısı `args` içindeki eşiği atar ve 0,5 koyar.
+    // Qwen4 başlatıcısı `args` içindeki eşiği atar ve 0,5 koyar. Strata'nın bu bilgisayarda ölçtüğü değer varsa o geçerlidir.
     let min_p = args.iter().find(|g| flag(g) == "--spec-min-p").and_then(|g| g.get(1)?.as_str().map(str::to_string));
-    if let Some(min_p) = min_p.filter(|p| !min_p_pinned && !is_half_default(p)) {
+    let measured = obj.get("calibrated").is_some_and(|c| c.to_string().contains("--spec-min-p"));
+    if let Some(min_p) = min_p.filter(|p| !min_p_pinned && !measured && !is_half_default(p)) {
         set_pinned(obj, "--spec-min-p", Some(vec![json!(min_p)]));
     }
 }
@@ -120,7 +125,10 @@ pub(crate) fn align(obj: &mut Map<String, Value>) {
 pub(crate) fn spec_min_p(cfg: &Value) -> String {
     let text = |v: &Value| v.as_str().map(str::to_string).or_else(|| v.as_f64().map(|n| n.to_string()));
     pinned_value(cfg, "--spec-min-p")
-        .or_else(|| text(cfg.pointer("/calibrated/settings/--spec-min-p")?))
+        .or_else(|| match cfg.pointer("/calibrated/settings")? {
+            list @ Value::Array(_) => groups(Some(list)).iter().find(|g| flag(g) == "--spec-min-p").and_then(|g| text(g.get(1)?)),
+            table => text(table.get("--spec-min-p")?),
+        })
         .or_else(|| text(cfg.get("qwen4_mtp_min_p")?))
         .or_else(|| groups(cfg.get("args")).iter().find(|g| flag(g) == "--spec-min-p").and_then(|g| text(g.get(1)?)))
         .unwrap_or_else(|| "0.5".into())
@@ -146,11 +154,13 @@ pub(crate) fn spec(cfg: &Value) -> String {
 }
 
 /// Motorun başlarken reddedeceği değer profile hiç yazılmaz. Dönen metin ekranda görünür.
-pub fn validate_strata_patch(patch: &Value) -> Result<(), String> {
+/// `shown` profilin özetidir: form her kayıtta bütün değerleri yollar, zaten kayıtlı olan değer sorgulanmaz.
+pub fn validate_strata_patch(patch: &Value, shown: Option<&Value>) -> Result<(), String> {
     let text = |keys: [&str; 2]| {
         let value = keys.iter().find_map(|k| patch.get(*k))?;
         let value = value.as_str().map_or_else(|| value.to_string(), |s| s.trim().to_string());
-        (!value.is_empty() && value != "null").then(|| value.to_ascii_lowercase())
+        let kept = shown.is_some_and(|s| s[keys[1]] == value.as_str());
+        (!value.is_empty() && value != "null" && !kept).then(|| value.to_ascii_lowercase())
     };
     let whole = |v: &str, max: u64| v.parse::<u64>().is_ok_and(|n| n <= max);
     if let Some(kv) = text(["strata_kv", "kv"]).filter(|v| !KV_FORMATS.contains(&v.as_str())) {
@@ -462,7 +472,7 @@ mod tests {
             assert_eq!(p.file(), before);
         }
         for good in [json!({ "strata_kv": "fp8" }), json!({ "strata_prefill": "auto:16384" }), json!({ "strata_expert_cache": 4096 }), json!({ "parallel": "auto" })] {
-            assert!(validate_strata_patch(&good).is_ok(), "{good}");
+            assert!(validate_strata_patch(&good, None).is_ok(), "{good}");
         }
     }
 
@@ -490,8 +500,21 @@ mod tests {
             "strata_deterministic": false, "strata_chat_cache_mib": "auto", "strata_chat_cache_slots": "4", "strata_extra_args": "--prompt-cache 12" }));
         assert_eq!(p.shown()["advanced"], shown, "her seçenek eski hâline döner");
         for bad in ["--native C:\\\\x.gguf", "--port 80", "--kv int8", "--dump-logits x", "rm -rf", "--conversation-spill-dir C:\\\\x", "--A"] {
-            assert!(validate_strata_patch(&json!({ "strata_extra_args": bad })).is_err(), "{bad}");
+            assert!(validate_strata_patch(&json!({ "strata_extra_args": bad }), None).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn values_strata_itself_wrote_survive_a_save() {
+        let args = json!(["--expert-cache", "2048,1024", "--spec-min-p", "0.5"]);
+        let p = Profile::new("yabanci", json!({ "args": args, "args_written": args, "user_args": ["--batch-mtp"], "calibrated": { "settings": ["--spec-min-p", "0.35"] } }));
+        assert_eq!((&p.shown()["spec_min_p"], &p.shown()["batch_mtp"]), (&json!("0.35"), &json!(true)));
+        crate::strata_mgr::align_strata_profile(&p.0).unwrap();
+        assert_eq!(p.file()["user_args"], json!(["--batch-mtp"]), "elle sabitlenen bayrak açılışta silinmez");
+        p.save(json!({ "strata_kv": "k8v4" }));
+        assert_eq!((&p.shown()["expert_cache"], &p.shown()["kv"]), (&json!("2048,1024"), &json!("k8v4")), "ekranın bilmediği değer kaydı engellemez");
+        p.save(json!({ "strata_spec_min_p": "0.5" }));
+        assert_eq!(pinned_value(&p.file(), "--spec-min-p").as_deref(), Some("0.5"), "kişinin seçimi ölçülen değerin önüne geçer");
     }
 
     #[test]

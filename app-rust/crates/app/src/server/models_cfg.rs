@@ -637,10 +637,6 @@ pub(super) async fn api_models_configure(
         }
     }
 
-    if let Err(e) = minus_agent::validate_strata_patch(&body) {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response();
-    }
-
     let explicit_cfg = if let Some(raw_cfg) = get_str_field("strata_config_path").filter(|s| !s.is_empty() && !id.is_empty()) {
         let p = PathBuf::from(&raw_cfg);
         let Ok(canon) = std::fs::canonicalize(&p) else {
@@ -678,6 +674,14 @@ pub(super) async fn api_models_configure(
     } else {
         None
     };
+    let shown = match &explicit_cfg {
+        Some(path) => minus_agent::parse_strata_native_config_summary(path),
+        None if is_strata_id => find_strata_config_for_model(&id),
+        None => None,
+    };
+    if let Err(e) = minus_agent::validate_strata_patch(&body, shown.as_ref()) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response();
+    }
     if !id.is_empty() && !is_strata_id {
         let id_low = id.to_ascii_lowercase();
         if id.contains('\r')
