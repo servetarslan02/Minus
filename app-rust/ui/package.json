@@ -26,6 +26,9 @@
     "remark-math": "^6.0.0",
     "three": "^0.188.0"
   },
+  "overrides": {
+    "katex": "$katex"
+  },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.0",
     "@vitejs/plugin-react": "^6.4.0",
