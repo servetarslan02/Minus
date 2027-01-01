@@ -1,5 +1,5 @@
 use crate::{
-    list_memories_scoped, normalize_tr_lower, query_memory_edges_scoped, search_memories, truncate_chars, MemoryQuery, QueryVector,
+    list_memories_scoped, normalize_tr_lower, find_memory_edges, search_memories, truncate_chars, EdgeQuery, MemoryQuery, QueryVector,
     Relevance, GLOBAL_SUMMARY_MAX_CHARS, PROMPT_MEMORY_LIMIT, SESSION_START_MEMORY_LIMIT, SESSION_START_MEMORY_MAX_CHARS,
 };
 use serde_json::Value;
@@ -254,7 +254,11 @@ pub fn build_prompt_context(db_path: &Path, prompt: &str, workspace: &str, vecto
         lines.push("[MINUS MEMORY — İLGİLİ BAĞLAM: kullanıcının önceki sohbetlerde söyledikleri; bunları sorarsa doğrudan buradan yanıtla]".to_string());
         lines.extend(items.iter().map(|m| memory_line(m, 600)));
     }
-    let edges = query_memory_edges_scoped(db_path, text, false, 5, workspace);
+    let query = EdgeQuery { text, workspace, history: false, as_of: None, known_at: None, limit: 5, relevance: Relevance::Strict };
+    let edges = find_memory_edges(db_path, &query).unwrap_or_else(|e| {
+        eprintln!("[minus-memory-graph] bağlama ilişki eklenemedi: {e}");
+        Vec::new()
+    });
     if !edges.is_empty() {
         lines.push("[MINUS BİLGİ GRAFI — AKTİF İLİŞKİLER]".to_string());
         for edge in edges {

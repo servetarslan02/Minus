@@ -46,7 +46,7 @@ fn similarity_floor(model: &str, relevance: Relevance) -> f64 {
     if relevance == Relevance::Strict { strict } else { loose }
 }
 
-const STOPWORDS: &[&str] = &[
+pub(crate) const STOPWORDS: &[&str] = &[
     "bir", "ve", "veya", "bu", "bunu", "buna", "bunun", "şu", "şunu", "onu", "ona", "onun", "için", "icin", "ile", "olan", "oldu",
     "olur", "olsun", "var", "yok", "nasıl", "nasil", "nedir", "neden", "niye", "neyi", "nereye", "nerede", "kim", "kimi", "kaç", "kac",
     "hangi", "hangisi", "daha", "çok", "cok", "gibi", "kadar", "ama", "fakat", "her", "hiç", "hic", "evet", "hayır", "hayir", "tamam",
@@ -56,8 +56,8 @@ const STOPWORDS: &[&str] = &[
     "why", "who", "when", "where", "did", "does", "has", "have", "had", "can", "would", "about", "been", "their", "its", "not", "her", "his", "she",
 ];
 
-/// FTS5'in `unicode61` ayrıştırıcısı gibi, aksanları atarak kelimelere böler.
-fn words(text: &str) -> Vec<String> {
+/// Küçük harfe indirir ve Türkçe aksanları atar.
+pub(crate) fn fold(text: &str) -> String {
     normalize_tr_lower(text)
         .chars()
         .map(|c| match c {
@@ -70,7 +70,12 @@ fn words(text: &str) -> Vec<String> {
             'î' => 'i',
             c => c,
         })
-        .collect::<String>()
+        .collect()
+}
+
+/// FTS5'in `unicode61` ayrıştırıcısı gibi, aksanları atarak kelimelere böler.
+pub(crate) fn words(text: &str) -> Vec<String> {
+    fold(text)
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(str::to_string)

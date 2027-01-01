@@ -370,8 +370,8 @@ pub mod maintenance;
 pub mod notes_skills;
 pub use context::{build_prompt_context, build_session_start_context};
 pub use graph::{
-    delete_memory_edge, memory_edge_stats, query_memory_edges, query_memory_edges_scoped,
-    upsert_memory_edge, upsert_memory_edge_scoped,
+    delete_memory_edge, find_memory_edges, memory_edge_stats, query_memory_edges, record_memory_edge, upsert_memory_edge, EdgeInput,
+    EdgeQuery,
 };
 pub use search::{
     duplicate_of, memories_changed_since, memories_without_vector, search_memories, MemoryChanges, set_memory_vector, vectors_complete, MemoryQuery, QueryVector, Relevance,
@@ -960,6 +960,7 @@ mod workspace_tests {
 
     #[test]
     fn bitemporal_graph_audit_all_p0_p1_p2_regression() {
+        use crate::graph::test_support::{query_memory_edges_scoped, upsert_memory_edge_scoped};
         let base = std::env::temp_dir().join(format!(
             "minus_graph_audit_{}_{}",
             std::process::id(),
