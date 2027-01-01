@@ -559,8 +559,8 @@ Tam test: 581 geçti, 20 kaldı; kalanlar `main` ile aynı liste. Clippy temiz (
 3. Denemelik bir sohbet aç, yedek al, sohbeti sil, sonra PowerShell'de geri yükle ve Minus'u yeniden başlat (giriş parolası açıksa önce kapat; kapı numaran farklıysa değiştir):
 
 ```powershell
-Invoke-RestMethod http://127.0.0.1:18081/api/maintenance/backups | ConvertTo-Json -Depth 5
-Invoke-RestMethod http://127.0.0.1:18081/api/maintenance/restore -Method Post -ContentType application/json -Body '{"backup":"tam-yedek-SAYI"}'
+Invoke-RestMethod http://127.0.0.1:8765/api/maintenance/backups | ConvertTo-Json -Depth 5
+Invoke-RestMethod http://127.0.0.1:8765/api/maintenance/restore -Method Post -ContentType application/json -Body '{"backup":"tam-yedek-SAYI"}'
 ```
 
 4. `logs\minus.log` 10 MB'ı geçince bakım onu boşaltmalı, arşiv `logs\arsiv` içinde olmalı.
@@ -572,6 +572,83 @@ Invoke-RestMethod http://127.0.0.1:18081/api/maintenance/restore -Method Post -C
 
 ### Çakışabilecek dosyalar
 `app-rust/Cargo.toml`, `memory/src/lib.rs`, `app/src/v4/mod.rs`, `app/src/v4/system.rs`, `app/src/server/memory_api.rs`, `app/src/server/sessions.rs`. `tools/src/cache_store.rs` içinde anahtar maskeleyen eski bir kopya kod var; başka sistemin olduğundan dokunulmadı, buradaki `mask_secrets` ile değiştirilebilir.
+
+## 9. Uzaktan erişim ve giriş · `sistem-24-uzaktan` · kısmen (gerçek telefon, tünel ve Windows güvenlik duvarıyla denenmedi)
+
+Commit `3860be0`.
+
+**Karar: giriş denetimi, ayar dosyası ve tünel yöneticisi sökülüp baştan kuruldu.** Eskisi isteğin nereden geldiğine istemcinin kendi yazdığı `Host` başlığına bakarak karar veriyordu. Yenisi bağlantının gerçek adresine bakıyor: bu bilgisayar engelsiz, dışarısı her zaman anahtarlı. Elle yazılmış SHA-256 ve rastgele sayı kodu yerine [sha2](https://crates.io/crates/sha2) 0.11.3 ve [getrandom](https://crates.io/crates/getrandom) 0.4.4 kullanılıyor (ikisi de MIT ya da Apache-2.0, ikisi de zaten kilit dosyasındaydı; yeni indirme yok).
+
+### Ne vardı
+İlk altı satır eski kodda test olarak koşuldu ve hepsi kaldı. Ağdan gelen istekler, makinenin gerçek ağ adresine bağlanılarak denendi.
+
+| Sorun (`main`'de) | Sonucu |
+|---|---|
+| "LAN Aç" denince anahtar istenmiyordu; `Host: 127.0.0.1` yazan herkes yerel sayılıyordu. | **Aynı ağdaki biri sohbetleri anahtarsız okuyabiliyordu** |
+| Aynı durumda araç izni de açıksa (`disable_tools_remote: false`) | **Anahtarsız komut çalıştırabiliyordu** (`/api/shell`) |
+| "LAN Aç" ya da "Aktifleştir" senin kendi uygulamana da aynı engeli koyuyordu. | Kendi bilgisayarında sohbete mesaj yazamıyordun |
+| "Aktifleştir" anahtar yokken basılınca her istek reddediliyordu. | Ayarı geri kapatmak bile mümkün değildi, `auth.json` elle silinmeliydi |
+| Üretilen anahtar arayüze metin yerine `{"Ok": …}` diye gidiyordu. | Ekranda `[object Object]`; anahtar bir daha görülemediği için kullanılamıyordu |
+| Ağa açıkken başka cihazdaki bir sayfanın bu bilgisayarın tarayıcısından istek atmasına izin veriliyordu. | Sayfa Minus'u kullanabilirdi |
+| Cloudflare tünelinin adresi hiçbir yere yazılmıyordu. | **Tünel açılsa da her istek "Host allowlist dışında" alıyordu**, yani hiç çalışmadı |
+| Tünel adresi 8 saniyede gelmezse atılıyordu, tüneli durduran bir yol yoktu, hata nedeni gösterilmiyordu. | |
+| Anahtar iptal edilemiyordu, hangisinin ne olduğu belli değildi. | Kaybolan telefonun anahtarı geçerli kalırdı |
+| `auth.json` okunamazsa uzaktan erişim "kapalı" sayılıyor, sonraki kayıt anahtarları siliyordu. | |
+| Testler gerçek `auth.json` dosyana yazıyordu. | Testi senin bilgisayarında koşmak ayarını değiştirirdi |
+
+**SSE canlı tutma (notundaki sorun):** sohbette zaten varmış. Denedim: model 15 saniye susunca `: keep-alive` satırı gidiyor. `/v1/…` adreslerinde yoktu; onu 16 numaralı dal ekliyor. Geriye tek boşluk kalıyor: bağlam sıkıştırılırken gelen mesaj 90 saniyeye kadar **yanıt başlığı bile gönderilmeden** bekletiliyor (`app/src/server/chat/mod.rs`, `api_send_message` başı). Sohbet sistemi yasak olduğu için dokunmadım.
+
+### Karşılaştırma
+| | Önde gelen | Bizimki şimdi | Kalan eksik |
+|---|---|---|---|
+| Varsayılan | [LM Studio](https://lmstudio.ai/docs/developer/core/authentication): anahtar kapalı gelir; [Jupyter](https://jupyter-server.readthedocs.io/en/latest/operators/security.html): açık gelir | Yerelde anahtar yok, dışarıdan her zaman zorunlu | |
+| Anahtarlar | LM Studio: adlı, izinli, silinebilir; [Open WebUI](https://docs.openwebui.com/getting-started/advanced-topics/hardening.md): SHA-256 özeti, adres sınırı | Adlı, tek tek iptal edilir, yalnızca özeti saklanır | **Anahtar başına izin yok**; "araçlar" ayarı hepsi için ortak. Süre sonu yok |
+| Tarayıcı | Open WebUI: `HttpOnly` çerez, HTTPS'te `Secure` | Aynısı, `SameSite=Strict`; yalnızca okumaya yarar (resimler uzaktan da açılsın diye) | |
+| Kullanıcılar, iki adımlı giriş | Open WebUI: ikisi de var | Yok; tek kullanıcı | Bilerek |
+| Şifreli bağlantı | Hepsi önüne bir vekil ya da VPN koymayı öneriyor | Aynısı | **Ev ağında `http://` düz gider**; anahtar ağda okunabilir |
+
+**Cloudflare hızlı tünel sohbet için uygun değil.** Cloudflare kendi belgesinde [canlı akışı (SSE) desteklemediğini](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) yazıyor; Minus artık bunu yanıtında söylüyor. Önerim [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve): bilgisayarda `tailscale serve 8765` yeter, şifreli ve yalnızca senin cihazlarına açık. Yeni kodda ek ayar istemez, eskisi bu adresi reddederdi.
+
+### Ölçüm (aynı makine, Wine, sürüm derlemesi)
+| Bir isteğin anahtar denetimi | `main` | dal |
+|---|---|---|
+| 1 kayıtlı anahtar | 2,1 µs | 2,0 µs |
+| 32 kayıtlı anahtar | 7,7 µs | **2,5 µs** |
+
+Fark gözle görülmez; burada amaç hız değil doğruluktu. Ağ üzerinden gecikme ölçülmedi.
+
+### Ne değişti
+- `auth/src/lib.rs`: ayar, anahtarlar, dosya. Eski `auth.json` açılır; düz metin anahtarlar özete çevrilir; bozuk dosya `auth.json.bozuk-…` adıyla saklanır ve o sırada dışarıdan kimse giremez.
+- `auth/src/tunnel.rs` (yeni): geç gelen adres de bulunur, ikinci basış tüneli yeniden başlatmaz, hata nedeni gösterilir.
+- `app/src/v4/auth_mw.rs`: tek karar yeri (`judge`). İsteğin geldiği yer, `Host`, vekil başlıkları ve `Origin` birlikte değerlendirilir. Yanlış anahtar denemeleri `minus.log`'a yazılır.
+- Yeni adresler: `GET /api/remote/tunnel`, `POST /api/remote/tunnel/stop`. `POST /api/remote/config` artık `key_name` ve `revoke_key` da alır. Eski alanlar duruyor. Araç şeması ve sistem metni değişmedi.
+- "LAN Aç" ve "Aktifleştir" ilk kez basıldığında anahtar kendiliğinden üretilir ve ekranda görünür. Uzaktan erişim kapatılınca tünel de kapanır. Bu ayarlar dışarıdan değiştirilemez.
+
+**Davranış farkı:** `auth.json` içindeki `allowed_hosts` listesi kalktı. Anahtar artık her dış istekte zorunlu olduğundan adres listesi yalnızca Tailscale gibi meşru yolları engelliyordu. Arka plan işleri için üretilen iç jeton da gereksizleşti ve silindi.
+
+### Test
+Tam test: 570 geçti, 20 kaldı; kalanlar `main` ile aynı liste. Clippy temiz (`build.rs`'teki iki eski uyarı dışında). Silinen davranışların testleri (adres listesi, iç jeton, "kapalıyken herkese izin") yerlerine yenileri yazılarak değiştirildi. Tünel, sahte bir `cloudflared` ile denendi; gerçeğiyle denenmedi.
+
+### Windows'ta denenecek
+1. Proxy sekmesinde **Aktifleştir**'e bas. Anahtar kutuda görünmeli, sen sohbete yazmaya devam edebilmelisin.
+2. **LAN Aç**, Minus'u yeniden başlat. Windows güvenlik duvarı sorarsa yalnızca özel ağa izin ver.
+3. Telefondan `http://BİLGİSAYARIN-IP'Sİ:8765` aç. Anahtar sormalı. Anahtarla sohbetler okunmalı, mesaj göndermek reddedilmeli (bu varsayılan).
+4. Telefondan sohbet de etmek istersen bilgisayarda bir kez:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8765/api/remote/config -Method Post -ContentType application/json -Body '{"disable_tools_remote":false}'
+```
+
+Bunu açınca anahtarı olan herkes bilgisayarında **komut da çalıştırabilir**.
+
+### Karar senin
+- **Telefondan sohbet için düğme:** `disable_tools_remote` arayüzde yok, yalnızca yukarıdaki komutla değişiyor. Ayrıca anahtar listesi ve iptal düğmesi gerekiyor. Arayüz (26) yasak olduğundan eklemedim.
+- **Anahtar başına izin** ister misin (telefon yalnızca sohbet, araç yok)? Şu an ya hepsi ya hiçbiri.
+
+### Çakışabilecek dosyalar
+`Cargo.lock`, `app/src/server/bg_jobs.rs` (12 numaralı dal bu dosyayı baştan yazdı: çakışırsa **12'ninkini al**), `app/src/server/startup.rs`, `app/src/server/tests.rs`, `app/src/v4/mod.rs`, `app/src/v4/ops_remote.rs`.
+
+Başka sistemlerde kalan, artık işe yaramayan kod: `kaggle_api.rs:951` ve `chat/mod.rs:1305` saklı özeti anahtar diye gönderiyor; yerel istek anahtarsız geçtiği için zararsız, silinebilir. `v4/proxy/compat.rs` içinde uzaktan erişim açıkken bulut vektörünü **senin için de** kapatan bir koşul var (`allow_smart_cloud`; 16 numaralı dalda `allow_cloud`); dışarıdan gelen istek zaten kapıda durduğundan o koşul kaldırılmalı.
 ## Ek: `main`'de zaten kalan 20 test
 
 | Neden | Testler |
