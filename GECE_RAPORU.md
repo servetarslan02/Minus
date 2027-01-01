@@ -1,5 +1,22 @@
 # Gece raporu: Minus'un kalan sistemleri
 
+## Önce bunu oku
+
+- **On sistemin onu da ele alındı ve dalı gönderildi.** Üçü benim tarafımda tamam (bilgi grafı, proxy, MCP), güvenlik de öyle; altısı "kısmen", çünkü son adımları gerçek Windows, telefon ya da model istiyor. Her bölümün "Denenmeyenler" listesi o adımları sayar.
+- **İkinci aşamada öteki sistemlerdeki hatalar düzeltildi:** ayrı `duzeltme-…` dallarında, her biri `main`'de kaldığı gösterilen testlerle. Özeti "İkinci aşama" bölümünde.
+- **Bütün dallar yerelde birlikte denendi:** derleniyor, 763 test geçiyor, `main`'de kalmayan hiçbir test kalmıyor. Bu birleşim GitHub'a gönderilmedi. Nasıl birleştirileceği "Birleştirme" bölümünde.
+- **Hiçbiri gerçek Windows'ta, gerçek modelle denenmedi.** Birleştirmeden önce bakılacaklar aşağıda.
+
+### Windows'ta ilk bakılacaklar
+
+Her dalı ayrı kopyada aç; `data` klasörünün yedeğini al, çünkü 05, 07, 06, 12 ve 25 veritabanlarına yeni sütun ve tablo ekliyor (eski veriler testlerde korundu).
+
+1. **Sohbet (`duzeltme-08-sohbet`, `duzeltme-26-arayuz`):** belge ve görselle mesaj gönder, yanıtı yeniden üret, üretirken durdur, uygulamayı kapat aç. Hiçbir mesaj kaybolmamalı.
+2. **Güvenlik (`sistem-11-guvenlik`):** günlük komutlarını modele çalıştır. Gereksiz yere engellenen komut var mı?
+3. **Motor (`duzeltme-15-motor`):** Strata ile llama.cpp arasında geçiş yap, VRAM boşalıyor mu, ayarlar doğru modele yazılıyor mu?
+4. **Belge arama (`sistem-06-rag`):** gerçek PDF ve Word klasörünü eşitle, embedding modeliyle bir soru sor.
+5. **Uzaktan erişim (`sistem-24-uzaktan`):** telefondan bağlan, uzun yanıt bekle.
+
 Taban: `main` 92d4c54. Her dal doğrudan bu tabandan açıldı, birbirine dayanmaz.
 
 **Nasıl sınandı:** Linux'ta Windows hedefi (`x86_64-pc-windows-gnu`) derlendi, testler Wine 9 altında koştu. Gerçek Windows, ekran kartı, Strata ve model kullanılmadı. Wine dinleyen sürecin numarasını 0 verdiği için `ports.rs` yalnız sınama ağacında bir satır farklıydı; bu fark hiçbir dalda yok.
@@ -411,7 +428,7 @@ croner için bir güvenlik duyurusuna rastlamadım, ama paketin RustSec sayfası
 
 ## 6. Belge arama (RAG) · `sistem-06-rag` · kısmen (vektörle arama gerçek modelle sınanmadı)
 
-Commit `08fea30`.
+Commit `620ae7d`. (Son commit yalnız PDF okuyucunun adını `main`'deki hâline döndürür; `sistem-16-proxy` ile birleşince derlenmiyordu.)
 
 **Karar: depo, arama, bölme, dosya okuma ve eşitleme sökülüp baştan kuruldu.** Bulut anahtarlarını sırayla deneyen bölüm (`cloud.rs`) sağlamdı, korundu. PDF için `lopdf` yerine [pdf_oxide](https://crates.io/crates/pdf_oxide) 0.3.82 (MIT ya da Apache-2.0, saf Rust), Word için [quick-xml](https://crates.io/crates/quick-xml) 0.42.0 (MIT) kullanılıyor.
 
@@ -729,6 +746,121 @@ Aynı makine, Wine, 30 beceri; 60 tekrarın ortancası.
 ### Çakışabilecek dosyalar
 
 `memory/src/notes_skills.rs`, `memory/src/lib.rs` ve `extras.rs` (07 ile: 07 notları, bu dal becerileri çıkardı; ikisi birleşince `notes_skills.rs` boş kalır ve silinir), `agent_tools_exec.rs` (11, 12), `tools_memory.rs` (05, 07), `.gitignore` (bir satır).
+
+# İkinci aşama: öteki sistemlerdeki hatalar
+
+Kural: yalnız `main`'de kaldığı bir testle gösterilen hata düzeltildi, hiçbir sistem baştan kurulmadı. Gösterilemeyen ya da ürün kararı isteyenler en altta. Bütün dalların tam testinde kalan liste `main` ile aynı, yeni clippy uyarısı yok.
+
+| Dal | Commit | Ne düzeldi (kısaca) | Yeni test |
+|---|---|---|---|
+| `duzeltme-08-sohbet` | `928bc40` | Kaybolan mesaj, görsel ve yarım yanıt; yavaş sohbet listesi | 8 |
+| `duzeltme-15-bulut` | `549a38f` | Emekli model adı, sağlayıcının reddettiği istekler, 120 saniyede kesilen yanıt | 8 |
+| `duzeltme-15-motor` | `60ce787` | Silinen ve yanlış modele yazılan ayarlar, iki motorun birden VRAM'de kalması | 6 |
+| `duzeltme-17-tarayici` | `49f526a` | Kesilen sayfa metni, yanlış sekmede işlem, açılmayan yeni sekme | 5 |
+| `duzeltme-18-ses` | `50e7b84` | İçinde "izlediğiniz için teşekkürler" geçen diktenin tümüyle silinmesi | 1 (genişledi) |
+| `duzeltme-19-dosya` | `b98ad0c` | "Geri al"ın eski ya da elle yapılan değişikliği ezmesi, bozulan satır sonu ve kodlama | 6 |
+| `duzeltme-20-arama` | `7f395cf` | Kodda bulunmayan ifadeler, Türkçe (1254) ve büyük dosyalar, sağlam dosyaya "bozuk" denmesi | 5 |
+| `duzeltme-21-kaggle` | `ac438a8` | Kaybolan "iş bitti" bildirimi, çift indirme, başarı sayılan Unity hatası | 2 |
+| `duzeltme-gorev-listesi` | `42b3ab3` | Uzun planda görünmeyen adımlar, kilitli kalan adımlar | 3 |
+| `duzeltme-26-arayuz` | `482ba36` | Kaybolan ek, taslak, not ve ayar; 100 MB dosya yükleme | 14 |
+
+## 8. Sohbet · `duzeltme-08-sohbet`
+Yeni testlerin sekizi de `main`'de kaldı.
+- Model yüklenirken yazılan mesaj, "Durdur" denince kayboluyordu.
+- Gönderilen görsel saklanmıyordu; artık sohbetin klasöründe `gorseller/` altında duruyor ve tur sayılıyor.
+- Araç çağrısından önce yazılan metin ve satır sonu gelmeden biten son parça kayboluyordu.
+- Yarım kalan özet bütün konuşmanın yerine geçiyordu. Hatayla biten tur artık sürdürülebiliyor.
+- İçinde `;base64,` geçen kod "[Görsel]" yazısına dönüşüyordu.
+- Hız (Wine, 250 sohbet × 40 mesaj): liste 913 → 65 ms, arama 951 → 64 ms, sohbet açma 58 → 21 ms.
+- Ayrı testi yok: araçtan önce durdurulunca metnin kalması, döngü uyarısı, bekleyen arka plan bildirimi.
+
+## 15. Bulut sağlayıcılar · `duzeltme-15-bulut`
+- Hazır listedeki `claude-sonnet-4-20250514` emekli; yerine `claude-sonnet-5-6` (kayıtlı ayarda da). Yeni Claude modellerine artık kabul ettikleri düşünme ayarı gidiyor.
+- GPT-5 ve o serisine desteklemedikleri `temperature` ve `max_tokens` gönderiliyordu.
+- Yanıt başlasa bile 120 saniyede kesiliyordu; sınır artık yalnız ilk parçaya kadar.
+- Kısa hata metni sır gizleyicide çökmeye yol açıyordu.
+- **Değişen test beklentisi:** `eval` içindeki bir sınav, sağlayıcının reddettiği bir isteği doğru sayıyordu; beklenti düzeltildi.
+- Gerçek anahtarla denenmedi. Kaynak: platform.claude.com model listesi ve düşünme belgeleri.
+
+## 15. Motor ayarları · `duzeltme-15-motor`
+- Türkçe (ANSI) kayıtlı `modeller.ini` okunamayınca boş sayılıyor, ilk kayıtta bütün modeller siliniyordu.
+- `qwen4.yaml`'da kaydı olmayan modelin yanıt sınırı sessizce atılıyordu; yorumlu ya da tırnaklı komşu modelin ayarı değişiyordu. YAML'ı bozacak kayıt artık reddediliyor.
+- "Qwen4-35B" istenince "Qwen4-35B-abliterated" profili açılabiliyordu.
+- llama.cpp modeli açılınca Strata VRAM'de kalıyordu. Geçersiz istek, açık bulut modelini kapatıyordu.
+- **Değişen test beklentisi:** satır sonu sızdırma sınavı artık dosyanın gerçekten okunabildiğine bakıyor (eski beklenti bozuk YAML'ı kabul ediyordu).
+- Ayrı testi yok: yüklenirken profil silmenin engellenmesi, `strata-server.log` eskilerinin saklanması, `\\?\` yollar.
+- Bilinen eksik: INI kaydedilince içindeki yorum satırları korunmuyor.
+
+## 17. Tarayıcı · `duzeltme-17-tarayici`
+- Sayfada `<input type="hidden">` varsa (neredeyse her form) model sayfanın kalanını göremiyordu.
+- Tablo hücreleri ve kutular boşluksuz birleşiyordu; `&amp;lt;` iki kez çözülüyordu.
+- Etkin sekme bulunamayınca rastgele bir sekmede işlem yapılıyordu; artık açık hata veriyor.
+- Yeni sekme düğmesi hiç çalışmıyordu. "fc" ve "fd" ile başlayan siteler (örneğin fda.gov) başlangıç sayfasında engelliydi; bunun testi yok.
+
+## 18. Ses · `duzeltme-18-ses`
+Sessizlik süzgeci artık yalnız metnin tamamı kalıpsa çalışıyor.
+
+## 19. Dosya geçmişi · `duzeltme-19-dosya`
+- "Geri al" yalnız son düzenlemeyi geri alıyor, 2 MB üstünde çok eski bir sürümü getiriyor ve arada elle yapılan değişikliği eziyordu. Artık turun başına dönüyor, elle değişmiş dosyada durup söylüyor.
+- Girinti, CRLF, BOM ve UTF-16 korunuyor; satır numarası karışmış metin ayıklanıyor.
+- Kapsam dışı: yeni oluşturulan dosyanın geri alınması.
+
+## 20. Kod arama ve doğrulama · `duzeltme-20-arama`
+- `a || b` ve `arr[0]+1` gibi ifadeler ya bulunmuyor ya her satıra uyuyordu.
+- Windows-1254 ve 10 MB üstü dosyalar sessizce atlanıyordu; sınır 512 MB, aşılırsa söyleniyor.
+- Boş `__init__.py`, yorumlu `tsconfig.json` ve silinmiş yardımcı dosya "bozuk" sayılıyordu.
+- Hız `main` ile aynı (146 dosya: ~67 ms, `main` ~63 ms). Yeni bağımlılık: `encoding_rs` (zaten ağaçtaydı).
+
+## 21. Kaggle ve Unity · `duzeltme-21-kaggle`
+- Sohbet meşgulken ya da istek başarısızken "iş bitti" bildirimi kalıcı olarak kayboluyordu. Arayüz indirirken arka plan aynı işi ikinci kez indiriyordu.
+- **Eski testler uygulamanın çalıştırdığı kodu denemiyordu:** yalnız testte derlenen bir kopya sınanıyordu. Kopya silindi, testler gerçek yola bağlandı.
+
+## Görev listesi · `duzeltme-gorev-listesi`
+20 adımdan uzun planda model yalnız bitmiş adımları görüyordu. Silinen adımı bekleyenler kilitli kalıyordu. Bozuk dosya her okumada yeniden kopyalanıyordu.
+
+## 26. Arayüz · `duzeltme-26-arayuz`
+Testler gerçek kancaları Node'da çalıştırıyor. Uygulama ayrıca jsdom içinde açıldı: açılışta hata yok, Stüdyo kapanıp açılınca yazılan not duruyor. Gerçek tarayıcıda ve Windows'ta denenmedi.
+- Yeniden üretme, düzenleme ve geri alma belgeyi ve görseli düşürüyor, ekrandaki "📎 dosya" etiketini modele gönderiyordu.
+- Gönderilemeyen mesaj kayboluyor, ardından bütün kuyruk tek tek harcanıyordu.
+- Kuyruktan giden mesaj ya da biten arka plan işi, kutuda yazılanı ve ekleri siliyordu.
+- Stüdyo Esc ile kapanınca yazılan not ve ayar gidiyordu; kaydedilemeyen not "kaydedildi" görünüyordu; "Yeni Not" eskisini eziyordu.
+- Aynı aracın iki çağrısı yeniden açılan sohbette birbirine karışıyordu. `C:\…\a.png` yollu görseller hiç gösterilmiyordu.
+- Özetleme, model değiştirme, klasör seçme ve konuşma çevirme 30 saniyede kesiliyordu.
+- 27 MB üstü dosya yüklenemiyordu (arayüz 100 MB diyordu).
+- BMP, HEIC gibi görseller JPEG'e çevriliyor; bu çevirme gerçek tarayıcıda denenmedi.
+- Ayrı testi yok: konuşma bitmeden sohbet değiştirme, kuyruk kaleminin taslağı ezmesi, üstüne yazılan dosyanın farkı.
+
+## Düzeltilmeyenler
+
+**Karar senin:**
+1. Kaggle'da biten ama inmemiş iş 24 saat sonra sessizce siliniyor. Öneri: inene kadar sakla.
+2. Otomasyon sekmesindeki "Prompt Kuyruğu"na eklenen mesajı kimse göndermiyor. Öneri: kutuyu kaldır ya da açık sohbete bağla.
+3. Windows'taki `OPENAI_API_KEY`, Strata profilinin kendi anahtarından önce deneniyor. Öneri: bu adımı kaldır.
+4. Bulutta 90 saniye sessizlik sınırı, uzun düşünen modelleri kesebilir.
+
+**Gerçek Windows ya da model gerekiyor:**
+- Motor 4 saniye sonra ölürse arayüz bunu göstermiyor. RAM bütçesi o anki boş belleğe göre yazılıyor. HuggingFace'in bağlantı (symlink) klasöründeki modeller listelenmiyor.
+- Kaggle indirmesi 180 saniyede kesiliyor, oysa `uret.py` tek adımda 300 saniyeye izin veriyor.
+- Seslendirme ucu sesi üretiyor ama geri döndürmüyor. Ses sunucusuna başlaması için en az 8 saniye tanınıyor, yavaş diskte yetmeyebilir.
+
+**Arayüzde kalan küçükler:** onaylanan değişiklik sayısı geri alınınca düşmüyor; arka plan kartında canlı durum görünmüyor; "Geri al" birden çok dosyada hata verirse hepsini göstermiyor.
+
+# Birleştirme
+
+Yirmi dal yerelde aşağıdaki sırayla birleştirildi, derlendi ve sınandı: **763 geçti, 19 kaldı** (hepsi `main`'de zaten kalanlar). Clippy'de yalnız `minus-memory` içinde birleşmeden doğan üç kullanılmayan içe aktarma uyarısı var. Bu birleşim hiçbir dala gönderilmedi.
+
+Sıra: 05, 16, 14, 11, 07, 12, 06, 25, 24, 13, ardından `duzeltme-` dalları (08, 15-bulut, 19, 20, 15-motor, 17, 18, 21, görev listesi, 26).
+
+| Çakışma | Çözüm |
+|---|---|
+| 06 → `Cargo.lock` | 06'nınkini al, `cargo metadata` çalıştır |
+| 25 → `memory/src/lib.rs` | iki tarafı da bırak |
+| 24 → `app/src/server/bg_jobs.rs` | 12'deki dosyayı al |
+| 13 → `memory/src/lib.rs`, `extras.rs` | `notes_skills`'ten yalnız `load_global_summary` ve `save_global_summary` kalsın, beceriler `skills`'ten, notlar `notes`'tan gelsin |
+| 19, 15-motor, 26 → `app/src/server/tests.rs` sonu | iki tarafın `mod` satırlarını da bırak |
+
+Dalları tek tek almak da mümkün; yukarıdakiler dışında hiçbir ikili çakışmıyor.
+
 ## Ek: `main`'de zaten kalan 20 test
 
 | Neden | Testler |
