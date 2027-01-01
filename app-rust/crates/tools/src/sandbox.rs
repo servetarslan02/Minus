@@ -289,6 +289,24 @@ struct SnapshotEntry {
     version_id: u64,
     ts_ms: i64,
     compressed: Vec<u8>,
+    /// Düzenlemeyi yapan sohbet turu; boşsa düzenleme tek başınadır.
+    turn: String,
+    /// Düzenlemeden sonra diskte kalan içeriğin özeti. Uymuyorsa dosyayı araç dışında biri değiştirmiştir.
+    written: Option<u64>,
+}
+
+fn content_fingerprint(content: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    content.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Son düzenlemeyi yapan turun ilk kaydı: dosyanın o turdan önceki hâli.
+fn turn_start(entries: &[SnapshotEntry]) -> Option<usize> {
+    let last = entries.last()?;
+    let same = |e: &&SnapshotEntry| !last.turn.is_empty() && e.turn == last.turn;
+    Some(entries.len() - entries.iter().rev().take_while(same).count().max(1))
 }
 
 type SnapshotHistoryMap = HashMap<PathBuf, Vec<SnapshotEntry>>;
@@ -339,6 +357,42 @@ fn evict_oldest_snapshot(map: &mut SnapshotHistoryMap) -> bool {
 
 impl FileHistory {
     pub fn snapshot_before_edit(&self, path: &Path) -> Result<bool, String> {
+        self.snapshot_before_turn_edit(path, "")
+    }
+
+    /// `turn` aynı olan düzenlemeler birlikte geri alınabilir (`undo_last_turn`).
+    pub fn snapshot_before_turn_edit(&self, path: &Path, turn: &str) -> Result<bool, String> {
+        let taken = self.take_snapshot(path, turn);
+        if !matches!(taken, Ok(true)) && path.exists() {
+            // Bu düzenleme kaydedilemedi: eski kayda dönmek, aradaki değişiklikleri de sessizce silerdi.
+            self.forget(path);
+        }
+        taken
+    }
+
+    fn forget(&self, path: &Path) {
+        let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&resolve_normalized_path(path));
+        map.remove(path);
+    }
+
+    /// Son kaydın ait olduğu düzenlemenin diske yazdığı içeriği işaretler.
+    pub fn record_written(&self, path: &Path, content: &[u8]) {
+        let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&resolve_normalized_path(path)).and_then(|v| v.last_mut()) {
+            entry.written = Some(content_fingerprint(content));
+        }
+    }
+
+    /// Yazılamayan düzenlemenin kaydını geri çeker.
+    pub fn discard_last(&self, path: &Path) {
+        let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entries) = map.get_mut(&resolve_normalized_path(path)) {
+            entries.pop();
+        }
+    }
+
+    fn take_snapshot(&self, path: &Path, turn: &str) -> Result<bool, String> {
         use std::io::Read;
 
         let file = {
@@ -417,17 +471,30 @@ impl FileHistory {
         }
         let entry = map.entry(key).or_default();
         if entry.len() >= FILE_HISTORY_MAX_VERSIONS {
-            entry.remove(0);
+            // Önce turların ara kayıtları düşer; her turun ilk hâli kalır.
+            let middle = (1..entry.len()).find(|&i| !entry[i].turn.is_empty() && entry[i].turn == entry[i - 1].turn);
+            entry.remove(middle.unwrap_or(0));
         }
         entry.push(SnapshotEntry {
             version_id: next_history_version_id(),
             ts_ms: now_ms(),
             compressed,
+            turn: turn.to_string(),
+            written: None,
         });
         Ok(true)
     }
 
     pub fn undo_last_edit(&self, path: &Path) -> Result<bool, String> {
+        self.undo(path, |entries| entries.len().checked_sub(1))
+    }
+
+    /// Dosyayı, onu son düzenleyen turdan önceki hâline döndürür.
+    pub fn undo_last_turn(&self, path: &Path) -> Result<bool, String> {
+        self.undo(path, turn_start)
+    }
+
+    fn undo(&self, path: &Path, pick: impl Fn(&[SnapshotEntry]) -> Option<usize>) -> Result<bool, String> {
         use std::io::Write;
         use std::sync::atomic::AtomicU64;
         static UNDO_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -445,13 +512,19 @@ impl FileHistory {
             } else {
                 path.to_path_buf()
             };
-            map.get(&key)
-                .and_then(|v| v.last().cloned())
-                .map(|e| (key, e.version_id, e.compressed))
+            map.get(&key).and_then(|v| {
+                let chosen = &v[pick(v)?];
+                Some((key, chosen.version_id, chosen.compressed.clone(), v.last()?.written))
+            })
         };
-        let Some((key, expected_vid, compressed)) = peeked else {
+        let Some((key, expected_vid, compressed, written)) = peeked else {
             return Ok(false);
         };
+        if let (Some(written), Ok(now)) = (written, fs::read(path))
+            && content_fingerprint(&now) != written
+        {
+            return Err("Dosya bu düzenlemeden sonra başka bir yerden değiştirilmiş; yeni değişiklikler silinmesin diye geri alınmadı.".into());
+        }
         let raw = zstd::stream::decode_all(&compressed[..]).map_err(|e| e.to_string())?;
         let seq = UNDO_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
@@ -500,8 +573,10 @@ impl FileHistory {
         // Yalnızca disk yazımı başarıyla tamamlandıktan sonra ilgili version_id düşürülür.
         let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(vers) = map.get_mut(&key) {
-            if let Some(pos) = vers.iter().rposition(|e| e.version_id == expected_vid) {
-                vers.remove(pos);
+            vers.retain(|e| e.version_id < expected_vid);
+            // Dosya artık bir önceki düzenlemenin bıraktığı hâlde; sonradan elle değişirse yine korunur.
+            if let Some(previous) = vers.last_mut() {
+                previous.written = Some(content_fingerprint(&raw));
             }
             if vers.is_empty() {
                 map.remove(&key);
@@ -510,17 +585,11 @@ impl FileHistory {
         Ok(true)
     }
 
-    pub fn latest_snapshot(&self, path: &Path) -> Option<String> {
-        let compressed = {
-            let map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
-            let norm = resolve_normalized_path(path);
-            map.get(&norm)
-                .or_else(|| map.get(path))
-                .and_then(|v| v.last())
-                .map(|e| e.compressed.clone())
-        }?;
-        let raw = zstd::stream::decode_all(&compressed[..]).ok()?;
-        String::from_utf8(raw).ok()
+    /// Dosyanın, onu son düzenleyen turdan önceki içeriği.
+    pub fn before_last_turn(&self, path: &Path) -> Option<Vec<u8>> {
+        let map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = map.get(&resolve_normalized_path(path)).or_else(|| map.get(path))?;
+        zstd::stream::decode_all(&entries[turn_start(entries)?].compressed[..]).ok()
     }
 
     pub fn snapshot_count(&self, path: &Path) -> usize {
@@ -989,6 +1058,50 @@ mod tests {
         fs::write(&huge, vec![0u8; FILE_HISTORY_MAX_BYTES as usize + 64]).unwrap();
         assert!(!hist.snapshot_before_edit(&huge).unwrap());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_whole_turn_is_undone_and_other_changes_are_never_lost() {
+        let dir = std::env::temp_dir().join(format!("minus_gecmis_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (file, hist) = (dir.join("a.txt"), FileHistory::default());
+        let read = || fs::read_to_string(&file).unwrap();
+        let edit = |turn: &str, text: &str| {
+            hist.snapshot_before_turn_edit(&file, turn).unwrap();
+            fs::write(&file, text).unwrap();
+            hist.record_written(&file, text.as_bytes());
+        };
+        fs::write(&file, "ilk").unwrap();
+        edit("t1", "t1-a");
+        edit("t1", "t1-b");
+        // Sürüm sınırı aşılsa da turun başı kalır.
+        for i in 0..15 {
+            edit("t2", &format!("t2-{i}"));
+        }
+        assert_eq!(hist.before_last_turn(&file).unwrap(), b"t1-b");
+        assert!(hist.undo_last_turn(&file).unwrap());
+        assert_eq!(read(), "t1-b");
+
+        // Kullanıcı arada dosyayı değiştirdiyse geri alma onu silmez.
+        fs::write(&file, "elle").unwrap();
+        assert!(hist.undo_last_turn(&file).unwrap_err().contains("başka bir yerden"));
+        assert_eq!(read(), "elle");
+        fs::write(&file, "t1-b").unwrap();
+        assert!(hist.undo_last_turn(&file).unwrap());
+        assert_eq!(read(), "ilk");
+
+        // Yazılamayan düzenleme iz bırakmaz; kaydedilemeyecek kadar büyük olan, eski kaydı geçersiz kılar.
+        edit("t3", "t3");
+        hist.snapshot_before_edit(&file).unwrap();
+        hist.discard_last(&file);
+        assert!(hist.undo_last_edit(&file).unwrap());
+        assert_eq!(read(), "ilk");
+        edit("t4", &"x".repeat(FILE_HISTORY_MAX_BYTES as usize + 1));
+        edit("t4", "küçüldü");
+        assert!(!hist.undo_last_edit(&file).unwrap());
+        assert_eq!(read(), "küçüldü");
         let _ = fs::remove_dir_all(&dir);
     }
 }

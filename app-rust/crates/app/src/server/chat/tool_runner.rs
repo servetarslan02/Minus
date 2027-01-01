@@ -602,6 +602,10 @@ pub(super) async fn run_round_tools(
                         && !exec_res.is_error {
                             turn_dedup.entry(dk).or_insert_with(|| exec_res.clone());
                         }
+                    // Salt okunur olmayan araç dosyaları değiştirmiş olabilir; sonraki okuma yeniden yapılır.
+                    if !is_read_only_tool(&nm) {
+                        turn_dedup.clear();
+                    }
                     let result_txt = exec_res.combined.clone();
                     let budget = minus_agent::tool_output::call_char_budget(&nm, ctx_size, ctx_usage_pct, calls_in_round);
                     let (ctx_result_txt, offloaded_path) =

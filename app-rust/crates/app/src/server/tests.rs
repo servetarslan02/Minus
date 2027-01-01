@@ -6749,3 +6749,5 @@ async fn live_http_checkpoint_resume_lifecycle() {
 
 #[path = "yukleme_testleri.rs"]
 mod yukleme_testleri;
+#[path = "dosya_testleri.rs"]
+mod dosya_testleri;

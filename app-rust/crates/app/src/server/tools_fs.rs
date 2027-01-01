@@ -438,7 +438,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
             let (old_text, new_text) = match &unnumbered {
                 Some(clean) => {
                     (match_spans, match_mode) = find_edit_spans(&existing, clean);
-                    unnumbered_new = strip_line_numbers(new_text).unwrap_or_else(|| new_text.to_string());
+                    unnumbered_new = strip_numbers_near(new_text, old_text);
                     (clean.as_str(), unnumbered_new.as_str())
                 }
                 None => (old_text, new_text),
@@ -459,11 +459,13 @@ pub(super) fn try_exec_fs_tool_with_sid(
                     line_nums.join(", ")
                 ));
             }
-            let file_uses_crlf = existing.contains("\r\n");
-            let effective_new_text = if match_mode == EditMatchMode::Exact {
-                new_text.to_string()
-            } else {
+            let crlf_lines = existing.matches("\r\n").count();
+            let file_uses_crlf = crlf_lines * 2 > existing.matches('\n').count();
+            // Birebir eşleşmede de satır sonu dosyanınkine uyar; yoksa CRLF dosyaya LF satırlar karışırdı.
+            let effective_new_text = if match_mode != EditMatchMode::Exact || file_uses_crlf && !old_text.replace("\r\n", "").contains('\n') {
                 normalize_eol_for_file(new_text, file_uses_crlf)
+            } else {
+                new_text.to_string()
             };
             let old_line_cnt = old_text.lines().count().max(1);
             let new_line_cnt = effective_new_text.lines().count().max(1);
@@ -478,15 +480,16 @@ pub(super) fn try_exec_fs_tool_with_sid(
                 .iter()
                 .map(|&(pos, _)| existing[..pos].bytes().filter(|&b| b == b'\n').count() + 1)
                 .collect();
-            if let Err(e) = crate::v4::system::global_file_history().snapshot_before_edit(&abs) {
-                eprintln!("[tools_fs] edit_file snapshot hatası ({}): {e}", shown(&abs));
-            }
             let mut updated = String::with_capacity(existing.len() + effective_new_text.len());
             let mut cursor = 0usize;
             for &(s, e) in affected_spans {
                 if s >= cursor && e <= existing.len() && s <= e {
                     updated.push_str(&existing[cursor..s]);
-                    updated.push_str(&effective_new_text);
+                    if match_mode == EditMatchMode::LineTrimmed {
+                        updated.push_str(&fit_indentation(&existing[s..e], old_text, &effective_new_text));
+                    } else {
+                        updated.push_str(&effective_new_text);
+                    }
                     cursor = e;
                 }
             }
@@ -495,7 +498,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
             let Some(encoded) = encoding.encode(&updated) else {
                 return Some("Hata: Yeni metin dosyanın ANSI (Windows-1254) kodlamasında yazılamıyor; dosyayı UTF-8 olarak write_file ile yeniden yaz.".to_string());
             };
-            match write_atomic(&abs, &encoded) {
+            match write_with_history(state, sid, &abs, &encoded) {
                 Ok(()) => {
                     let syntax_note = hooks::validate_file_syntax(p_str, &updated)
                         .map(|w| format!("\n[UYARI] {w}"))
@@ -598,13 +601,7 @@ pub(super) fn try_exec_fs_tool_with_sid(
             {
                 return Some(format!("Klasör oluşturulamadı ({}): {e}", shown(parent)));
             }
-            if let Ok(sym_meta) = fs::symlink_metadata(&abs)
-                && sym_meta.is_file()
-                && let Err(e) = crate::v4::system::global_file_history().snapshot_before_edit(&abs)
-            {
-                eprintln!("[tools_fs] write_file snapshot hatası ({}): {e}", shown(&abs));
-            }
-            match write_atomic(&abs, content.as_bytes()) {
+            match write_with_history(state, sid, &abs, &encode_like_existing(&abs, content)) {
                 Ok(()) => {
                     let syntax_note = hooks::validate_file_syntax(p_str, content)
                         .map(|w| format!("\n[UYARI] {w}"))
@@ -949,16 +946,80 @@ fn normalize_eol_for_file(text: &str, use_crlf: bool) -> String {
     }
 }
 
+/// Dosyayı geçmişe kaydederek yazar. Aynı sohbet turundaki düzenlemeler birlikte geri alınabilir.
+fn write_with_history(state: &AppState, sid: Option<&str>, path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let history = crate::v4::system::global_file_history();
+    let turn = sid
+        .and_then(|sid| {
+            let job = state.active_streams.lock().unwrap_or_else(|e| e.into_inner()).get(sid).cloned()?;
+            let start = job.inner.lock().unwrap_or_else(|e| e.into_inner()).start_ts;
+            Some(format!("{sid}:{start}"))
+        })
+        .unwrap_or_default();
+    let taken = history.snapshot_before_turn_edit(path, &turn).unwrap_or_else(|e| {
+        eprintln!("[tools_fs] dosya geçmişi kaydedilemedi ({}): {e}", shown(path));
+        false
+    });
+    let written = write_atomic(path, content);
+    if taken {
+        match written {
+            Ok(()) => history.record_written(path, content),
+            Err(_) => history.discard_last(path),
+        }
+    }
+    written
+}
+
+/// Var olan dosyanın UTF-8 işaretini (BOM) ve UTF-16 kodlamasını korur: PowerShell 5 ve Excel işaretsiz UTF-8'deki
+/// Türkçe harfleri bozuk okur.
+fn encode_like_existing(path: &Path, content: &str) -> Vec<u8> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let _ = fs::File::open(path).and_then(|f| f.take(3).read_to_end(&mut head));
+    if head.starts_with(&[0xFF, 0xFE]) {
+        return TextEncoding::Utf16Le.encode(content.trim_start_matches('\u{feff}')).unwrap_or_default();
+    }
+    let bom = if head == [0xEF, 0xBB, 0xBF] && !content.starts_with('\u{feff}') { "\u{feff}" } else { "" };
+    [bom.as_bytes(), content.as_bytes()].concat()
+}
+
+/// Girintisi dosyadakinden farklı yazılmış düzenlemeyi dosyanın girintisine uydurur: değişmeyen satırlar dosyadaki
+/// hâliyle kalır, yeniler ilk satırdaki fark kadar kaydırılır.
+fn fit_indentation(matched: &str, old_text: &str, new_text: &str) -> String {
+    let indent = |line: &str| line[..line.len() - line.trim_start().len()].to_string();
+    let pairs: Vec<(&str, &str)> = old_text.lines().zip(matched.lines()).filter(|(old, _)| !old.trim().is_empty()).collect();
+    let Some((old_indent, file_indent)) = pairs.first().map(|(old, file)| (indent(old), indent(file))) else {
+        return new_text.to_string();
+    };
+    let fit = |line: &str| {
+        let text = line.trim_end_matches(['\r', '\n']);
+        let eol = &line[text.len()..];
+        if text.trim().is_empty() {
+            return line.to_string();
+        }
+        if let Some((_, kept)) = pairs.iter().find(|(old, _)| old.trim_end() == text.trim_end()) {
+            return format!("{kept}{eol}");
+        }
+        let own = indent(text);
+        let fitted = match own.strip_prefix(&old_indent) {
+            Some(deeper) => format!("{file_indent}{deeper}"),
+            None => file_indent.chars().take(file_indent.chars().count().saturating_sub(old_indent.len() - own.len())).collect(),
+        };
+        format!("{fitted}{}{eol}", text.trim_start())
+    };
+    new_text.split_inclusive('\n').map(fit).collect()
+}
+
 /// Düzenlenen dosyanın kodlaması; kaydederken aynen korunur.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TextEncoding {
+pub(super) enum TextEncoding {
     Utf8,
     Utf16Le,
     Windows1254,
 }
 
 impl TextEncoding {
-    fn decode(bytes: &[u8]) -> Option<(String, Self)> {
+    pub(super) fn decode(bytes: &[u8]) -> Option<(String, Self)> {
         if let Ok(s) = std::str::from_utf8(bytes) {
             return (!bytes.contains(&0)).then(|| (s.to_string(), Self::Utf8));
         }
@@ -1006,6 +1067,19 @@ fn strip_line_numbers(text: &str) -> Option<String> {
         out.push(rest.strip_prefix(' ').unwrap_or(rest));
     }
     any.then(|| out.join("\n"))
+}
+
+/// `new_text` içinden satır numaralarını atar. Yalnızca bir kısmı numaralıysa, `old_text`in numaralarını sürdürenler
+/// atılır; öteki satırlar olduğu gibi kalır.
+fn strip_numbers_near(new_text: &str, old_text: &str) -> String {
+    if let Some(clean) = strip_line_numbers(new_text) {
+        return clean;
+    }
+    let number = |line: &str| line.split_once(':').and_then(|(no, rest)| Some((no.parse::<usize>().ok()?, rest.strip_prefix(' ').unwrap_or(rest).to_string())));
+    let first = old_text.lines().find_map(number).map_or(0, |(no, _)| no);
+    let range = first..first + old_text.lines().count() + new_text.lines().count();
+    let clean = |line: &str| number(line).filter(|(no, _)| range.contains(no)).map_or_else(|| line.to_string(), |(_, rest)| rest);
+    new_text.split('\n').map(clean).collect::<Vec<_>>().join("\n")
 }
 
 #[cfg(test)]
