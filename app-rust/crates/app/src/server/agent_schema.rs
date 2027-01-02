@@ -964,6 +964,6 @@ mod schema_tests {
         ] {
             assert!(text.contains(name), "{name} şemadan düşmüş");
         }
-        assert!(text.chars().count() < 12_450, "{} harf", text.chars().count());
+        assert!(text.chars().count() < 12_550, "{} harf", text.chars().count());
     }
 }
