@@ -360,7 +360,9 @@ pub(super) mod win_native {
         UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
         UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
         UIA_TreeItemControlTypeId, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
-        UIA_IsOffscreenPropertyId, UIA_NamePropertyId, UIA_CONTROLTYPE_ID,
+        UIA_IsOffscreenPropertyId, UIA_NamePropertyId, UIA_CONTROLTYPE_ID, IUIAutomationElement, IUIAutomationTextPattern,
+        UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_PROPERTY_ID, UIA_SelectionItemIsSelectedPropertyId, UIA_TextControlTypeId,
+        UIA_TextPatternId, UIA_ToggleToggleStatePropertyId, UIA_ValueValuePropertyId,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -382,7 +384,7 @@ pub(super) mod win_native {
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() || crate::window::is_overlay(hwnd) {
             return BOOL(1);
         }
         let mut tbuf = [0u16; 512];
@@ -469,6 +471,7 @@ pub(super) mod win_native {
         else if ct == UIA_HyperlinkControlTypeId { Some("Hyperlink") }
         else if ct == UIA_DataItemControlTypeId { Some("DataItem") }
         else if ct == UIA_DocumentControlTypeId { Some("Document") }
+        else if ct == UIA_TextControlTypeId { Some("Text") }
         else { None }
     }
 
@@ -500,6 +503,50 @@ pub(super) mod win_native {
         children
     }
 
+    /// Alanın içindeki yazı ve öğenin durumu (seçili, işaretli, devre dışı). Parola alanının içi okunmaz.
+    fn value_and_state(el: &IUIAutomationElement, role: &str, cached: bool) -> (String, &'static str) {
+        let read = |id: UIA_PROPERTY_ID| unsafe { if cached { el.GetCachedPropertyValue(id) } else { el.GetCurrentPropertyValue(id) } }.ok();
+        let yes = |id| read(id).and_then(|v| bool::try_from(&v).ok());
+        let mut value = String::new();
+        if matches!(role, "Edit" | "Document" | "ComboBox" | "Slider") && yes(UIA_IsPasswordPropertyId) != Some(true) {
+            value = read(UIA_ValueValuePropertyId).map(|v| v.to_string()).unwrap_or_default();
+            if value.is_empty() && role != "Slider" {
+                value = unsafe { el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).and_then(|t| t.DocumentRange()?.GetText(MAX_VALUE as i32)) }.map(|b| b.to_string()).unwrap_or_default();
+            }
+        }
+        // Daha uzun belgenin okunan yeri sonu değildir; yalnız başı gösterilir.
+        if value.chars().count() >= MAX_VALUE {
+            value = value.chars().take(200).chain(['…']).collect();
+        }
+        let state = if yes(UIA_IsEnabledPropertyId) == Some(false) {
+            "devre dışı"
+        } else if matches!(role, "CheckBox" | "Button") && read(UIA_ToggleToggleStatePropertyId).and_then(|v| i32::try_from(&v).ok()) == Some(1) {
+            "açık"
+        } else if matches!(role, "TabItem" | "ListItem" | "TreeItem" | "RadioButton" | "DataItem") && yes(UIA_SelectionItemIsSelectedPropertyId) == Some(true) {
+            "seçili"
+        } else {
+            ""
+        };
+        (value, state)
+    }
+
+    /// Bir alandan okunan en uzun yazı, harf; yazının sonu da gösterildiği için belgenin tamamı okunur.
+    const MAX_VALUE: usize = 20_000;
+
+    /// Klavyenin yazacağı tek satırlık alan; imleç başka bir yerdeyse `None`.
+    pub(in crate::server) fn focused_field() -> Option<Area> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let el = automation.GetFocusedElement().ok()?;
+            if el.CurrentControlType().ok()? != UIA_EditControlTypeId {
+                return None;
+            }
+            let r = el.CurrentBoundingRectangle().ok()?;
+            Some(Area { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top })
+        }
+    }
+
     /// Pencerenin ekranda görünen, adı ya da kimliği olan kullanılabilir öğeleri. Özellikler tek çağrıda topluca okunur;
     /// öğe başına ayrı çağrı, karşı programı her seferinde bekletir.
     pub(in crate::server) fn read_elements(win: &WinInfo) -> Result<Vec<Element>, String> {
@@ -510,7 +557,7 @@ pub(super) mod win_native {
                 .map_err(|e| format!("öğe okuyucu başlatılamadı: {e}"))?;
             let cond = automation.CreateTrueCondition().map_err(|e| format!("öğe koşulu oluşturulamadı: {e}"))?;
             let cache = automation.CreateCacheRequest().and_then(|c| {
-                for id in [UIA_ControlTypePropertyId, UIA_NamePropertyId, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId] {
+                for id in [UIA_ControlTypePropertyId, UIA_NamePropertyId, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId, UIA_ValueValuePropertyId, UIA_IsPasswordPropertyId, UIA_IsEnabledPropertyId, UIA_ToggleToggleStatePropertyId, UIA_SelectionItemIsSelectedPropertyId] {
                     c.AddProperty(id)?;
                 }
                 Ok(c)
@@ -558,14 +605,16 @@ pub(super) mod win_native {
                     let id = (if cached { el.CachedAutomationId() } else { el.CurrentAutomationId() }).map(|b| b.to_string()).unwrap_or_default();
                     let Ok(r) = (if cached { el.CachedBoundingRectangle() } else { el.CurrentBoundingRectangle() }) else { continue };
                     let area = Area { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top };
-                    if (name.is_empty() && id.is_empty()) || area.w <= 1 || area.h <= 1 {
+                    if name.trim().is_empty() && (id.is_empty() || role == "Text") || area.w <= 1 || area.h <= 1 {
                         continue;
                     }
                     if seen.insert((role, name.clone(), id.clone(), area.x, area.y)) {
-                        out.push(Element { role, name, id, area });
+                        let (value, state) = value_and_state(&el, role, cached);
+                        out.push(Element { role, name, id, area, value, state });
                     }
                 }
             }
+            crate::server::desktop_native::drop_inner_labels(&mut out);
             if read_any { Ok(out) } else { Err(last_err) }
         }
     }

@@ -7,6 +7,7 @@ import { extractSessionFileChanges } from "./floatingDockLayout.js";
 import { clampMarks, collectFileChanges, lineDiff, newestFirst, toolDiffRows } from "./fileChanges.js";
 import { describeRun, describeTool, terminalLines, toolRuns } from "./toolActivity.js";
 import { isOutput } from "./media.js";
+import { actionLine, EMPTY, panelReducer, plain } from "./pcPanelState.js";
 
 const tool = (name, args, extra = {}) => ({ type: "tool", id: `${name}-${JSON.stringify(args)}`, name, args: JSON.stringify(args), done: true, result: "", ...extra });
 const turn = (...blocks) => [{ role: "assistant", blocks }];
@@ -156,4 +157,21 @@ test("mesaj silinince onay ve geri alma kayıtları kalan değişikliklere iner"
 test("çıktılar belge, resim ve sayfadır; kod ve ayar dosyaları sayılmaz", () => {
   const files = ["rapor.pdf", "C:/x/araba.glb", "sayfa.html", "not.md", "kod.py", "ayar.json", "stil.css", "adsız"];
   assert.deepEqual(files.filter(isOutput), ["rapor.pdf", "C:/x/araba.glb", "sayfa.html", "not.md"]);
+});
+
+test("bilgisayar adımı ne yapıldığını söyler, canlı panel son düşünceyi ve işi gösterir", () => {
+  const pc = (toolName, args, extra) => describeTool(tool("desktop_control", { tool: toolName, args }, extra));
+  const said = (d) => [d.verb, d.target].join(" ").trim();
+  assert.equal(said(pc("click_element", { selector: "Button|Kaydet" }, { done: false })), "Tıklanıyor Kaydet");
+  assert.equal(said(pc("click_element", { x: 500, y: 20 }, { result: 'Tıklandı: (500, 20), "Not Defteri" penceresi. Ekran' })), "Tıklandı Not Defteri");
+  assert.equal(said(pc("open_application", { app_name: "Hesap Makinesi" }, { done: false })), "Program açılıyor Hesap Makinesi");
+  assert.equal(said(pc("execute_sequence", { steps: [{ tool: "press_key_global", args: { key: "Ctrl+S" } }, { tool: "type_into_element", args: { text: "a" } }] })), 'Adımlar yapıldı Tuşa basıldı Ctrl+S, Yazıldı "a"');
+  assert.equal(said(describeTool(tool("browser_control", { tool: "browser_navigate", args: { url: "https://a.test" } }))), "Sayfa açıldı https://a.test");
+
+  const call = { type: "tool_call", tool_call: { id: "1", function: { name: "desktop_control", arguments: { tool: "capture_screenshot" } } } };
+  let s = panelReducer(EMPTY, [{ type: "agent_choice_reasoning", content: "Önce " }, { type: "agent_choice_reasoning", content: "bakayım" }, call]);
+  assert.deepEqual([s.thought, s.step, actionLine(s).verb], ["Önce bakayım", 1, "Ekrana bakılıyor"]);
+  s = panelReducer(s, [{ type: "tool_call_response", tool_call_id: "1", is_error: false, response: "" }, { type: "agent_choice_reasoning", content: "Şimdi" }, { type: "ended", how: "done" }]);
+  assert.deepEqual([s.thought, actionLine(s).verb, s.over], ["Şimdi", "Ekrana bakıldı", "done"]);
+  assert.equal(plain("## Bitti\n\n**Toplam:** `15`"), "Bitti\nToplam: 15");
 });

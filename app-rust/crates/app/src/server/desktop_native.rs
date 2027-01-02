@@ -187,6 +187,10 @@ pub(super) struct Element {
     pub name: String,
     pub id: String,
     pub area: Area,
+    /// Alanın içindeki yazı.
+    pub value: String,
+    /// "seçili", "açık", "devre dışı" ya da boş.
+    pub state: &'static str,
 }
 
 impl Element {
@@ -197,8 +201,64 @@ impl Element {
     pub(super) fn line(&self, view: View) -> String {
         let (x, y) = view.to_grid(self.center().0, self.center().1);
         let id = if self.id.is_empty() { String::new() } else { format!(" | id={}", self.id) };
-        format!("[{}] \"{}\"{id} | center=({x}, {y})", self.role, self.name)
+        let value = if self.value.is_empty() || self.value == self.name { String::new() } else { format!(" = {}", json!(shorten_value(&self.value))) };
+        let state = if self.state.is_empty() { String::new() } else { format!(" | {}", self.state) };
+        format!("[{}] \"{}\"{value}{state}{id} | center=({x}, {y})", self.role, shorten(&self.name))
     }
+
+    /// `filter` adda, türde, kimlikte ve alanın içindeki yazıda aranır.
+    pub(super) fn matches(&self, folded: &str) -> bool {
+        let fold = minus_core::fold_tr_lower;
+        fold(self.role) == folded || [&self.name, &self.id, &self.value].iter().any(|t| fold(t).contains(folded))
+    }
+
+    /// Uzun listede yer kalmazsa önce yazılar, sonra liste satırları düşer; düğme ve yazı alanı kalır.
+    fn weight(&self) -> u8 {
+        match self.role {
+            "Text" => 2,
+            "ListItem" | "TreeItem" | "DataItem" => 1,
+            _ => 0,
+        }
+    }
+
+    /// Pencere çerçevesinin ve kaydırma çubuğunun düğmeleri; işlemden sonraki kısa listede yer tutmaz.
+    fn is_frame(&self) -> bool {
+        self.role == "Button" && matches!(self.id.as_str(), "Minimize" | "Maximize" | "Restore" | "UpButton" | "DownButton" | "UpPageButton" | "DownPageButton")
+    }
+}
+
+fn shorten(text: &str) -> String {
+    let flat = text.trim();
+    if flat.chars().count() <= 160 { flat.to_string() } else { flat.chars().take(160).chain(['…']).collect() }
+}
+
+/// Alanın içindeki yazı olduğu gibi: sondaki boş satır görünmezse model kendi bastığı Enter'ı göremez ve yazıyı bozar.
+/// Uzun yazının başı ve sonu kalır; ekleme sona yapılır.
+fn shorten_value(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let count = text.chars().count();
+    if count <= 240 {
+        return text;
+    }
+    let start: String = text.chars().take(120).collect();
+    let end: String = text.chars().skip(count - 110).collect();
+    format!("{start} … {end}")
+}
+
+/// Düğmenin, sekmenin ya da satırın üstündeki yazı o öğenin adıyla aynıdır; ikinci kez sayılmaz.
+pub(super) fn drop_inner_labels(all: &mut Vec<Element>) {
+    let owners: Vec<(Area, String)> = all.iter().filter(|e| e.role != "Text").map(|e| (e.area, e.name.clone())).collect();
+    all.retain(|e| e.role != "Text" || !owners.iter().any(|(area, name)| area.holds(e.center()) && name.contains(e.name.trim())));
+}
+
+/// Modele yazılacak öğe satırları ve sığmayanların sayısı; sıra ekrandaki gibi kalır.
+pub(super) fn element_lines(all: &[&Element], view: View, most: usize, brief: bool) -> (Vec<String>, usize) {
+    let mut kept: Vec<(usize, &Element)> = all.iter().copied().enumerate().filter(|(_, e)| !brief || !e.is_frame()).collect();
+    let total = kept.len();
+    kept.sort_by_key(|(i, e)| (e.weight(), *i));
+    kept.truncate(most);
+    kept.sort_by_key(|(i, _)| *i);
+    (kept.iter().map(|(_, e)| e.line(view)).collect(), total - kept.len())
 }
 
 /// Seçiciye en iyi uyan tek öğe. Birden çok eşit aday varsa tahmin etmez, adayları sayar.
@@ -211,7 +271,9 @@ pub(super) fn pick_element<'a>(all: &'a [Element], want: &Selector, view: View) 
         }
         let Some(name) = &name else { return Some(0) };
         let shown = fold(&e.name);
-        if shown == *name { Some(0) } else if shown.starts_with(name.as_str()) { Some(1) } else if shown.contains(name.as_str()) { Some(2) } else { None }
+        let close = if shown == *name || fold(&e.id) == *name { 0 } else if shown.starts_with(name.as_str()) { 1 } else if shown.contains(name.as_str()) { 2 } else { return None };
+        // Aynı adı taşıyan düz yazı değil, kullanılabilen öğe istenmiştir.
+        Some(close * 2 + u8::from(e.role == "Text" && role.is_none()))
     };
     let best = all.iter().filter_map(rank).min().ok_or("Seçiciye uyan öğe bulunamadı.")?;
     let found: Vec<&Element> = all.iter().filter(|e| rank(e) == Some(best)).collect();
@@ -278,7 +340,7 @@ pub(super) fn run(_home: &agent_mcp_bridge::FileHome, _who: &Caller, _tool: &str
 }
 
 #[cfg(windows)]
-pub(super) use windows_side::run;
+pub(super) use windows_side::{run, watch_opened};
 
 #[cfg(windows)]
 #[path = "desktop_windows.rs"]
@@ -290,6 +352,14 @@ mod tests {
 
     fn grid(area: Area) -> View {
         View { area, max: (1000.0, 1000.0) }
+    }
+
+    #[test]
+    fn a_field_shows_its_last_empty_line_and_both_ends_of_a_long_text() {
+        assert_eq!(shorten_value("bir\r\niki\r"), "bir\niki\n");
+        let long = format!("baş{}son", "x".repeat(500));
+        let shown = shorten_value(&long);
+        assert!(shown.starts_with("baş") && shown.ends_with("son") && shown.chars().count() < 240, "{shown}");
     }
 
     const SECOND: Area = Area { x: -1920, y: 120, w: 1920, h: 1080 };
@@ -385,13 +455,36 @@ mod tests {
     #[test]
     fn an_ambiguous_element_is_reported_not_guessed() {
         let view = grid(Area { x: 0, y: 0, w: 1000, h: 1000 });
-        let el = |role, name: &str, x| Element { role, name: name.into(), id: String::new(), area: Area { x, y: 10, w: 20, h: 20 } };
+        let el = |role, name: &str, x| Element { role, name: name.into(), id: String::new(), area: Area { x, y: 10, w: 20, h: 20 }, value: String::new(), state: "" };
         let all = [el("Button", "Kaydet", 0), el("Button", "Farklı Kaydet", 100), el("Edit", "Ad", 200), el("Button", "Sil", 300), el("Button", "Sil", 400)];
         assert_eq!(pick_element(&all, &parse_selector("KAYDET"), view).unwrap().area.x, 0);
         assert_eq!(pick_element(&all, &parse_selector("farklı"), view).unwrap().area.x, 100);
         let err = pick_element(&all, &parse_selector("Button|Sil"), view).unwrap_err();
         assert!(err.contains("(311, 21)") && err.contains("(411, 21)"), "{err}");
         assert!(pick_element(&all, &parse_selector("Yok"), view).is_err());
+    }
+
+    #[test]
+    fn the_list_tells_what_is_written_and_keeps_the_controls_when_it_is_cut() {
+        let view = grid(Area { x: 0, y: 0, w: 1000, h: 1000 });
+        let el = |role, name: &str, id: &str, value: &str, x| Element { role, name: name.into(), id: id.into(), area: Area { x, y: 10, w: 20, h: 20 }, value: value.into(), state: "" };
+        let mut all = vec![
+            el("Text", "Ekran 22.500", "CalculatorResults", "", 0),
+            el("ListItem", "a.txt", "", "", 100),
+            el("Button", "Kaydet", "1", "", 200),
+            el("Text", "Kaydet", "", "", 200),
+            el("Edit", "Dosya adı:", "1001", "hesap\n.txt", 300),
+            el("Button", "Ekranı kapla", "Maximize", "", 400),
+        ];
+        drop_inner_labels(&mut all);
+        assert_eq!(all.len(), 5, "düğmenin üstündeki yazı ikinci kez sayılmaz");
+        assert!(all[3].line(view).starts_with(r#"[Edit] "Dosya adı:" = "hesap\n.txt" | id=1001"#), "{}", all[3].line(view));
+        assert_eq!(pick_element(&all, &parse_selector("Edit|1001"), view).unwrap().role, "Edit");
+        let found = |f: &str| all.iter().filter(|e| e.matches(&minus_core::fold_tr_lower(f))).count();
+        assert_eq!((found("text"), found("22.500"), found("hesap"), found("Button")), (1, 1, 1, 2));
+        let refs: Vec<&Element> = all.iter().collect();
+        let (lines, left) = element_lines(&refs, view, 2, true);
+        assert!(lines[0].contains("Kaydet") && lines[1].contains("Dosya adı") && left == 2, "{lines:?}");
     }
 
     #[test]

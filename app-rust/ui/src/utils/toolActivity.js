@@ -1,6 +1,7 @@
 // Sohbetteki araç satırları: hangi araç ne yapıyor, hangileri tek satırda birleşir. Çizim ToolActivity.jsx'tedir.
 import { parsePartialJsonFields } from "./chatHelpers.js";
 import { baseName, pathKey } from "./fileChanges.js";
+import { screenAction } from "./screenActions.js";
 
 // araç: [simge, sürerken, bitince, birleşince ("3 dosya okundu" gibi)]
 const TOOLS = {
@@ -54,14 +55,14 @@ export function toolCall(block) {
 /** Satırın söylediği: simge, iş (yapılıyor / yapıldı) ve neye yapıldığı. */
 export function describeTool(block, running = !block?.done) {
   const { name, args } = toolCall(block);
-  const known = TOOLS[name];
+  const screen = screenAction(name, args, block?.result);
+  const known = screen?.verbs ? [TOOLS[name][0], ...screen.verbs, TOOLS[name][3]] : TOOLS[name];
   const path = args.path || args.file_path || args.dosya || "";
   const command = args.command || args.cmd || "";
   let target = "";
   if (command) target = oneLine(command);
-  else if (name === "browser_control" || name === "desktop_control") {
-    target = oneLine([args.action, args.url || args.text || args.selector || args.ref].filter(Boolean).join(" "));
-  } else if (/^(search_files|find_files)$/.test(name)) target = oneLine(args.query || args.pattern || args.name);
+  else if (screen) target = oneLine(screen.target);
+  else if (/^(search_files|find_files)$/.test(name)) target = oneLine(args.query || args.pattern || args.name);
   else if (path) target = name === "list_directory" ? oneLine(path) : baseName(path);
   else target = oneLine(args.url || args.query || args.job_id || args.task || args.prompt || args.name || args.title || args.text || args.content || "");
   if (known?.[0] === "folder" && /^\.?[\\/]?$/.test(target)) target = "çalışma klasörü";

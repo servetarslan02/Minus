@@ -281,3 +281,11 @@ fn native_desktop_clicks_types_scrolls_and_reports_honestly() {
     let _ = fs::remove_dir_all(&root);
     unsafe { let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)); }
 }
+
+#[test]
+fn a_wait_is_understood_however_the_model_writes_it() {
+    for args in [json!({"time": 0.3}), json!({"ms": 300}), json!({"timeout": 300}), json!({"seconds": "0.3"})] {
+        assert_eq!(wait_ms(&args), Some(300.0), "{args}");
+    }
+    assert_eq!(wait_ms(&json!({})), None);
+}

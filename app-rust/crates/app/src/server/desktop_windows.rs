@@ -90,6 +90,7 @@ type Step = Result<Done, Fail>;
 pub(in crate::server) fn run(home: &FileHome, caller: &Caller, tool: &str, args: &Value, has_terminator: bool) -> Option<String> {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     *WHO.lock().unwrap_or_else(|e| e.into_inner()) = Some(caller.clone());
+    crate::window::show_pc_use(&caller.chat);
     // Ölçekli ekranda (%125, %150) bütün koordinatlar gerçek piksel olsun.
     let old_dpi = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let out = answer(home, tool, args, has_terminator);
@@ -97,6 +98,25 @@ pub(in crate::server) fn run(home: &FileHome, caller: &Caller, tool: &str, args:
         unsafe { SetThreadDpiAwarenessContext(old_dpi) };
     }
     out
+}
+
+/// Komut bir pencere açtıysa o da bilgisayar kullanımıdır: öne gelen yeni pencere Minus'u kapatınca canlı panel görünür.
+pub(in crate::server) fn watch_opened(sid: &str) -> impl FnOnce() + use<> {
+    let known: Vec<isize> = win_native::list_visible_windows().iter().map(|w| w.hwnd.0 as isize).collect();
+    let sid = sid.to_string();
+    move || {
+        std::thread::spawn(move || {
+            for _ in 0..12 {
+                let front = win_native::foreground();
+                let opened = win_native::list_visible_windows().into_iter().any(|w| w.hwnd == front && !is_ours(&w) && !w.title.is_empty());
+                if opened && !known.contains(&(front.0 as isize)) {
+                    crate::window::show_pc_use(&sid);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+    }
 }
 
 fn answer(home: &FileHome, tool: &str, args: &Value, has_terminator: bool) -> Option<String> {
@@ -112,7 +132,7 @@ fn answer(home: &FileHome, tool: &str, args: &Value, has_terminator: bool) -> Op
         Ok(done) if !done.acts => Some(done.text),
         Ok(done) => Some(finish(home, done, started, since)),
         Err(Fail::Unknown) => (!has_terminator).then(|| format!("Hata: '{tool}' masaüstü aracı yok. Kullanılabilenler: capture_screenshot, get_window_tree, get_applications_and_windows_list, open_application, activate_element, click_element, type_into_element, set_value, press_key_global, scroll_element, mouse_drag, wait_for_element, wait_for_change, set_coordinate_scale, execute_sequence.")),
-        Err(Fail::Moved) => Some(match show_monitor(home, None) {
+        Err(Fail::Moved) => Some(match show_result(home, None) {
             Ok(picture) => format!("Tıklanmadı: bu yer, sana gösterilen görüntüden sonra değişmiş. Yeni görüntüye göre karar ver.\n\n{picture}"),
             Err(e) => format!("Hata: hedef değişmiş, tıklanmadı; yeni görüntü alınamadı: {e}"),
         }),
@@ -287,6 +307,7 @@ fn capture(home: &FileHome, args: &Value) -> Result<String, String> {
     } else {
         (front_monitor()?, true, "Ekran".to_string())
     };
+    let blind = whole && crate::server::chat::tool_runner::sees_no_images(&who().model);
     let frame = grab(area)?;
     let mut saved = String::new();
     if let Some(path) = text_arg(args, &["output_path", "save_path", "path"]) {
@@ -297,7 +318,10 @@ fn capture(home: &FileHome, args: &Value) -> Result<String, String> {
     }
     let size = format!("{}x{}", frame.area.w, frame.area.h);
     let more = if whole && all.len() > 1 { format!(" {} ekran var, ötekiler için monitor: 1-{}.", all.len(), all.len()) } else { String::new() };
-    Ok(format!("{what} ({size} piksel).{more}{saved}\n\n{}", show(home, frame, whole)?))
+    let picture = show(home, frame, whole)?;
+    // Resim kişiye görünür; onu göremeyen model ekranın yazılı hâlini de alır.
+    let list = if blind { format!("\n\n{}", show_result(home, None).unwrap_or_default()) } else { String::new() };
+    Ok(format!("{what} ({size} piksel).{more}{saved}\n\n{picture}{list}"))
 }
 
 /// Minus'un kendi penceresinin görünen parçaları (öndeyse hiçbiri). Sohbet yazı akıtırken sürekli değişir; bu, yapılan
@@ -326,7 +350,7 @@ fn our_visible_parts(touched: Option<(i32, i32)>) -> Vec<Area> {
 }
 
 /// İşlemden sonra ekranın önce değişmesini, sonra durulmasını bekler. Hiç değişmezse ikinci değer `None` olur.
-fn settle(mut before: Frame, acted: Instant, point: Option<(i32, i32)>, first: Duration) -> Result<(Frame, Option<(Area, Duration)>), String> {
+fn settle(mut before: Frame, acted: Instant, point: Option<(i32, i32)>, first: Duration, most: Duration) -> Result<(Frame, Option<(Area, Duration)>), String> {
     let ours = our_visible_parts(point);
     let mut last: Option<Frame> = None;
     let mut last_move = Instant::now();
@@ -351,7 +375,7 @@ fn settle(mut before: Frame, acted: Instant, point: Option<(i32, i32)>, first: D
                 // Yalnız düğmenin kendisi oynadıysa asıl sonuç (açılan pencere, yeni sayfa) henüz gelmemiş olabilir.
                 let only_target = point.is_some_and(|p| area.holds(p)) && area.pixels() * 50 < before.area.pixels();
                 let wait = if only_target { Duration::from_millis(350) } else { Duration::ZERO };
-                if (last_move.elapsed() >= QUIET && acted.elapsed() >= wait) || acted.elapsed() >= at + SETTLE_MAX {
+                if (last_move.elapsed() >= QUIET && acted.elapsed() >= wait) || acted.elapsed() >= at + most {
                     return Ok((now, Some((area, at))));
                 }
             }
@@ -375,13 +399,16 @@ fn change_text(change: Option<(Area, Duration)>, screen: View, waited: Duration)
 
 fn finish(home: &FileHome, done: Done, started: Instant, since: Option<Duration>) -> String {
     let result = (|| -> Result<String, String> {
-        let Some(before) = done.before else { return Ok(format!("\n\n{}", show_monitor(home, Some(grab(front_monitor()?)?))?)) };
+        let Some(before) = done.before else { return Ok(format!("\n\n{}", show_result(home, Some(grab(front_monitor()?)?))?)) };
         let screen = before.area;
-        let (now, change) = settle(before, started, done.point, FIRST_CHANGE)?;
-        let text = change_text(change, view_of(screen), started.elapsed());
+        let (now, change) = settle(before, started, done.point, FIRST_CHANGE, SETTLE_MAX)?;
+        let text = match new_front_title() {
+            Some(title) if change.is_none() => format!("Pencerenin adı değişti: \"{title}\"."),
+            _ => change_text(change, view_of(screen), started.elapsed()),
+        };
         // İşlem başka ekranda pencere açtıysa onu göster.
         let now = if change.is_none() && front_monitor()? != screen { None } else { Some(now) };
-        Ok(format!("{text}\n\n{}", show_monitor(home, now)?))
+        Ok(format!("{text}\n\n{}", show_result(home, now)?))
     })();
     let ago = since.filter(|d| d.as_secs() >= 3).map(|d| format!(" (önceki görüntüden {} sn sonra)", d.as_secs())).unwrap_or_default();
     match result {
@@ -414,7 +441,7 @@ fn sequence(home: &FileHome, args: &Value) -> String {
                     && i + 1 < steps.len()
                     && let Some(before) = done.before
                 {
-                    let _ = settle(before, started, done.point, Duration::from_millis(400));
+                    let _ = settle(before, started, done.point, Duration::from_millis(400), Duration::from_millis(250));
                 }
             }
             Err(e) => {
@@ -428,7 +455,7 @@ fn sequence(home: &FileHome, args: &Value) -> String {
         }
     }
     std::thread::sleep(Duration::from_millis(150));
-    let picture = show_monitor(home, None).unwrap_or_else(|e| format!("Görüntü alınamadı: {e}"));
+    let picture = show_result(home, None).unwrap_or_else(|e| format!("Ekranın son hâli alınamadı: {e}"));
     let done = lines.join("\n");
     match failed {
         Some(e) => format!("Hata: {e}\nYapılan adımlar:\n{done}\n\n{picture}"),
@@ -453,6 +480,35 @@ fn windows_shown() -> Vec<WinInfo> {
 
 fn is_ours(win: &WinInfo) -> bool {
     win.pid == std::process::id()
+}
+
+/// Görülen pencere başlıkları. Belge değişince ya da kaydedilince program başlığını değiştirir ("Adsız" -> "hesap.txt");
+/// model eski adı söylese de aynı pencere bulunur.
+static TITLES: Mutex<Vec<(String, isize)>> = Mutex::new(Vec::new());
+const TITLES_KEPT: usize = 60;
+
+fn remember_titles(shown: &[WinInfo]) {
+    let mut all = TITLES.lock().unwrap_or_else(|e| e.into_inner());
+    for w in shown.iter().filter(|w| !w.title.is_empty()) {
+        let seen = (minus_core::fold_tr_lower(&w.title), w.hwnd.0 as isize);
+        all.retain(|old| *old != seen);
+        all.push(seen);
+    }
+    let extra = all.len().saturating_sub(TITLES_KEPT);
+    all.drain(..extra);
+}
+
+/// Öndeki pencerenin adı son görüldüğünden beri değiştiyse yenisi. Kaydetme gibi işler ekranda yalnız bunu değiştirir.
+fn new_front_title() -> Option<String> {
+    let front = win_native::foreground();
+    let old = TITLES.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|(_, h)| *h == front.0 as isize)?.0.clone();
+    windows_shown().into_iter().find(|w| w.hwnd == front).map(|w| w.title).filter(|now| minus_core::fold_tr_lower(now) != old && !now.is_empty())
+}
+
+/// Bu adı daha önce taşımış ve hâlâ açık olan pencere.
+fn renamed_window(asked: &str) -> Option<WinInfo> {
+    let old = TITLES.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|(t, _)| t == asked).map(|(_, h)| *h)?;
+    windows_shown().into_iter().find(|w| w.hwnd.0 as isize == old)
 }
 
 /// `title`, `process` ya da `Window|...` seçicisiyle anılan pencere. Hiçbiri verilmemişse `None`.
@@ -490,15 +546,18 @@ fn find_window(args: &Value) -> Result<Option<WinInfo>, String> {
         Some(by_process + by_title)
     };
     let mut all = windows_shown();
+    remember_titles(&all);
     all.sort_by_key(|w| rank(w).unwrap_or(u8::MAX));
     let asked = title.as_deref().or(process.as_deref()).unwrap_or_default().to_string();
     match all.into_iter().next().filter(|w| rank(w).is_some()) {
         Some(w) => Ok(Some(w)),
+        None if let Some(w) = title.as_deref().and_then(renamed_window) => Ok(Some(w)),
         None => Err(format!("'{asked}' penceresi bulunamadı. Açık pencereler:\n{}", list_windows())),
     }
 }
 
 fn list_windows() -> String {
+    remember_titles(&windows_shown());
     let front = win_native::foreground();
     let all = monitors();
     let lines: Vec<String> = windows_shown()
@@ -640,19 +699,42 @@ fn tree(args: &Value) -> Result<String, String> {
     let all = win_native::read_elements(&win)?;
     let screen = look_at(&win)?;
     let filter = text_arg(args, &["filter", "name"]).map(minus_core::fold_tr_lower);
-    let fits: Vec<&Element> = all.iter().filter(|e| filter.as_ref().is_none_or(|f| minus_core::fold_tr_lower(&e.name).contains(f.as_str()))).collect();
+    let fits: Vec<&Element> = all.iter().filter(|e| filter.as_ref().is_none_or(|f| e.matches(f))).collect();
     let mut out = format!("Pencere: \"{}\" | {} | koordinatlar ekrana göre (0, 0)-({}, {})\n", win.title, win_native::process_name(win.pid).unwrap_or_default(), screen.max.0, screen.max.1);
-    for e in fits.iter().take(MAX_LINES) {
-        out.push_str(&e.line(screen));
+    let (lines, left) = element_lines(&fits, screen, MAX_LINES, false);
+    for line in lines {
+        out.push_str(&line);
         out.push('\n');
     }
-    if fits.len() > MAX_LINES {
-        out.push_str(&format!("({} öğe daha var; filter: \"ad\" ile daralt)\n", fits.len() - MAX_LINES));
+    if left > 0 {
+        out.push_str(&format!("({left} öğe daha var; filter: \"ad\" ile daralt)\n"));
     }
     if fits.is_empty() {
-        out.push_str("(Adı okunabilen öğe yok; capture_screenshot ile bakıp koordinatla tıkla)\n");
+        out.push_str(if all.is_empty() { "(Adı okunabilen öğe yok; capture_screenshot ile bakıp koordinatla tıkla)\n" } else { "(filter hiçbir öğeye uymadı; filtresiz iste)\n" });
     }
     Ok(truncate_utf8_chars(&out, 14000))
+}
+
+/// İşlemden sonra modele gösterilen: ekranın resmi, resim göremeyen modele öndeki pencerenin yazılı hâli.
+fn show_result(home: &FileHome, frame: Option<Frame>) -> Result<String, String> {
+    const MAX_LINES: usize = 70;
+    let front = front_text();
+    if !crate::server::chat::tool_runner::sees_no_images(&who().model) {
+        return Ok(format!("{front}{}", show_monitor(home, frame)?));
+    }
+    let win = target_window(&json!({}))?;
+    let all = win_native::read_elements(&win)?;
+    let screen = look_at(&win)?;
+    let (lines, left) = element_lines(&all.iter().collect::<Vec<_>>(), screen, MAX_LINES, true);
+    let more = if left > 0 { format!("\n({left} öğe daha var; get_window_tree ile filter: \"ad\" vererek bak)") } else { String::new() };
+    let list = if lines.is_empty() { "(Bu pencerede adı okunabilen öğe yok; kısayol tuşlarıyla ilerle)".to_string() } else { truncate_utf8_chars(&lines.join("\n"), 6000) };
+    Ok(format!("{front}Koordinatlar ekrana göre (0, 0)-({}, {}).\n{list}{more}", screen.max.0, screen.max.1))
+}
+
+/// Öne gelen pencerenin adı; araya giren onay penceresi böyle fark edilir.
+fn front_text() -> String {
+    let front = win_native::foreground();
+    windows_shown().into_iter().find(|w| w.hwnd == front && !w.title.is_empty()).map(|w| format!("Öndeki pencere: \"{}\".\n", w.title)).unwrap_or_default()
 }
 
 fn find_element(args: &Value, want: &Selector) -> Result<(WinInfo, Element, View), String> {
@@ -676,9 +758,15 @@ fn wanted(args: &Value) -> Option<Selector> {
     (!window).then_some(sel)
 }
 
+/// İstenen bekleme süresi, ms. Modeller süreyi türlü adlarla ve çoğu kez saniye olarak yazar; tanınmayan ad boşuna beklemektir.
+fn wait_ms(args: &Value) -> Option<f64> {
+    let exact = ["timeout_ms", "delay_ms", "duration_ms", "time_ms", "ms"].iter().find_map(|k| number(args.get(*k)));
+    exact.or_else(|| ["time", "seconds", "duration", "timeout", "delay"].iter().find_map(|k| number(args.get(*k))).map(|n| if n <= 30.0 { n * 1000.0 } else { n }))
+}
+
 fn wait_for_element(tool: &str, args: &Value) -> Step {
     let want = wanted(args).or_else(|| text_arg(args, &["text", "name"]).map(parse_selector)).ok_or_else(|| "selector ya da text gerekli.".to_string())?;
-    let limit = if tool == "validate_element" { 0.0 } else { number(args.get("timeout_ms").or_else(|| args.get("timeout"))).unwrap_or(5000.0).clamp(0.0, 30_000.0) };
+    let limit = if tool == "validate_element" { 0.0 } else { wait_ms(args).unwrap_or(5000.0).clamp(0.0, 30_000.0) };
     let started = Instant::now();
     loop {
         match find_element(args, &want) {
@@ -693,7 +781,7 @@ fn wait_for_element(tool: &str, args: &Value) -> Step {
 }
 
 fn wait_for_change(tool: &str, args: &Value) -> Step {
-    let asked = number(args.get("timeout_ms").or_else(|| args.get("delay_ms")).or_else(|| args.get("ms")));
+    let asked = wait_ms(args);
     let limit = Duration::from_millis(asked.unwrap_or(if tool == "delay" { 1000.0 } else { 5000.0 }).clamp(0.0, 30_000.0) as u64);
     let started = Instant::now();
     // Model son gördüğü resimden beri değişmiş bir ekranı boşuna beklemez.
@@ -703,19 +791,22 @@ fn wait_for_change(tool: &str, args: &Value) -> Step {
         None => grab(monitor_around(view()?.area)?)?,
     };
     let ours = our_visible_parts(None);
-    let mut before = before;
+    let (mut before, mut moved) = (before, false);
     while started.elapsed() < limit && !cancelled(args) {
         if tool != "delay" {
             let now = grab(before.area)?;
             ours.iter().for_each(|a| before.take_from(&now, *a));
             if changed_area(&before, &now).is_some_and(|a| !a.is_caret()) {
+                moved = true;
                 break;
             }
         }
         std::thread::sleep(Duration::from_millis(40).min(limit.saturating_sub(started.elapsed())));
     }
     let whole = monitors().contains(&before.area);
-    Ok(Done { text: format!("{:.1} sn beklendi", started.elapsed().as_secs_f32()), point: None, acts: true, before: whole.then_some(before) })
+    let still = if moved || tool == "delay" { "" } else { ", ekran değişmedi" };
+    // Hiç değişmediyse durulması da beklenmez.
+    Ok(Done { text: format!("{:.1} sn beklendi{still}", started.elapsed().as_secs_f32()), point: None, acts: true, before: (whole && moved).then_some(before) })
 }
 
 // ---- Fare ----
@@ -756,7 +847,17 @@ fn approach(args: &Value, check_target: bool) -> Result<Approach, Fail> {
         let point = place(x, y)?;
         (point, format!("({x}, {y})"))
     } else {
-        let want = wanted(args).or_else(|| text_arg(args, &["name"]).map(parse_selector)).ok_or_else(|| "x ve y (0-1000) ya da selector gerekli.".to_string())?;
+        let mut bare = args.clone();
+        let want = match wanted(args).or_else(|| text_arg(args, &["name"]).map(parse_selector)) {
+            Some(want) => want,
+            None => {
+                // Model düğmenin adını pencere adı yerine yazabiliyor; yalnız pencere adı tıklanacak yeri zaten söylemez.
+                let name = text_arg(args, &["title"]).ok_or_else(|| "x ve y (0-1000) ya da selector gerekli.".to_string())?;
+                bare.as_object_mut().map(|map| map.remove("title"));
+                parse_selector(name)
+            }
+        };
+        let args = &bare;
         let (win, el, screen) = find_element(args, &want)?;
         focus(&win)?;
         // Öne gelirken yerleşim değişmiş olabilir.
@@ -767,6 +868,7 @@ fn approach(args: &Value, check_target: bool) -> Result<Approach, Fail> {
     if by_eye {
         aim(args, false)?;
     }
+    crate::window::step_aside(point);
     let win = root_window_at(point);
     if let Some(w) = &win {
         refuse_if_higher(w.pid)?;
@@ -787,6 +889,13 @@ fn approach(args: &Value, check_target: bool) -> Result<Approach, Fail> {
     Ok((point, format!("{label}, \"{title}\" penceresi"), before))
 }
 
+/// Modelin son tıkladığı yer; hemen ardından aynı yere yazmak ikinci bir tık istemez.
+static LAST_CLICK: Mutex<Option<((i32, i32), Instant)>> = Mutex::new(None);
+
+fn just_clicked(p: (i32, i32)) -> bool {
+    LAST_CLICK.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|(at, when)| (at.0 - p.0).abs() <= 4 && (at.1 - p.1).abs() <= 4 && when.elapsed() < Duration::from_secs(2))
+}
+
 fn click_here(button: &str, times: u32) -> Result<(), String> {
     let (down, up) = match button {
         "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
@@ -802,6 +911,10 @@ fn click_here(button: &str, times: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn front_is_files(front: HWND) -> bool {
+    windows_shown().into_iter().find(|w| w.hwnd == front).and_then(|w| win_native::process_name(w.pid)).is_some_and(|p| p.eq_ignore_ascii_case("explorer.exe"))
+}
+
 fn click(tool: &str, args: &Value, check_target: bool) -> Step {
     let button = match text_arg(args, &["button", "click_type"]).map(str::to_ascii_lowercase).as_deref() {
         Some("right") => "right",
@@ -813,7 +926,17 @@ fn click(tool: &str, args: &Value, check_target: bool) -> Step {
     let double = button == "double" || tool == "double_click" || flag(args, "double");
     let times = if double { 2 } else { number(args.get("clicks").or_else(|| args.get("click_count"))).unwrap_or(1.0).clamp(1.0, 3.0) as u32 };
     let (point, label, before) = approach(args, check_target)?;
+    let front = (win_native::foreground(), front_text());
     click_here(button, times)?;
+    if times == 2 && front_is_files(front.0) {
+        // Dosya ya da klasör açılıyor; program geç gelir ve sonuç eski pencereyi gösterirdi.
+        let until = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < until && win_native::foreground() == front.0 && front_text() == front.1 {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+    *LAST_CLICK.lock().unwrap_or_else(|e| e.into_inner()) = (button == "left" && times == 1).then(|| (point, Instant::now()));
+    crate::window::mark_click(point);
     let what = match (button, times) {
         ("right", _) => "Sağ tıklandı",
         ("middle", _) => "Orta tuşla tıklandı",
@@ -835,6 +958,7 @@ fn scroll(args: &Value) -> Step {
         let mut r = RECT::default();
         unsafe { GetWindowRect(win.hwnd, &mut r) }.map_err(|e| e.to_string())?;
         let point = (r.left.midpoint(r.right), r.top.midpoint(r.bottom));
+        crate::window::step_aside(point);
         move_to(point)?;
         point
     };
@@ -862,6 +986,8 @@ fn drag(args: &Value, check_target: bool) -> Step {
     start_args["x"] = json!(from.0);
     start_args["y"] = json!(from.1);
     let (start, label, before) = approach(&start_args, check_target)?;
+    crate::window::step_aside(end);
+    crate::window::mark_click(start);
     send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)])?;
     let moved = (|| {
         for i in 1..=15 {
@@ -876,6 +1002,7 @@ fn drag(args: &Value, check_target: bool) -> Step {
     // Hata olsa da düğme basılı kalmaz.
     send(&[mouse(MOUSEEVENTF_LEFTUP, 0)])?;
     moved?;
+    crate::window::mark_click(end);
     Ok(Done { text: format!("Sürüklendi: {label} -> ({}, {})", to.0, to.1), point: Some(end), acts: true, before })
 }
 
@@ -889,6 +1016,22 @@ fn key(vk: u16, unicode: u16, up: bool) -> INPUT {
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: unicode, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
 }
 
+/// Bundan uzun yazı panodan yapıştırılır.
+const TYPED_AT_MOST: usize = 12;
+
+/// Kısa yazıyı harf harf yazar. Program bir harfi okumadan yenisi gelirse eskisi kaybolur ("deneme" yerine "eeeeee");
+/// yeni Not Defteri'nde hatasız en kısa ara ölçülerek bulundu.
+fn send_char(c: char) -> Result<(), String> {
+    const PAUSE: Duration = Duration::from_millis(16);
+    match c {
+        '\n' => win_native::send_vks(&[0x0D])?,
+        '\t' => win_native::send_vks(&[0x09])?,
+        c => send(&c.encode_utf16(&mut [0; 2]).iter().flat_map(|u| [key(0, *u, false), key(0, *u, true)]).collect::<Vec<_>>())?,
+    }
+    std::thread::sleep(PAUSE);
+    Ok(())
+}
+
 fn type_text(tool: &str, args: &Value, check_target: bool) -> Step {
     let raw = ["text", "text_to_type", "value"].iter().find_map(|k| args.get(*k)?.as_str()).ok_or_else(|| "text gerekli.".to_string())?;
     let mut point = None;
@@ -896,8 +1039,12 @@ fn type_text(tool: &str, args: &Value, check_target: bool) -> Step {
     let mut place = String::new();
     if point_arg(args, "x", "y").is_some() || wanted(args).is_some() {
         let (p, label, frame) = approach(args, check_target)?;
-        click_here("left", 1)?;
-        std::thread::sleep(Duration::from_millis(40));
+        // Alan zaten açıksa ikinci tık seçili yazıyı bırakır, hızlı gelirse çift tık sayılır; yazı eskisine eklenirdi.
+        if !just_clicked(p) && !win_native::focused_field().is_some_and(|field| field.holds(p)) {
+            click_here("left", 1)?;
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        crate::window::mark_click(p);
         (point, before, place) = (Some(p), frame, format!(" {label}"));
     } else {
         aim(args, true)?;
@@ -914,34 +1061,36 @@ fn type_text(tool: &str, args: &Value, check_target: bool) -> Step {
         win_native::send_vks(&[0x2E])?;
         std::thread::sleep(Duration::from_millis(20));
     }
-    let chars: Vec<char> = raw.replace("\r\n", "\n").chars().collect();
-    for (i, part) in chars.chunks(40).enumerate() {
+    let whole = raw.replace("\r\n", "\n");
+    // Sondaki satır sonu Enter demektir; yapıştırılan satır sonu tek satırlık alanda kaybolurdu.
+    let body = whole.trim_end_matches('\n');
+    let length = whole.chars().count();
+    let pasted = body.chars().count() > TYPED_AT_MOST
+        && crate::server::desktop_clipboard::paste_text(body, || win_native::send_vks(&[0x11, 0x56])).map_err(|e| eprintln!("[minus] yapıştırılamadı, harf harf yazılıyor: {e}")).is_ok();
+    let typed = if pasted { &whole[body.len()..] } else { &whole };
+    if pasted && !typed.is_empty() {
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    for (i, c) in typed.chars().enumerate() {
         if win_native::foreground() != front || cancelled(args) {
-            return Err(Fail::Say(format!("yazı yarıda kaldı: {} harften sonra öne başka pencere geçti ya da iş durduruldu.", i * 40)));
+            return Err(Fail::Say(format!("yazı yarıda kaldı: {} harften sonra öne başka pencere geçti ya da iş durduruldu.", length - typed.chars().count() + i)));
         }
-        let mut inputs = Vec::with_capacity(part.len() * 2);
-        for c in part {
-            match c {
-                '\n' => inputs.extend([key(0x0D, 0, false), key(0x0D, 0, true)]),
-                '\t' => inputs.extend([key(0x09, 0, false), key(0x09, 0, true)]),
-                c => inputs.extend(c.encode_utf16(&mut [0; 2]).iter().flat_map(|u| [key(0, *u, false), key(0, *u, true)])),
-            }
-        }
-        send(&inputs)?;
-        std::thread::sleep(Duration::from_millis(6));
+        send_char(c)?;
     }
     let enter = flag(args, "submit") || flag(args, "press_enter");
     if enter {
         std::thread::sleep(Duration::from_millis(30));
         win_native::send_vks(&[0x0D])?;
     }
-    let text = format!("{} harf yazıldı{place}{}", chars.len(), if enter { ", Enter basıldı" } else { "" });
+    let text = format!("{length} harf yazıldı{place}{}", if enter { ", Enter basıldı" } else { "" });
     Ok(Done { text, point, acts: true, before })
 }
 
 fn press_key(args: &Value) -> Step {
     let keys = text_arg(args, &["key", "keys", "shortcut"]).ok_or_else(|| "key gerekli (ör. Enter, Ctrl+S).".to_string())?;
-    let vks = parse_key_combo_vks(keys).ok_or_else(|| format!("'{keys}' tuşu tanınmadı. Örnekler: Enter, Tab, Ctrl+S, Alt+F4, Ctrl+Shift+N, F5. Yazı yazmak için type_into_element kullan."))?;
+    // "+" gibi işaretler klavyeye göre Shift ya da AltGr ister; tek başına yazılan işaret harf olarak gönderilir.
+    let sign = Some(keys).filter(|k| k.chars().count() == 1).and_then(|k| k.chars().next()).filter(|c| !c.is_alphanumeric() && !c.is_whitespace());
+    let vks = if sign.is_some() { Some(vec![0]) } else { parse_key_combo_vks(keys) }.ok_or_else(|| format!("'{keys}' tuşu tanınmadı. Örnekler: Enter, Tab, Ctrl+S, Alt+F4, Ctrl+Shift+N, F5. Yazı yazmak için type_into_element kullan."))?;
     if wanted(args).is_some() {
         approach(args, false)?;
         click_here("left", 1)?;
@@ -950,13 +1099,18 @@ fn press_key(args: &Value) -> Step {
     } else {
         aim(args, true)?;
     }
+    // Tuş odağı değiştirmiş olabilir; sonraki yazı yeniden tıklar.
+    *LAST_CLICK.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let before = grab(front_monitor()?).ok();
     let times = number(args.get("repeat").or_else(|| args.get("count"))).unwrap_or(1.0).clamp(1.0, 50.0) as u32;
     for i in 0..times {
         if i > 0 {
             std::thread::sleep(Duration::from_millis(25));
         }
-        win_native::send_vks(&vks)?;
+        match sign {
+            Some(c) => send_char(c)?,
+            None => win_native::send_vks(&vks)?,
+        }
     }
     let text = if times > 1 { format!("{keys} {times} kez basıldı") } else { format!("{keys} basıldı") };
     Ok(Done { text, point: None, acts: true, before })

@@ -13,6 +13,8 @@ export default defineConfig({
     // 3B görüntüleyici (three.js) yalnızca açılınca, yerel diskten yüklenir.
     chunkSizeWarningLimit: 800,
     rolldownOptions: {
+      // pc.html: model bilgisayarı kullanırken her pencerenin üstünde duran küçük canlı panel.
+      input: { index: "index.html", pc: "pc.html" },
       output: {
         codeSplitting: {
           groups: [

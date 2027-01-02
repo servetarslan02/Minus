@@ -1,0 +1,58 @@
+/* Model bilgisayarı kullanırken her pencerenin üstünde duran canlı panel (pc.html). */
+.pc-panel {
+  --mint: #00df9e;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  padding: 0 16px 12px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  user-select: none;
+  cursor: default;
+}
+[data-theme="light"] .pc-panel { --mint: #00a877; }
+.pc-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 42px;
+  flex: none;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.pc-cursor { color: var(--mint); fill: currentColor; animation: pc-alive 1.6s ease-in-out infinite; }
+.pc-panel[data-over] .pc-cursor { color: var(--text-muted); animation: none; }
+.pc-title { flex: 1; }
+.pc-step { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.pc-action {
+  flex: none;
+  overflow: hidden;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 22px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.pc-action span { margin-left: 7px; font-weight: 400; color: var(--text-secondary); }
+.pc-action[data-failed] { color: var(--danger-text); }
+.pc-thought {
+  flex: 1;
+  min-height: 0;
+  margin-top: 6px;
+  overflow: hidden;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+.pc-panel[data-over] .pc-thought { margin-top: 0; overflow-y: auto; color: var(--text-primary); }
+.pc-foot { display: flex; justify-content: flex-end; gap: 8px; flex: none; padding-top: 10px; }
+.pc-foot button { height: 32px; padding: 0 14px; border-radius: 9px; font-size: 13px; font-weight: 500; }
+.pc-open { background: var(--bg-hover); }
+.pc-open:hover { background: var(--bg-active); }
+.pc-stop { background: var(--danger-soft); color: var(--danger-text); }
+.pc-stop:hover { background: var(--danger-border); }
+.pc-stop:disabled { opacity: 0.6; }
+@keyframes pc-alive { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .pc-cursor { animation: none; } }

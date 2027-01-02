@@ -222,6 +222,9 @@ pub enum WindowCmd {
     /// Pencere çerçevesi ve sitelerin renk tercihi Minus'un temasına uyar.
     SetTheme { light: bool },
     FocusWindow,
+    /// Model bu sohbette bilgisayarı kullanmaya başladı.
+    PcUse { sid: String },
+    PcPanel(super::PanelAsk),
 }
 
 /// Sekmenin adı ve yüklenme durumu burada tutulmaz; onların tek yeri `TabSummary` listesidir.

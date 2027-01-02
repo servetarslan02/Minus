@@ -1,4 +1,6 @@
+mod pc_use;
 mod tabs;
+pub use pc_use::{is_overlay, mark_click, show_pc_use, step_aside, PanelAsk};
 pub use tabs::{
     default_home_url, is_home_url, native_browser_tabs_json, native_browser_url, native_browser_visible,
     send_window_cmd, WindowCmd,
@@ -290,7 +292,7 @@ fn exit_if_loop_stalls() {
 
 pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
     use wry::WebViewExtWindows;
-    use tao::platform::windows::WindowBuilderExtWindows;
+    use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
     use windows::Win32::UI::WindowsAndMessaging::{SM_CXICON, SM_CXSMICON};
 
     let event_loop = tao::event_loop::EventLoopBuilder::<WindowCmd>::with_user_event().build();
@@ -355,6 +357,7 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
     let mut active_tab_id: u32 = 0;
     let mut next_tab_id: u32 = 1;
     let mut is_browser_visible = false;
+    let mut pc_panel: Option<pc_use::PcPanel> = None;
     let mut look = Look {
         rect: wry::Rect {
             position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(640, 84)),
@@ -385,13 +388,21 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    event_loop.run(move |event, _, control_flow| {
+    let main_hwnd = windows::Win32::Foundation::HWND(window.hwnd() as *mut _);
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = tao::event_loop::ControlFlow::Wait;
         match event {
+            // Canlı panelin kendi pencere olayları Minus'un penceresini etkilemez.
+            tao::event::Event::WindowEvent { window_id, event, .. } if pc_panel.as_ref().is_some_and(|p| p.is(window_id)) => {
+                if matches!(event, tao::event::WindowEvent::CloseRequested) {
+                    pc_panel = None;
+                }
+            }
             tao::event::Event::WindowEvent {
                 event: tao::event::WindowEvent::CloseRequested,
                 ..
             } => {
+                pc_panel = None;
                 if let Ok(mut g) = window_proxy_store().lock() {
                     *g = None;
                 }
@@ -603,8 +614,31 @@ pub fn run_window(url: String) -> Result<(), Box<dyn std::error::Error>> {
                     bring_window_to_front(&window, &webview);
                     apply_bounds(&window, &webview, window.inner_size());
                 }
+                WindowCmd::PcUse { sid } => match &mut pc_panel {
+                    Some(panel) => panel.follow(&sid),
+                    None => pc_panel = pc_use::PcPanel::open(target, &mut web_context, &app_origin, &sid, look.background()),
+                },
+                WindowCmd::PcPanel(ask) => match (ask, &mut pc_panel) {
+                    (PanelAsk::Drag, Some(panel)) => panel.drag(),
+                    (PanelAsk::Done, Some(panel)) => panel.finished(),
+                    (PanelAsk::Close, _) => pc_panel = None,
+                    (PanelAsk::Open, Some(panel)) => {
+                        let open = serde_json::json!({ "detail": { "id": panel.sid() } });
+                        let _ = webview.evaluate_script(&format!("window.dispatchEvent(new CustomEvent('minus:open-session', {open}))"));
+                        bring_window_to_front(&window, &webview);
+                    }
+                    (_, None) => {}
+                },
             },
             _ => {}
+        }
+        if let Some(panel) = &pc_panel {
+            if panel.keep(main_hwnd) {
+                // Öndeki pencerenin değiştiğini haber veren bir olay gelmez; panel açıkken arada bakılır.
+                *control_flow = tao::event_loop::ControlFlow::WaitUntil(std::time::Instant::now() + std::time::Duration::from_millis(250));
+            } else {
+                pc_panel = None;
+            }
         }
     });
 }

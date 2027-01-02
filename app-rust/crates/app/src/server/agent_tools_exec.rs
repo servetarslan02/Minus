@@ -15,10 +15,17 @@ pub(super) fn execute_agent_tool_with_ctx(
     }
     let run = || execute_agent_tool_impl(Some(state_arc), Some(state_arc.as_ref()), sid, name, args);
     match name {
-        "powershell" | "shell" => match resolve_command_cwd(state_arc, sid, args) {
-            Ok(cwd) => tools_fs::with_shell_history(state_arc, sid, &cwd, run),
-            Err(_) => run(),
-        },
+        "powershell" | "shell" => {
+            let opened = sid.map(desktop_native::watch_opened);
+            let result = match resolve_command_cwd(state_arc, sid, args) {
+                Ok(cwd) => tools_fs::with_shell_history(state_arc, sid, &cwd, run),
+                Err(_) => run(),
+            };
+            if let Some(look) = opened {
+                look();
+            }
+            result
+        }
         "schedule_task" => {
             let started = std::time::Instant::now();
             let text = tools_schedule::schedule_task(state_arc, args);

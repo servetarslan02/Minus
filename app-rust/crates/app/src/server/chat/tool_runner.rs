@@ -991,7 +991,7 @@ pub(super) fn forget_blind_models() {
     BLIND_MODELS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
-fn sees_no_images(model: &str) -> bool {
+pub(in crate::server) fn sees_no_images(model: &str) -> bool {
     BLIND_MODELS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|m| m == model)
 }
 
