@@ -2180,10 +2180,6 @@ dependencies = [
 [[package]]
 name = "minus-audio"
 version = "1.2.0"
-dependencies = [
- "minus-core",
- "serde_json",
-]
 
 [[package]]
 name = "minus-auth"
@@ -2283,6 +2279,7 @@ dependencies = [
 name = "minus-rag"
 version = "1.2.0"
 dependencies = [
+ "base64",
  "calamine",
  "encoding_rs",
  "futures-util",

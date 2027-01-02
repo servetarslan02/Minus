@@ -6360,7 +6360,7 @@ async fn p1_security_regressions_paket_22_to_27() {
         .unwrap();
     assert_eq!(r_git_out["ok"], json!(false));
 
-    // 8. /api/audio/tts >32k chars & /api/audio/stt without allow_cloud_stt
+    // 8. /api/audio/tts çok uzun metni geri çevirir
     let r_tts_big: Value = client
         .post(format!("{base}/api/audio/tts"))
         .json(&json!({ "input": "x".repeat(33_000) }))

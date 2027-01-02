@@ -126,7 +126,6 @@ export function useVoiceMic({
     // Barge-in (Araya Girme): kullanıcı konuşmaya başladığında devam eden TTS'i anında sustur
     try {
       if (typeof window !== "undefined") {
-        window.speechSynthesis?.cancel();
         window.dispatchEvent(new CustomEvent("minus:tts-barge-in"));
       }
     } catch {}
@@ -262,7 +261,6 @@ export function useVoiceMic({
             if (rms > 0.015) {
               if (!hasSpoken) {
                 try {
-                  window.speechSynthesis?.cancel();
                   window.dispatchEvent(new CustomEvent("minus:tts-barge-in"));
                 } catch {}
               }

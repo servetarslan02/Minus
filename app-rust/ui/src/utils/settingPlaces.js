@@ -84,7 +84,7 @@ const OTHER = [
   item("memory/episodic", "Görev geçmişi", "epizodik sohbeti özetleme ders çıkar"),
   item("memory/graph", "Bilgi ilişkileri", "graf özne nesne"),
   item("templates", "Komut şablonları", "hazır prompt"),
-  item("voice", "Konuşma tanıma ve seslendirme", "whisper stt tts ses dene oku 18082 18083"),
+  item("voice", "Konuşma tanıma ve seslendirme", "mikrofon ses dene oku sesli okuma"),
   item("voice#auto-speak", "Yanıtları sesli oku", "seslendir otomatik tts"),
   item("notes", "Yeni not", "markdown defter"),
   item("todos", "Görev ekle", "görev panosu todo"),

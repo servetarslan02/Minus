@@ -14,7 +14,7 @@ mod store;
 mod sync;
 mod text;
 
-pub use cloud::{ask_json, CloudError, TEXT_MODELS};
+pub use cloud::{ask_json, speak, transcribe, CloudError, TEXT_MODELS};
 pub use embed_server::{
     cloudflare_embed_url, discover_cloudflare_accounts, CloudflareAccount, discover_gemini_keys, embed_base_url,
     find_local_embedding_gguf, is_valid_cf_account_id, load_embed_config, save_embed_config,

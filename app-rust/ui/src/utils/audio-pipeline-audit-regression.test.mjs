@@ -31,21 +31,9 @@ test("useVoiceMic aborts in-flight STT on restart/unmount and guards stale compl
   );
 });
 
-test("VoicePage cancels speechSynthesis on unmount and on minus:tts-barge-in", () => {
-  const src = fs.readFileSync(path.join(studioDir, "VoicePage.jsx"), "utf8");
-  assert.match(
-    src,
-    /addEventListener\("minus:tts-barge-in",\s*hush\)/,
-    "barge-in olayı dinlenmeli"
-  );
-  assert.match(
-    src,
-    /removeEventListener\("minus:tts-barge-in",\s*hush\)/,
-    "unmount sırasında barge-in dinleyicisi temizlenmeli"
-  );
-  assert.match(
-    src,
-    /clearTimeout\(reloadTimerRef\.current\);\s*hush\(\)/,
-    "unmount sırasında speechSynthesis iptal edilmeli"
-  );
+test("sesli okuma barge-in ile ve Ses sayfası kapanınca susar", () => {
+  const speak = fs.readFileSync(path.join(studioDir, "..", "..", "utils", "speak.js"), "utf8");
+  assert.match(speak, /addEventListener\("minus:tts-barge-in", hush\)/, "barge-in olayı dinlenmeli");
+  assert.match(speak, /working\?\.abort\(\)[\s\S]*speechSynthesis\?\.cancel\(\)/, "susturma bulut sesini de Windows sesini de kesmeli");
+  assert.match(fs.readFileSync(path.join(studioDir, "VoicePage.jsx"), "utf8"), /useEffect\(\(\) => hush, \[\]\)/, "sayfa kapanınca susmalı");
 });

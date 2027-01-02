@@ -87,6 +87,10 @@ pub(super) fn parts(command: &str) -> Vec<Part> {
                 (r.quoted, r.started, i) = (true, true, rest + 1);
             }
             '\'' | '"' => {
+                // `$d="a b"` de `$d = "a b"` gibi atamadır; değer komut adı sanılmaz.
+                if r.word.starts_with('$') && r.word.ends_with('=') {
+                    r.end_word();
+                }
                 (r.quoted, r.started) = (r.quoted || r.word.is_empty(), true);
                 i += 1;
                 while i < chars.len() && chars[i] != c {

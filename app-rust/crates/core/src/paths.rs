@@ -12,8 +12,6 @@ pub struct AppPaths {
     pub runtime_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub llama_server_exe: PathBuf,
-    pub whisper_server_exe: PathBuf,
-    pub audio_server_exe: PathBuf,
     pub cuda_lib_dir: PathBuf,
     pub slot_kv_dir: PathBuf,
     pub qwen_yaml: PathBuf,
@@ -125,11 +123,6 @@ impl AppPaths {
         Self {
             llama_server_exe: env_path("MINUS_LLAMA_SERVER_EXE")
                 .unwrap_or_else(|| engine(r"llama.cpp\build\bin\Release\llama-server.exe", "llama-server.exe")),
-            whisper_server_exe: engine(
-                r"whisper.cpp\build\bin\Release\whisper-server.exe",
-                "whisper-server.exe",
-            ),
-            audio_server_exe: engine(r"audio.cpp\audiocpp_server.exe", "audiocpp_server.exe"),
             cuda_lib_dir: engine(r"studio\unsloth_studio\Lib\site-packages\torch\lib", "cuda"),
             slot_kv_dir: store.join("slot-kv"),
             qwen_yaml: data.join("qwen4.yaml"),

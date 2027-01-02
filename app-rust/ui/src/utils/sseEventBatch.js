@@ -1,3 +1,4 @@
+import { speak } from "./speak.js";
 import { appendBlock, dropPendingCompaction, mendText, setCompactionBlock, upsertToolBlock } from "./chatHelpers.js";
 
 /** Motor açılırken de gelebilen olaylar; bunlar "yeniden başlatılıyor" yazısını kaldırmaz. */
@@ -20,30 +21,9 @@ export function createApplyEventBatch({
     return false;
   };
 
-  const speakSentence = (raw) => {
-    const clean = String(raw || "")
-      .replace(/```[\s\S]*?```/g, " ")
-      .replace(/[`*_#>[\]()]/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-    if (!clean || clean.length < 2) return;
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      const u = new SpeechSynthesisUtterance(clean);
-      u.lang = "tr-TR";
-      window.speechSynthesis.speak(u);
-      window.dispatchEvent(new CustomEvent("minus:tts-state", { detail: { speaking: true, sentence: clean } }));
-    }
-  };
+  const speakSentence = (raw) => speak(raw);
   if (typeof window !== "undefined") {
-    const onBargeIn = () => {
-      ttsBuf = "";
-      try { window.speechSynthesis?.cancel(); } catch {}
-    };
-    window.addEventListener(
-      "minus:tts-barge-in",
-      onBargeIn,
-      bargeInCtrl ? { signal: bargeInCtrl.signal } : undefined
-    );
+    window.addEventListener("minus:tts-barge-in", () => (ttsBuf = ""), bargeInCtrl ? { signal: bargeInCtrl.signal } : undefined);
   }
 
   const dispose = () => {

@@ -1,9 +1,10 @@
-﻿[package]
+[package]
 name = "minus-rag"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
+base64 = "0.23.1"
 futures-util.workspace = true
 minus-core = { path = "../core" }
 minus-memory = { path = "../memory" }

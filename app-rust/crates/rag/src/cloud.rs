@@ -2,6 +2,7 @@
 //! Bağlantılar açık tutulur; kotası dolan ya da kapanan anahtar–model çifti bir süre atlanır, sıradaki denenir.
 
 use crate::{discover_cloudflare_accounts, discover_gemini_keys, load_embed_config, CloudflareAccount};
+use base64::Engine;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::{
@@ -147,6 +148,124 @@ where
     Err(last)
 }
 
+/// Konuşmayı yazıya çeviren ve metni okuyan modeller, Türkçe ile ölçülen hız ve isabet sırasıyla.
+pub const STT_MODELS: [&str; 4] = ["gemini-transcribe-1", "gemini-3.5-transcribe", "@cf/openai/whisper-large-v3-turbo", "gemini-3.1-flash-lite"];
+pub const TTS_MODELS: [&str; 3] = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts", "gemini-3.1-flash-tts-preview"];
+const SPEECH_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn gemini_url(model: &str) -> String {
+    format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent")
+}
+
+fn answer_parts(response: &Value) -> impl Iterator<Item = &Value> {
+    response.pointer("/candidates/0/content/parts").and_then(Value::as_array).into_iter().flatten()
+}
+
+/// Ses kaydını (base64) yazıya çevirir; `(metin, model)` döner. Kayıt Google ya da Cloudflare'a gider.
+pub async fn transcribe(data_dir: &Path, audio_b64: &str, mime: &str, lang: &str) -> Result<(String, String), String> {
+    let config = load_embed_config(data_dir);
+    let keys = discover_gemini_keys(&config);
+    let accounts = discover_cloudflare_accounts(&config);
+    let mut errors: Vec<String> = Vec::new();
+    for model in STT_MODELS {
+        let text = if model.starts_with('@') {
+            if accounts.is_empty() {
+                continue;
+            }
+            let body = json!({ "audio": audio_b64, "language": lang });
+            with_keys(&accounts, model, |a: CloudflareAccount| {
+                let body = body.clone();
+                async move {
+                    let url = format!("https://api.cloudflare.com/client/v4/accounts/{}/ai/run/{model}", a.account.trim());
+                    let response = post_json(official_client(), &url, Some(&a.token), &body, SPEECH_TIMEOUT).await?;
+                    Ok(response.pointer("/result/text").and_then(Value::as_str).unwrap_or_default().to_string())
+                }
+            })
+            .await
+        } else {
+            if keys.is_empty() {
+                continue;
+            }
+            let sound = json!({ "inline_data": { "mime_type": mime, "data": audio_b64 } });
+            // Yalnız yazıya döken modellere yönerge gerekmez; genel modele ne istendiği söylenir.
+            let parts = if model.contains("transcribe") {
+                json!([sound])
+            } else {
+                json!([{ "text": format!("Bu kayıttaki konuşmayı yalnızca yazıya dök (dil: {lang}). Konuşma yoksa boş döndür.") }, sound])
+            };
+            let body = json!({ "contents": [{ "parts": parts }] });
+            with_keys(&keys, model, |key: String| {
+                let body = body.clone();
+                async move {
+                    let response = post_json(official_client(), &gemini_url(model), Some(&key), &body, SPEECH_TIMEOUT).await?;
+                    Ok(answer_parts(&response).filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<String>())
+                }
+            })
+            .await
+        };
+        match text {
+            Ok(text) => return Ok((text.trim().to_string(), model.to_string())),
+            Err(e) => errors.push(format!("{model}: {e}")),
+        }
+    }
+    Err(if errors.is_empty() { "Gemini ya da Cloudflare anahtarı tanımlı değil".into() } else { errors.join(" | ") })
+}
+
+/// Ham 16 bit tek kanal sesi çalınabilir WAV yapar.
+fn wav(pcm: &[u8], rate: u32) -> Vec<u8> {
+    let size = pcm.len() as u32;
+    let mut out = Vec::with_capacity(pcm.len() + 44);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + size).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    for part in [16u32.to_le_bytes().as_slice(), &1u16.to_le_bytes(), &1u16.to_le_bytes(), &rate.to_le_bytes(), &(rate * 2).to_le_bytes(), &2u16.to_le_bytes(), &16u16.to_le_bytes()] {
+        out.extend_from_slice(part);
+    }
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
+/// Metni okur; `(WAV ses, model)` döner.
+pub async fn speak(data_dir: &Path, text: &str, voice: &str) -> Result<(Vec<u8>, String), String> {
+    let keys = discover_gemini_keys(&load_embed_config(data_dir));
+    if keys.is_empty() {
+        return Err("Gemini anahtarı tanımlı değil".into());
+    }
+    let body = json!({
+        "contents": [{ "parts": [{ "text": text }] }],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": { "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice } } }
+        }
+    });
+    let mut errors: Vec<String> = Vec::new();
+    for model in TTS_MODELS {
+        let sound = with_keys(&keys, model, |key: String| {
+            let body = body.clone();
+            async move {
+                let response = post_json(official_client(), &gemini_url(model), Some(&key), &body, SPEECH_TIMEOUT).await?;
+                let part = answer_parts(&response).find_map(|p| p.get("inlineData")).ok_or_else(|| CloudError::new(0, "yanıtta ses yok"))?;
+                let data = part.get("data").and_then(Value::as_str).unwrap_or_default();
+                let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| CloudError::new(0, "ses çözülemedi"))?;
+                if bytes.starts_with(b"RIFF") {
+                    return Ok(bytes);
+                }
+                let mime = part.get("mimeType").and_then(Value::as_str).unwrap_or_default();
+                let rate = mime.split("rate=").nth(1).and_then(|r| r.split(';').next()?.parse().ok()).unwrap_or(24_000);
+                Ok(wav(&bytes, rate))
+            }
+        })
+        .await;
+        match sound {
+            Ok(bytes) => return Ok((bytes, model.to_string())),
+            Err(e) => errors.push(format!("{model}: {e}")),
+        }
+    }
+    Err(errors.join(" | "))
+}
+
 fn parse_answer(text: &str) -> Result<Value, CloudError> {
     let text = text.trim();
     let text = text.strip_prefix("```json").or_else(|| text.strip_prefix("```")).unwrap_or(text);
@@ -213,6 +332,13 @@ async fn ask_cloudflare(accounts: &[CloudflareAccount], model: &str, system: &st
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn raw_speech_becomes_a_playable_wav() {
+        let out = super::wav(&[1, 2, 3, 4], 24_000);
+        assert_eq!((&out[..4], &out[8..12], out.len()), (b"RIFF".as_slice(), b"WAVE".as_slice(), 48));
+        assert_eq!(u32::from_le_bytes(out[24..28].try_into().unwrap()), 24_000);
+    }
     use super::*;
 
     #[tokio::test]

@@ -1215,6 +1215,11 @@ pub(super) fn normalize_playwright_tool_call(tool: &str, args: &Value) -> (Strin
                 for item in arr.iter_mut() {
                     if let Some(obj) = item.as_object_mut() {
                         promote_target(obj);
+                        // Alan türü listede yoksa ("number", "date") metin kutusu gibi doldurulur.
+                        let known = ["textbox", "checkbox", "radio", "combobox", "slider"];
+                        if !obj.get("type").and_then(Value::as_str).is_some_and(|t| known.contains(&t)) {
+                            obj.insert("type".to_string(), json!("textbox"));
+                        }
                     }
                 }
             }
@@ -1536,6 +1541,15 @@ pub(super) fn call_playwright_mcp_persistent(
         ensure_cdp_browser_ready(supervisor, data_dir);
         result = run();
     }
+    // Açık sekme gezinmeyi kesebiliyor; adres yeni sekmede açılır.
+    if norm_tool == "browser_navigate" && result.as_ref().is_err_and(|e| e.contains("ERR_ABORTED")) {
+        let open = json!({ "action": "new", "url": norm_args["url"] });
+        if let Ok(val) = PLAYWRIGHT.call(&target, "browser_tabs", open)
+            && !is_error_result(&val)
+        {
+            result = Ok(mcp_content_text(&FileHome::new(root, Some(&who.chat)), &val, None, "tarayici", BROWSER_IMAGE_LABEL));
+        }
+    }
     if norm_tool == "browser_close" {
         reset_playwright();
     }
@@ -1786,6 +1800,9 @@ mod desktop_bridge_tests {
         assert_eq!(t, "browser_network_requests");
         assert_eq!(a["static"], false);
 
+        let fields = json!({ "fields": [{ "target": "e1", "type": "number", "value": "3" }, { "target": "e2", "type": "checkbox", "value": "true" }] });
+        let (_, a) = normalize_playwright_tool_call("browser_fill_form", &fields);
+        assert_eq!((&a["fields"][0]["type"], &a["fields"][1]["type"]), (&json!("textbox"), &json!("checkbox")));
         let (t, _) = normalize_playwright_tool_call("browser_back", &json!({}));
         assert_eq!(t, "browser_navigate_back");
 

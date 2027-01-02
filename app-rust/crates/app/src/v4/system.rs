@@ -7,7 +7,6 @@ use axum::{
     Json,
 };
 use minus_agent::AppState;
-use minus_audio::{start_audio_tts_server_with_opts, start_whisper_server, DEFAULT_AUDIO_TTS_PORT, DEFAULT_WHISPER_PORT};
 use minus_scheduler::{ScheduledTaskStore, ToolTaskQueue};
 use minus_tools::{audit_and_maintenance, sandbox::FileHistory};
 use serde_json::{json, Value};
@@ -407,64 +406,6 @@ pub async fn api_tool_tasks_list() -> Json<Value> {
         "tasks": global_tool_tasks().list(),
         "bg_jobs": bg_jobs
     }))
-}
-
-pub async fn api_audio_control(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Json<Value> {
-    let service = body.get("service").and_then(|v| v.as_str()).unwrap_or("whisper");
-    let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("start");
-    match (service, action) {
-        ("whisper", "start") => {
-            let paths = state.paths.clone();
-            let sup = state.supervisor.clone();
-            let model_path = body.get("model_path").and_then(|v| v.as_str()).map(String::from);
-            let res = tokio::task::spawn_blocking(move || {
-                start_whisper_server(&paths, &sup, model_path.as_deref(), DEFAULT_WHISPER_PORT)
-            })
-            .await
-            .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
-            Json(res)
-        }
-        ("whisper", "stop") => {
-            let sup = state.supervisor.clone();
-            let stopped = tokio::task::spawn_blocking(move || sup.stop_child("whisper-server"))
-            .await
-            .unwrap_or(false);
-            Json(json!({ "ok": true, "stopped": stopped }))
-        }
-        ("tts", "start") => {
-            let paths = state.paths.clone();
-            let sup = state.supervisor.clone();
-            let config_path = body.get("config_path").and_then(|v| v.as_str()).map(String::from);
-            let model_path = body.get("model_path").and_then(|v| v.as_str()).map(String::from);
-            let family = body.get("family").and_then(|v| v.as_str()).map(String::from);
-            let use_ui = body.get("ui").and_then(|v| v.as_bool()).unwrap_or(false);
-            let res = tokio::task::spawn_blocking(move || {
-                start_audio_tts_server_with_opts(
-                    &paths,
-                    &sup,
-                    DEFAULT_AUDIO_TTS_PORT,
-                    config_path.as_deref(),
-                    model_path.as_deref(),
-                    family.as_deref(),
-                    use_ui,
-                )
-            })
-            .await
-            .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
-            Json(res)
-        }
-        ("tts", "stop") => {
-            let sup = state.supervisor.clone();
-            let stopped = tokio::task::spawn_blocking(move || sup.stop_child("audiocpp-server"))
-            .await
-            .unwrap_or(false);
-            Json(json!({ "ok": true, "stopped": stopped }))
-        }
-        _ => Json(json!({ "ok": false, "error": "Bilinmeyen ses servisi/aksiyonu" })),
-    }
 }
 
 #[cfg(test)]

@@ -390,7 +390,6 @@ test("A2Z-G: Tüm v4 alt sistemleri (Proxy, Engine, RAG, Graph, Audio, Automatio
     "/api/tool-tasks",
     "/api/library/templates",
     "/api/characters",
-    "/api/audio/status",
     "/api/browser/native/state",
     "/api/memory/graph",
     "/api/memory/auto-extract/config",

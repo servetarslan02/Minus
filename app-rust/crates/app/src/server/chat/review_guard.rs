@@ -98,9 +98,10 @@ impl Guard {
 
     fn command(&self, command: &str, here: &mut Here, own: &[PathBuf]) -> Result<(), String> {
         let low = command.to_lowercase();
-        if ["io.file]::", "io.directory]::", "io.fileinfo]", "io.streamwriter", "net.webclient", "net.mail", "registry]::", ".delete()", ".moveto(", ".copyto("].iter().any(|k| low.contains(k)) && !["::readall", "::exists", "::getfiles"].iter().any(|k| low.contains(k)) {
-            return Err(self.refuse("dosyayı .NET ile değiştirme izlenemez; PowerShell sözlerini kullan"));
+        if ["io.fileinfo]", "io.directoryinfo]", "io.streamwriter", "io.filestream", "net.webclient", "net.mail", "registry]::", ".delete()", ".moveto(", ".copyto("].iter().any(|k| low.contains(k)) {
+            return Err(self.refuse("bu .NET çağrısının neyi değiştireceği okunamaz; PowerShell sözlerini kullan"));
         }
+        self.dot_net(command, here, own)?;
         let all = parts(command);
         // Komutun kendi tanımladığı işlevler; gövdeleri de parça parça okunur.
         let defined: Vec<String> = all.iter().filter(|p| p.words.len() > 1 && p.words[0].text.eq_ignore_ascii_case("function")).map(|p| p.words[1].text.to_lowercase()).collect();
@@ -214,6 +215,44 @@ impl Guard {
         Ok(())
     }
 
+    /// `[IO.File]::…` ve `[IO.Directory]::…` çağrıları tek tek okunur: okuyan geçer; yazan, silen ve taşıyan ancak
+    /// yolu komutta düz metin olarak yazılıysa ve o yere dokunulabiliyorsa geçer.
+    fn dot_net(&self, command: &str, here: &Here, own: &[PathBuf]) -> Result<(), String> {
+        let low = command.to_ascii_lowercase();
+        // .NET göreli yolu `cd` ile değişen klasöre göre çözmez.
+        let moved = parts(command).iter().any(|p| p.program().is_some_and(|(n, _)| ["cd", "set-location", "sl", "pushd", "push-location", "chdir"].contains(&n.as_str())));
+        for marker in ["io.file]", "io.directory]"] {
+            for (at, _) in low.match_indices(marker) {
+                let call = low[at + marker.len()..].strip_prefix("::").ok_or_else(|| self.refuse("dosya sınıfı değişkene alınmaz; işlemi doğrudan yaz"))?;
+                let method: String = call.chars().take_while(char::is_ascii_alphanumeric).collect();
+                if ["read", "exists", "get", "enumerate"].iter().any(|k| method.starts_with(k)) {
+                    continue;
+                }
+                let writes = ["writeall", "writeline", "appendall", "appendline", "createdirectory"].iter().any(|k| method.starts_with(k)) || method == "create";
+                let (wanted, takes_away) = match method.as_str() {
+                    "delete" => (1, true),
+                    "move" => (2, true),
+                    "copy" => (2, false),
+                    _ if writes => (1, false),
+                    _ => return Err(self.refuse(&format!(".NET `{method}` çağrısının ne yapacağı okunamaz; PowerShell sözlerini kullan"))),
+                };
+                let after = at + marker.len() + 2 + method.len();
+                let paths = literal_arguments(&command[after..], wanted)
+                    .filter(|p| !moved || p.iter().all(|t| Path::new(t).is_absolute()))
+                    .ok_or_else(|| self.refuse(&format!(".NET `{method}` çağrısında yolu tırnak içinde açık ve tam yaz (değişkensiz)")))?;
+                if takes_away {
+                    for path in &paths {
+                        self.trial_goal(path, here)?;
+                    }
+                } else {
+                    // Kopyalamada yalnız hedef değişir.
+                    self.goal(paths.last().map_or("", String::as_str), here, own)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Borudan gelen silme ya da taşımanın hedefi, borunun başındaki listelemedir.
     fn piped_goals(&self, all: &[Part], i: usize) -> Option<Vec<String>> {
         let chained = all[i].link == Link::Pipe || all[i].words.iter().any(|w| w.text.starts_with("$_"));
@@ -284,6 +323,29 @@ impl Guard {
         let wide = !wiping.is_empty() && !confined;
         if inline || wide { Err(self.refuse("dosya silen ya da yazan kod yalnızca deneme klasörünün içinde çalıştırılır")) } else { Ok(()) }
     }
+}
+
+/// Bir çağrının ilk `wanted` değeri düz metinse onları verir: `("a.txt", 'b')`.
+fn literal_arguments(call: &str, wanted: usize) -> Option<Vec<String>> {
+    let mut rest = call.trim_start().strip_prefix('(')?;
+    let mut out = Vec::new();
+    while out.len() < wanted {
+        rest = rest.trim_start();
+        let quote = rest.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        let (text, tail) = rest[1..].split_once(quote)?;
+        if quote == '"' && text.contains(['$', '`']) {
+            return None;
+        }
+        out.push(text.to_string());
+        rest = tail.trim_start();
+        // Değerin arkasına bir şey eklenmişse (`"a" + $b`, iç içe tırnak) yol o metin değildir.
+        match rest.chars().next()? {
+            ',' => rest = &rest[1..],
+            ')' if out.len() == wanted => {}
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// Satırda sürücü harfli ya da kullanıcı klasörünü gösteren sabit bir yol var mı?
@@ -387,6 +449,19 @@ mod tests {
         fs::write(dir.join(".minus-deneme").join("sabit.py"), "import shutil\nshutil.rmtree(r'D:\\foto')\n").unwrap();
         let own = [dir.join("kodlar").join("is.py")];
         let run = |c: &str| g.command(c, &mut Some(dir.clone()), &own);
+        // .NET çağrısı yoluna bakılarak karara bağlanır; okuma çağrısı yanındaki yazmayı örtmez.
+        assert_eq!(run("[System.IO.File]::WriteAllBytes(\".minus-deneme/binar.csv\", [byte[]](0,159))"), Ok(()));
+        assert_eq!(run("[IO.File]::ReadAllText('C:\\x\\a.txt')"), Ok(()));
+        assert!(run("[IO.File]::WriteAllText('C:\\Windows\\a.txt', 'x')").is_err());
+        assert!(run("[IO.File]::ReadAllText('a'); [IO.File]::Delete('C:\\x\\a.txt')").is_err());
+        assert!(run("[IO.File]::WriteAllText($p, 'x')").is_err());
+        assert!(run("[IO.File]::WriteAllText('a' + $b, 'x')").is_err());
+        assert!(run("cd C:\\Windows; [IO.File]::WriteAllText('a.txt', 'x')").is_err());
+        assert!(run("[IO.File]::Move('C:\\x\\a.txt', 'b.txt')").is_err());
+        assert!(run("$f = [IO.File]; $f::Delete('a')").is_err());
+        // Boşluksuz yazılan atama komut sayılmaz.
+        assert_eq!(run("$db=\"test veritabani.db\"\npython -m envanter --db $db liste"), Ok(()));
+        assert!(run("$d=\"C:\\Windows\"; Remove-Item $d").is_err());
         for ok in [
             "python stok.py bos.csv", "New-Item -ItemType Directory .minus-deneme -Force", "mkdir .minus-deneme\\a", "'x' | Set-Content .minus-deneme\\a.csv", "Copy-Item stok.py .minus-deneme\\", "cd .minus-deneme; Remove-Item * -Recurse; python ..\\stok.py > c.txt",
             "$d = '.minus-deneme\\b'; New-Item $d; Remove-Item $d", "python stok.py 2>$null", "python stok.py > $null", "git diff", "Start-Process python -ArgumentList 'stok.py' -PassThru", "Invoke-RestMethod http://localhost:3000/a -Method Post -Body '{}'", "Get-ChildItem | Select-Object Name", "python temizle.py .minus-deneme\\kopya",

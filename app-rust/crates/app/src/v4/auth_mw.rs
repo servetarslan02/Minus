@@ -153,7 +153,6 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
             | "/api/open-file"
             | "/api/health-report"
             | "/api/dialog/pick"
-            | "/api/audio/control"
             | "/api/models/server"
             | "/api/models/ini"
             | "/api/models/configure"

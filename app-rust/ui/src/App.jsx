@@ -1,3 +1,4 @@
+import { hush } from "./utils/speak.js";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 /** Lazy modal/çekmece yükleme hatalarının tüm uygulamayı çökertmesini önleyen sınır. */
@@ -402,9 +403,7 @@ export default function App() {
       try {
         localStorage.setItem("minus_auto_speak", next ? "1" : "0");
       } catch {}
-      if (!next && typeof window !== "undefined" && "speechSynthesis" in window) {
-        window.speechSynthesis.cancel();
-      }
+      if (!next) hush();
       return next;
     });
   };

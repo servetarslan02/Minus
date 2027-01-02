@@ -9,7 +9,7 @@ pub mod memory_graph;
 pub mod research_battle;
 pub mod workspace_files;
 
-pub use audio::{api_audio_stt, api_audio_stt_status, api_audio_tts, api_audio_tts_stream_sentences};
+pub use audio::{api_audio_stt, api_audio_tts};
 pub use browser_live::{
     api_browser_native_action, api_browser_native_extract, api_browser_native_layout, api_browser_native_rag_save,
     api_browser_native_state, record_live_browser_action,
