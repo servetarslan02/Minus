@@ -1,12 +1,13 @@
 //! `rag.db` tabloları ve eski sürümden geçiş.
 
+use minus_core::Locked as _;
 use crate::text;
 use minus_memory::with_db_write;
 use rusqlite::{params, Connection};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock, PoisonError},
+    sync::{Mutex, OnceLock},
 };
 
 const VERSION: i64 = 3;
@@ -18,7 +19,7 @@ pub(crate) const CHUNKER: i64 = 2;
 pub(crate) fn prepare(path: &Path) -> Result<(), String> {
     static READY: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
     let ready = READY.get_or_init(Default::default);
-    if std::fs::metadata(path).is_ok_and(|m| m.len() > 0) && ready.lock().unwrap_or_else(PoisonError::into_inner).contains(path) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > 0) && ready.locked().contains(path) {
         return Ok(());
     }
     let upgraded = upgrade_file(path).or_else(|e| {
@@ -30,7 +31,7 @@ pub(crate) fn prepare(path: &Path) -> Result<(), String> {
         upgrade_file(path)
     });
     upgraded.map_err(|e| format!("Belge veritabanı açılamadı: {e}"))?;
-    ready.lock().unwrap_or_else(PoisonError::into_inner).insert(path.to_path_buf());
+    ready.locked().insert(path.to_path_buf());
     Ok(())
 }
 

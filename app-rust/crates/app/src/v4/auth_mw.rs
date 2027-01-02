@@ -1,6 +1,7 @@
 //! Kimin içeri gireceği. Bu bilgisayardan gelen istek engelsizdir; dışarıdan gelen istek uzaktan erişimin açık olmasını ve
 //! geçerli bir anahtar taşımasını gerektirir. Ayrımı istemcinin yazdığı `Host` değil, bağlantının adresi belirler.
 
+use minus_core::Locked as _;
 use axum::{
     extract::{ConnectInfo, Request, State},
     http::{header, header::HeaderName, HeaderMap, HeaderValue, Method, StatusCode},
@@ -139,12 +140,8 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
         "/api/shell"
             | "/api/tools/call"
             | "/api/tools/cache/clear"
-            | "/api/mcp/call"
             | "/api/mcps"
-            | "/api/unity/call"
             | "/api/chat/compare"
-            | "/api/battle/compare"
-            | "/api/eval/run"
             | "/api/file"
             | "/api/file-history"
             | "/api/local-media"
@@ -154,7 +151,6 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
             | "/api/health-report"
             | "/api/dialog/pick"
             | "/api/models/server"
-            | "/api/models/ini"
             | "/api/models/configure"
             | "/api/models/compaction"
             | "/api/strata/server"
@@ -170,7 +166,6 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
             | "/api/todos"
             | "/api/memory/backup"
             | "/api/memory/prune"
-            | "/api/memory/global-summary"
             | "/api/sessions/retention"
             | "/api/sessions/clean-images"
             | "/api/rag/sync-folder"
@@ -182,8 +177,6 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
             | "/api/rag/embed/config"
             | "/api/rag/embed/control"
             | "/api/rag/embed/test"
-            | "/api/notes/search"
-            | "/api/sessions/search"
             | "/api/file-history/diff"
             | "/api/memory"
             | "/api/monitor"
@@ -202,7 +195,6 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
         || path.starts_with("/api/file-history/")
         || path.starts_with("/api/audio/")
         || path.starts_with("/api/queue/")
-        || path.starts_with("/api/hooks/")
         || path.starts_with("/api/notes/")
         || path.starts_with("/api/todos/")
         || path.starts_with("/api/tools/cache/")
@@ -220,7 +212,6 @@ pub(crate) fn is_tool_execution_path(path: &str) -> bool {
         || path.starts_with("/api/maintenance/")
         || path.starts_with("/api/tool-tasks/")
         || path.starts_with("/api/logs/")
-        || path.starts_with("/api/unity/")
         || path.starts_with("/api/memory/")
         || path.starts_with("/v1/")
         || path.starts_with("/lean/v1/")
@@ -254,7 +245,7 @@ fn note_wrong_key(peer: Option<IpAddr>, headers: &HeaderMap) {
     static LAST: Mutex<Option<(String, Instant)>> = Mutex::new(None);
     let forwarded = ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"].iter().find_map(|name| text(headers, *name)?.split(',').next_back()?.trim().parse().ok());
     let source = forwarded.or(peer).map_or("bilinmeyen adres".to_string(), |ip: IpAddr| ip.to_string());
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = LAST.locked();
     if last.as_ref().is_none_or(|(seen, at)| *seen != source || at.elapsed() > Duration::from_secs(60)) {
         eprintln!("[minus] uzaktan erişim: {source} yanlış anahtarla denedi.");
         *last = Some((source, Instant::now()));
@@ -352,7 +343,7 @@ fn check(req: &Request, config: &RemoteAuthConfig) -> Result<Pass, (StatusCode, 
 async fn admit(mut req: Request, next: Next, verdict: Result<Pass, (StatusCode, String)>) -> Response {
     let pass = match verdict {
         Ok(pass) => pass,
-        Err((status, error)) => return attach_security_headers((status, Json(json!({ "ok": false, "error": error }))).into_response()),
+        Err((status, error)) => return attach_security_headers((status, Json(minus_core::fail(error))).into_response()),
     };
     let known = pass.cookie.as_ref().is_none_or(|c| req.headers().get_all(header::COOKIE).iter().any(|v| v.to_str().is_ok_and(|v| v.contains(c.as_str()))));
     let secure = text(req.headers(), "x-forwarded-proto") == Some("https");
@@ -423,7 +414,7 @@ pub async fn api_remote_config_post(State(state): State<Arc<AppState>>, Json(bod
     let mut config = global_auth_config().read().unwrap_or_else(|e| e.into_inner()).clone();
     let new_key = match apply(&mut config, &body) {
         Ok(key) => key,
-        Err(error) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": error }))).into_response(),
+        Err(error) => return crate::server::api_error(StatusCode::BAD_REQUEST, error),
     };
     let path = config_path(&state.paths.data_dir);
     let saved = tokio::task::spawn_blocking(move || {
@@ -478,7 +469,6 @@ mod tests {
     fn tool_execution_paths_match_expected_endpoints() {
         assert!(is_tool_execution_path("/api/shell"));
         assert!(is_tool_execution_path("/api/tools/call"));
-        assert!(is_tool_execution_path("/api/hooks/check-shell"));
         assert!(is_tool_execution_path("/api/kaggle/jobs"));
         assert!(is_tool_execution_path("/api/upload-drop"));
         assert!(is_tool_execution_path("/api/undo/revert-files"));
@@ -486,7 +476,6 @@ mod tests {
         assert!(is_tool_execution_path("/api/config"));
         assert!(is_tool_execution_path("/api/skills/test"));
         assert!(is_tool_execution_path("/api/file-history"));
-        assert!(is_tool_execution_path("/api/file-history/undo"));
         assert!(is_tool_execution_path("/api/maintenance/backup-all"));
         assert!(is_tool_execution_path("/api/strata/scan"));
         assert!(is_tool_execution_path("/api/models/configure"));
@@ -554,7 +543,7 @@ mod tests {
 
     fn open(tools: bool) -> (RemoteAuthConfig, String) {
         let mut config = RemoteAuthConfig { enabled: true, bind_lan: true, disable_tools_remote: !tools, ..Default::default() };
-        let key = config.generate_api_key().unwrap();
+        let key = config.generate_named_key("").unwrap();
         (config, key)
     }
 
@@ -638,7 +627,7 @@ mod tests {
         assert_eq!(ask(&config, PHONE, "GET /api/local-image", &headers), 403);
         config.disable_tools_remote = false;
         assert!(config.revoke_api_key(&key));
-        config.generate_api_key().unwrap();
+        config.generate_named_key("").unwrap();
         assert_eq!(ask(&config, PHONE, "GET /api/local-image", &headers), 401);
     }
 

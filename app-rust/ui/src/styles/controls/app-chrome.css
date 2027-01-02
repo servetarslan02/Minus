@@ -1,0 +1,69 @@
+/* Ekran çökerse çıkan kart */
+.crash {
+  display: grid;
+  min-height: 100dvh;
+  place-items: center;
+  padding: 24px;
+  background: var(--bg-canvas);
+}
+/* Üst orta: mesaj kutusunu ve sağ alttaki güncelleme kartını örtmez. */
+.crash-corner {
+  position: fixed;
+  z-index: 200;
+  top: 64px;
+  left: 50%;
+  width: min(420px, calc(100vw - 32px));
+  transform: translateX(-50%);
+}
+.crash-card {
+  width: min(420px, calc(100vw - 36px));
+  padding: 18px 20px;
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  background: var(--bg-popover);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-primary);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.crash-card h1 {
+  font-size: 15.5px;
+  font-weight: 600;
+}
+.crash-card p {
+  margin-top: 4px;
+  color: var(--text-secondary);
+}
+.crash-card summary {
+  margin-top: 10px;
+  cursor: pointer;
+  color: var(--text-muted);
+}
+.crash-card pre {
+  max-height: 160px;
+  margin-top: 6px;
+  overflow: auto;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}
+.crash-card button {
+  height: 34px;
+  margin-top: 14px;
+  padding: 0 14px;
+  border-radius: 10px;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+/* Aramadan açılan ayar satırı kısa süre belli olur. */
+.setting-found {
+  animation: setting-found 1.8s ease-out;
+}
+@keyframes setting-found {
+  0%, 55% { background-color: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-border); }
+  100% { background-color: transparent; box-shadow: none; }
+}

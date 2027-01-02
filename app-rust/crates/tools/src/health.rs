@@ -9,7 +9,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolHealthMetric {
@@ -33,10 +33,7 @@ pub struct ToolHealthStore {
 }
 
 fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    minus_core::since_epoch(SystemTime::now()).as_millis() as i64
 }
 
 fn compute_perf_score(success_rate: f64, avg_ms: f64) -> f64 {

@@ -1,6 +1,7 @@
 //! Zamanlanmış görev deposu. Her görevin sıradaki zamanı veritabanında durur: uygulama kapalıyken, uykudayken ya da
 //! meşgulken gelen zaman atlanmaz, ilk fırsatta bir kez çalışır.
 
+use minus_core::Locked as _;
 use crate::cron::Schedule;
 use minus_core::now_ms;
 use minus_memory::{open_sqlite_ro, with_db_write};
@@ -10,7 +11,7 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock, PoisonError},
+    sync::{Mutex, OnceLock},
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -95,7 +96,7 @@ impl ScheduledTaskStore {
     fn prepare(&self) -> Result<(), String> {
         static READY: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
         let ready = READY.get_or_init(Default::default);
-        if self.db_path.exists() && ready.lock().unwrap_or_else(PoisonError::into_inner).contains(&self.db_path) {
+        if self.db_path.exists() && ready.locked().contains(&self.db_path) {
             return Ok(());
         }
         with_db_write(&self.db_path, |conn| {
@@ -129,7 +130,7 @@ impl ScheduledTaskStore {
             }
             Ok(())
         })?;
-        ready.lock().unwrap_or_else(PoisonError::into_inner).insert(self.db_path.clone());
+        ready.locked().insert(self.db_path.clone());
         Ok(())
     }
 
@@ -280,13 +281,13 @@ impl ScheduledTaskStore {
     }
 
     pub fn is_running(&self, id: i64) -> bool {
-        running().lock().unwrap_or_else(PoisonError::into_inner).contains(&(self.db_path.clone(), id))
+        running().locked().contains(&(self.db_path.clone(), id))
     }
 
     /// Uygulamanın ilk bakışında ve saat geri gittiğinde `true`.
     fn clock_may_have_moved(&self, now: i64) -> bool {
         static LAST_LOOK: OnceLock<Mutex<HashMap<PathBuf, i64>>> = OnceLock::new();
-        let previous = LAST_LOOK.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner).insert(self.db_path.clone(), now);
+        let previous = LAST_LOOK.get_or_init(Default::default).locked().insert(self.db_path.clone(), now);
         previous.is_none_or(|last| now < last)
     }
 
@@ -324,13 +325,13 @@ fn running() -> &'static Mutex<HashSet<(PathBuf, i64)>> {
 impl Running {
     fn start(db_path: &Path, id: i64) -> Option<Self> {
         let key = (db_path.to_path_buf(), id);
-        running().lock().unwrap_or_else(PoisonError::into_inner).insert(key.clone()).then(|| Self(key.0, key.1))
+        running().locked().insert(key.clone()).then(|| Self(key.0, key.1))
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        running().lock().unwrap_or_else(PoisonError::into_inner).remove(&(std::mem::take(&mut self.0), self.1));
+        running().locked().remove(&(std::mem::take(&mut self.0), self.1));
     }
 }
 

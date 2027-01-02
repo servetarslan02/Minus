@@ -1,3 +1,4 @@
+use minus_core::Locked as _;
 use crate::model_scan::{
     detect_quant_from_name, find_hf_hub_dir, parse_gguf_shard_name, round2,
 };
@@ -51,13 +52,13 @@ use minus_memory::{
     clean_old_images, delete_memory, delete_note, delete_skill,
     list_memories_scoped, list_notes, list_skills,
     find_memory_edges, load_web_metrics, open_sqlite_ro, prune_old_memories, read_note,
-    resolve_skill_mentions, save_global_summary, save_note, save_skill,
+    resolve_skill_mentions, save_note, save_skill,
     save_web_metrics, search_memories, search_notes, search_sessions_history, MemoryQuery, Relevance, supersede_memory, touch_memory_access,
     with_db_write, EdgeQuery,
 };
 use minus_tools::{
     audit_and_maintenance, dispatch_builtin_tool, guard, hooks, mcp_client::{self, McpTarget},
-    read_text_file_safe, screen_policy, todos, tool_cache,
+    read_text_file_safe, todos, tool_cache,
     unity_bridge, web_search, write_text_file_safe,
 };
 use reqwest::Client;
@@ -94,48 +95,88 @@ pub(crate) fn actual_bind_lan() -> bool {
 }
 
 
+#[path = "agent/agent_mcp_bridge/mod.rs"]
 mod agent_mcp_bridge;
+#[path = "desktop/desktop_clipboard.rs"]
 mod desktop_clipboard;
+#[path = "desktop/desktop_native.rs"]
 mod desktop_native;
+#[path = "agent/agent_schema/mod.rs"]
 mod agent_schema;
+#[path = "system/background.rs"]
 pub(crate) mod background;
+#[path = "system/engine_watch.rs"]
 mod engine_watch;
+#[path = "api/file_changes.rs"]
 mod file_changes;
+#[path = "agent/agent_tools_exec/mod.rs"]
 mod agent_tools_exec;
+#[path = "agent/mcp_call.rs"]
 mod mcp_call;
+#[path = "system/shell_host.rs"]
 mod shell_host;
+#[path = "agent/snapshot_outline.rs"]
 mod snapshot_outline;
+#[path = "agent/tool_catalog.rs"]
 mod tool_catalog;
+#[path = "system/bg_jobs/mod.rs"]
 pub(crate) mod bg_jobs;
+#[path = "api/characters.rs"]
 pub(crate) mod characters;
 mod chat;
+#[path = "api/cloud_api.rs"]
 mod cloud_api;
+#[path = "api/config_api.rs"]
 mod config_api;
+#[path = "api/kaggle_api/mod.rs"]
 mod kaggle_api;
+#[path = "system/ops_api.rs"]
 mod ops_api;
 mod routes;
+#[path = "api/skills_api.rs"]
 mod skills_api;
+#[path = "api/symbols_api.rs"]
 mod symbols_api;
+#[path = "agent/tools_fs/mod.rs"]
 pub(crate) mod tools_fs;
 pub(crate) use tools_fs::is_protected_windows_path;
+#[path = "agent/tools_memory/mod.rs"]
 mod tools_memory;
+#[path = "agent/tools_schedule.rs"]
 mod tools_schedule;
+#[path = "api/workspace_api/mod.rs"]
 mod workspace_api;
+#[path = "system/lifecycle.rs"]
 mod lifecycle;
+#[path = "api/media_api.rs"]
 mod media_api;
+#[path = "api/memory_api.rs"]
 mod memory_api;
+#[path = "api/models/mod.rs"]
 mod models;
+#[path = "api/models_cfg/mod.rs"]
 mod models_cfg;
+#[path = "desktop/screen_files.rs"]
 mod screen_files;
+#[path = "desktop/screen_scale.rs"]
 mod screen_scale;
+#[path = "api/sessions/mod.rs"]
 mod sessions;
+#[path = "api/sessions_ops.rs"]
 mod sessions_ops;
+#[path = "agent/short_results.rs"]
 mod short_results;
+#[path = "system/slots/mod.rs"]
 mod slots;
+#[path = "system/startup.rs"]
 mod startup;
+#[path = "system/status/mod.rs"]
 mod status;
+#[path = "agent/tools_cache_api.rs"]
 mod tools_cache_api;
+#[path = "agent/tools_dispatch.rs"]
 mod tools_dispatch;
+#[path = "api/web_search_api.rs"]
 mod web_search_api;
 
 use agent_mcp_bridge::*;
@@ -178,111 +219,7 @@ async fn api_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
         .unwrap_or(false);
     let compact_stats = minus_agent::context::compaction_metrics_snapshot();
     if want_prom {
-        let lm = state.live_metrics.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let active_streams = state.active_streams.lock().unwrap_or_else(|e| e.into_inner()).len();
-        let decode_tps = if lm.decode_tps.is_finite() && lm.decode_tps >= 0.0 {
-            lm.decode_tps
-        } else {
-            0.0
-        };
-        let (cpu_s, gpu_s, ram_s, disk_s) = tokio::task::spawn_blocking(|| {
-            (
-                crate::sys_stats::query_cpu_stats(),
-                crate::sys_stats::query_gpu_stats_cached(),
-                crate::sys_stats::query_system_ram(),
-                crate::sys_stats::query_disk_stats(),
-            )
-        })
-        .await
-        .unwrap_or((None, None, None, None));
-        let mut body = format!(
-            "# HELP minus_prompt_tokens_total Toplam prompt token sayısı\n\
-             # TYPE minus_prompt_tokens_total counter\n\
-             minus_prompt_tokens_total {}\n\
-             # HELP minus_output_tokens_total Toplam üretilen token sayısı\n\
-             # TYPE minus_output_tokens_total counter\n\
-             minus_output_tokens_total {}\n\
-             # HELP minus_active_streams Aktif sohbet akış sayısı\n\
-             # TYPE minus_active_streams gauge\n\
-             minus_active_streams {}\n\
-             # HELP minus_decode_tokens_per_second Son üretim hızı (tok/s)\n\
-             # TYPE minus_decode_tokens_per_second gauge\n\
-             minus_decode_tokens_per_second {:.2}\n\
-             # HELP minus_compactions_total Toplam bağlam sıkıştırma sayısı\n\
-             # TYPE minus_compactions_total counter\n\
-             minus_compactions_total {}\n\
-             # HELP minus_compaction_saved_tokens_total Bağlam sıkıştırma ile tasarruf edilen token\n\
-             # TYPE minus_compaction_saved_tokens_total counter\n\
-             minus_compaction_saved_tokens_total {}\n",
-            lm.prompt_tokens,
-            lm.output_tokens,
-            active_streams,
-            decode_tps,
-            compact_stats.get("total").and_then(|v| v.as_u64()).unwrap_or(0),
-            compact_stats.get("tokens_saved").and_then(|v| v.as_u64()).unwrap_or(0),
-        );
-        if let Some(v) = cpu_s.as_ref().and_then(|c| c.get("util_pct")).and_then(|v| v.as_f64()) {
-            body.push_str(&format!(
-                "# HELP minus_cpu_util_percent CPU kullanım yüzdesi\n\
-                 # TYPE minus_cpu_util_percent gauge\n\
-                 minus_cpu_util_percent {:.1}\n",
-                v
-            ));
-        }
-        if let Some(v) = cpu_s.as_ref().and_then(|c| c.get("temp_c")).and_then(|v| v.as_f64()) {
-            body.push_str(&format!(
-                "# HELP minus_cpu_temp_celsius CPU sıcaklığı (°C)\n\
-                 # TYPE minus_cpu_temp_celsius gauge\n\
-                 minus_cpu_temp_celsius {:.1}\n",
-                v
-            ));
-        }
-        if let Some(v) = gpu_s.as_ref().and_then(|g| g.get("util_pct")).and_then(|v| v.as_f64()) {
-            body.push_str(&format!(
-                "# HELP minus_gpu_util_percent GPU kullanım yüzdesi\n\
-                 # TYPE minus_gpu_util_percent gauge\n\
-                 minus_gpu_util_percent {:.1}\n",
-                v
-            ));
-        }
-        if let Some(v) = gpu_s.as_ref().and_then(|g| g.get("vram_used_mb")).and_then(|v| v.as_f64()) {
-            body.push_str(&format!(
-                "# HELP minus_gpu_vram_used_mb Kullanılan GPU VRAM (MB)\n\
-                 # TYPE minus_gpu_vram_used_mb gauge\n\
-                 minus_gpu_vram_used_mb {:.1}\n",
-                v
-            ));
-        }
-        if let Some(v) = gpu_s.as_ref().and_then(|g| g.get("temp_c")).and_then(|v| v.as_f64()) {
-            body.push_str(&format!(
-                "# HELP minus_gpu_temp_celsius GPU sıcaklığı (°C)\n\
-                 # TYPE minus_gpu_temp_celsius gauge\n\
-                 minus_gpu_temp_celsius {:.1}\n",
-                v
-            ));
-        }
-        if let Some(v) = ram_s.as_ref().and_then(|r| r.get("used_gb")).and_then(|v| v.as_f64()) {
-            body.push_str(&format!(
-                "# HELP minus_ram_used_gb Kullanılan sistem RAM (GB)\n\
-                 # TYPE minus_ram_used_gb gauge\n\
-                 minus_ram_used_gb {:.1}\n",
-                v
-            ));
-        }
-        if let Some(v) = disk_s.as_ref().and_then(|d| d.get("used_gb")).and_then(|v| v.as_f64()) {
-            body.push_str(&format!(
-                "# HELP minus_disk_used_gb Kullanılan disk alanı (GB)\n\
-                 # TYPE minus_disk_used_gb gauge\n\
-                 minus_disk_used_gb {:.1}\n",
-                v
-            ));
-        }
-        return (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
-            body,
-        )
-            .into_response();
+        return prometheus_metrics(&state, &compact_stats).await;
     }
     let strata_port = state.paths.strata_port;
     let strata_up = tokio::task::spawn_blocking(move || port_open(strata_port))
@@ -302,7 +239,7 @@ async fn api_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
             return Json(m).into_response();
         }
     }
-    let lm = state.live_metrics.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let lm = state.live_metrics.locked().clone();
     Json(json!({
         "totals": {
             "prompt_tokens": lm.prompt_tokens,
@@ -319,5 +256,120 @@ async fn api_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     .into_response()
 }
 
+/// Prometheus metin biçimi.
+async fn prometheus_metrics(state: &AppState, compact_stats: &Value) -> Response {
+    let lm = state.live_metrics.locked().clone();
+    let active_streams = state.active_streams.locked().len();
+    let decode_tps = if lm.decode_tps.is_finite() && lm.decode_tps >= 0.0 {
+        lm.decode_tps
+    } else {
+        0.0
+    };
+    let (cpu_s, gpu_s, ram_s, disk_s) = tokio::task::spawn_blocking(|| {
+        (
+            crate::sys_stats::query_cpu_stats(),
+            crate::sys_stats::query_gpu_stats_cached(),
+            crate::sys_stats::query_system_ram(),
+            crate::sys_stats::query_disk_stats(),
+        )
+    })
+    .await
+    .unwrap_or((None, None, None, None));
+    let mut body = format!(
+        "# HELP minus_prompt_tokens_total Toplam prompt token sayısı\n\
+         # TYPE minus_prompt_tokens_total counter\n\
+         minus_prompt_tokens_total {}\n\
+         # HELP minus_output_tokens_total Toplam üretilen token sayısı\n\
+         # TYPE minus_output_tokens_total counter\n\
+         minus_output_tokens_total {}\n\
+         # HELP minus_active_streams Aktif sohbet akış sayısı\n\
+         # TYPE minus_active_streams gauge\n\
+         minus_active_streams {}\n\
+         # HELP minus_decode_tokens_per_second Son üretim hızı (tok/s)\n\
+         # TYPE minus_decode_tokens_per_second gauge\n\
+         minus_decode_tokens_per_second {:.2}\n\
+         # HELP minus_compactions_total Toplam bağlam sıkıştırma sayısı\n\
+         # TYPE minus_compactions_total counter\n\
+         minus_compactions_total {}\n\
+         # HELP minus_compaction_saved_tokens_total Bağlam sıkıştırma ile tasarruf edilen token\n\
+         # TYPE minus_compaction_saved_tokens_total counter\n\
+         minus_compaction_saved_tokens_total {}\n",
+        lm.prompt_tokens,
+        lm.output_tokens,
+        active_streams,
+        decode_tps,
+        compact_stats.get("total").and_then(|v| v.as_u64()).unwrap_or(0),
+        compact_stats.get("tokens_saved").and_then(|v| v.as_u64()).unwrap_or(0),
+    );
+    push_hardware_gauges(&mut body, cpu_s.as_ref(), gpu_s.as_ref(), ram_s.as_ref(), disk_s.as_ref());
+    (StatusCode::OK, [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], body).into_response()
+}
+
+/// Donanım göstergeleri; ölçülemeyen değer yazılmaz.
+fn push_hardware_gauges(body: &mut String, cpu_s: Option<&Value>, gpu_s: Option<&Value>, ram_s: Option<&Value>, disk_s: Option<&Value>) {
+    if let Some(v) = cpu_s.as_ref().and_then(|c| c.get("util_pct")).and_then(|v| v.as_f64()) {
+        body.push_str(&format!(
+            "# HELP minus_cpu_util_percent CPU kullanım yüzdesi\n\
+             # TYPE minus_cpu_util_percent gauge\n\
+             minus_cpu_util_percent {:.1}\n",
+            v
+        ));
+    }
+    if let Some(v) = cpu_s.as_ref().and_then(|c| c.get("temp_c")).and_then(|v| v.as_f64()) {
+        body.push_str(&format!(
+            "# HELP minus_cpu_temp_celsius CPU sıcaklığı (°C)\n\
+             # TYPE minus_cpu_temp_celsius gauge\n\
+             minus_cpu_temp_celsius {:.1}\n",
+            v
+        ));
+    }
+    if let Some(v) = gpu_s.as_ref().and_then(|g| g.get("util_pct")).and_then(|v| v.as_f64()) {
+        body.push_str(&format!(
+            "# HELP minus_gpu_util_percent GPU kullanım yüzdesi\n\
+             # TYPE minus_gpu_util_percent gauge\n\
+             minus_gpu_util_percent {:.1}\n",
+            v
+        ));
+    }
+    if let Some(v) = gpu_s.as_ref().and_then(|g| g.get("vram_used_mb")).and_then(|v| v.as_f64()) {
+        body.push_str(&format!(
+            "# HELP minus_gpu_vram_used_mb Kullanılan GPU VRAM (MB)\n\
+             # TYPE minus_gpu_vram_used_mb gauge\n\
+             minus_gpu_vram_used_mb {:.1}\n",
+            v
+        ));
+    }
+    if let Some(v) = gpu_s.as_ref().and_then(|g| g.get("temp_c")).and_then(|v| v.as_f64()) {
+        body.push_str(&format!(
+            "# HELP minus_gpu_temp_celsius GPU sıcaklığı (°C)\n\
+             # TYPE minus_gpu_temp_celsius gauge\n\
+             minus_gpu_temp_celsius {:.1}\n",
+            v
+        ));
+    }
+    if let Some(v) = ram_s.as_ref().and_then(|r| r.get("used_gb")).and_then(|v| v.as_f64()) {
+        body.push_str(&format!(
+            "# HELP minus_ram_used_gb Kullanılan sistem RAM (GB)\n\
+             # TYPE minus_ram_used_gb gauge\n\
+             minus_ram_used_gb {:.1}\n",
+            v
+        ));
+    }
+    if let Some(v) = disk_s.as_ref().and_then(|d| d.get("used_gb")).and_then(|v| v.as_f64()) {
+        body.push_str(&format!(
+            "# HELP minus_disk_used_gb Kullanılan disk alanı (GB)\n\
+             # TYPE minus_disk_used_gb gauge\n\
+             minus_disk_used_gb {:.1}\n",
+            v
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+/// Bütün uçların aynı biçimde döndürdüğü hata yanıtı.
+pub(crate) fn api_error(status: axum::http::StatusCode, error: impl serde::Serialize) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (status, axum::Json(minus_core::fail(error))).into_response()
+}

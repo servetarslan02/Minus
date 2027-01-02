@@ -1,6 +1,7 @@
 //! İlerleme bekçisi: aynı argümanlı tekrarı yakalayan `RepetitionGuard`'ı tamamlar.
 //! Argümanları değiştirerek yerinde sayan ajanı (zaten okunan satırlar, aynı sonuçlar, art arda hatalar) saptar.
 
+use minus_core::tool_names as tool;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
@@ -78,22 +79,22 @@ impl ProgressGuard {
     /// `None`: plan/bekleme gibi ilerlemeyi ne kanıtlayan ne çürüten çağrı.
     fn is_fresh(&mut self, o: &ToolObservation<'_>) -> Option<bool> {
         match o.name {
-            "manage_todos" | "memory_add" => return None,
+            tool::MANAGE_TODOS | tool::MEMORY_ADD => return None,
             _ if o.is_error || is_miss(o.result) => return Some(false),
-            "read_file" => {
+            tool::READ_FILE => {
                 let shown = shown_range(o.result);
                 let ranges = self.read_ranges.entry(read_path(o.args)).or_default();
                 let fresh = !mostly_covered(ranges, shown);
                 ranges.push(shown);
                 return Some(fresh);
             }
-            "write_file" | "edit_file" => {
+            tool::WRITE_FILE | tool::EDIT_FILE => {
                 let path = read_path(o.args);
                 self.read_ranges.remove(&path);
                 self.lost_ranges.remove(&path);
                 self.reread_rounds = 0;
             }
-            "powershell" => {
+            tool::POWERSHELL => {
                 self.read_ranges.clear();
                 self.reread_rounds = 0;
             }
@@ -101,7 +102,7 @@ impl ProgressGuard {
         }
         // Yazma ve komutlarda argüman da ayırt edicidir; salt okumada yalnızca sonuç önemlidir.
         let args = match o.name {
-            "write_file" | "edit_file" | "powershell" | "run_background_job" => o.args.to_string(),
+            tool::WRITE_FILE | tool::EDIT_FILE | tool::POWERSHELL | tool::RUN_BACKGROUND_JOB => o.args.to_string(),
             _ => String::new(),
         };
         Some(self.seen.insert(hash_of(&[o.name, &args, o.result])))
@@ -109,7 +110,7 @@ impl ProgressGuard {
 
     /// Turdaki tüm okumalar bağlamdan düşmüş satırlara mı ait? Okuma yoksa `None`.
     fn only_rereads(&self, calls: &[ToolObservation<'_>]) -> Option<bool> {
-        let mut reads = calls.iter().filter(|c| c.name == "read_file" && !c.is_error).peekable();
+        let mut reads = calls.iter().filter(|c| c.name == tool::READ_FILE && !c.is_error).peekable();
         reads.peek()?;
         Some(reads.all(|c| self.lost_ranges.get(&read_path(c.args)).is_some_and(|r| mostly_covered(r, shown_range(c.result)))))
     }

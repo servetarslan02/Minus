@@ -106,10 +106,6 @@ impl RemoteAuthConfig {
         [api_key_hdr, bearer].into_iter().flatten().find_map(|key| self.find_key(key)).ok_or("Yetkisiz erişim: geçerli x-api-key veya Bearer token gerekli.")
     }
 
-    pub fn generate_api_key(&mut self) -> Result<String, &'static str> {
-        self.generate_named_key("")
-    }
-
     pub fn generate_named_key(&mut self, name: &str) -> Result<String, &'static str> {
         if self.api_keys.len() >= MAX_KEYS {
             return Err("En fazla 32 API anahtarı oluşturulabilir. Kullanmadıklarınızı iptal edin.");
@@ -188,7 +184,7 @@ mod tests {
     #[test]
     fn a_key_works_only_while_remote_access_is_on() {
         let mut config = RemoteAuthConfig::default();
-        let key = config.generate_api_key().unwrap();
+        let key = config.generate_named_key("").unwrap();
         assert!(config.authorize(Some(&key), None).is_err(), "kapalıyken geçerli anahtar da geçmez");
         config.enabled = true;
         for (api_key, auth) in [(Some(key.clone()), None), (None, Some(format!("Bearer {key}"))), (None, Some(format!("bearer  {key} "))), (Some("yanlış".into()), Some(format!("Bearer {key}")))] {
@@ -220,9 +216,9 @@ mod tests {
         assert!(config.revoke_api_key(&tablet));
         assert!(config.key_info.is_empty());
         for _ in 0..MAX_KEYS {
-            config.generate_api_key().unwrap();
+            config.generate_named_key("").unwrap();
         }
-        assert!(config.generate_api_key().unwrap_err().contains("32"));
+        assert!(config.generate_named_key("").unwrap_err().contains("32"));
     }
 
     #[test]

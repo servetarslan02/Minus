@@ -2,13 +2,19 @@
 
 mod files;
 mod ini;
+/// Ortak sınırlar ve sabitler.
+pub mod limits;
 mod instance;
 mod model_config;
 mod paths;
 mod ports;
+/// Araç adlarının tek kaynağı.
+pub mod tool_names;
 mod process;
 mod self_kill;
+mod shared;
 mod supervisor;
+pub mod text;
 mod user_env;
 
 pub use files::{persist_file, safe_open_under, safe_resolve_under, write_atomic};
@@ -26,12 +32,13 @@ pub use ports::{
 pub use process::{assign_child_to_global_job, assign_shell_to_job, kill_process_tree, Job};
 pub use self_kill::{normalize_shell, self_kill_guard, SelfKillGuard};
 pub use supervisor::{ManagedProcessInfo, ProcessSupervisor};
+pub use shared::{drain_limited, wait_with_deadline, fail, home_var, local_url, since_epoch, sse_data, Locked, CREATE_NO_WINDOW};
 pub use user_env::user_env;
 
 use std::{
     env, fs,
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    time::SystemTime,
 };
 
 /// Küçük harfe çevirir; Türkçe `İ`, `I` ve `ı` aynı `i` olur.
@@ -40,7 +47,7 @@ pub fn fold_tr_lower(s: &str) -> String {
 }
 
 pub fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+    since_epoch(SystemTime::now()).as_millis() as i64
 }
 
 /// Betikler, ekler ve ara dosyalar için `%TEMP%\minus`.

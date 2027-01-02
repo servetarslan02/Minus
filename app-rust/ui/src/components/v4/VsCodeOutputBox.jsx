@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Highlight } from "prism-react-renderer";
-import { classifyTerminalLine, getVsCodeChrome } from "../../utils/codeTheme.js";
+import { classifyTerminalLine, getVsCodeChrome } from "../../utils/chat/codeTheme.js";
 
 function readDocTheme() {
   if (typeof document === "undefined") return "dark";

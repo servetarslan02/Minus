@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { copyText } from "../../utils/clipboard.js";
+import { copyText } from "../../utils/files/clipboard.js";
 import { useFlash } from "./files.js";
 
 let katex = null;

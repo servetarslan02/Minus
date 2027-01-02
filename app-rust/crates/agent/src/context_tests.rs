@@ -36,7 +36,7 @@ use serde_json::json;
         let store = GenerationRunStore::new(&tmp);
         let id = store.enqueue_prompt("s1", "İlk görev").unwrap();
         assert_eq!(store.list_queued("s1").len(), 1);
-        store.mark_prompt_status(id, "done").unwrap();
+        store.mark_prompt_status_for_session("s1", id, "done").unwrap();
         assert!(store.list_queued("s1").is_empty());
 
         store

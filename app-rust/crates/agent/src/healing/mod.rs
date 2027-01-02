@@ -24,102 +24,116 @@ pub fn find_code_spans(text: &str) -> Vec<(usize, usize)> {
     while i < len {
         // Satır başında (en fazla 3 boşluk girintili) fenced code block kontrolü: ```+ veya ~~~+
         let at_line_start = i == 0 || bytes[i - 1] == b'\n';
-        if at_line_start {
-            let mut indent = 0usize;
-            while i + indent < len && indent < 3 && bytes[i + indent] == b' ' {
-                indent += 1;
+        if at_line_start
+            && let Some(span_end) = fenced_span(bytes, i) {
+                spans.push((i, span_end));
+                i = span_end;
+                continue;
             }
-            let fstart = i + indent;
-            if fstart < len && (bytes[fstart] == b'`' || bytes[fstart] == b'~') {
-                let fchar = bytes[fstart];
-                let mut flen = 0usize;
-                while fstart + flen < len && bytes[fstart + flen] == fchar {
-                    flen += 1;
-                }
-                if flen >= 3 {
-                    // Info string'de backtick fence için backtick bulunamaz (CommonMark kuralı)
-                    let mut line_end = fstart + flen;
-                    let mut info_has_backtick = false;
-                    while line_end < len && bytes[line_end] != b'\n' {
-                        if fchar == b'`' && bytes[line_end] == b'`' {
-                            info_has_backtick = true;
-                        }
-                        line_end += 1;
-                    }
-                    if !info_has_backtick {
-                        let span_start = i;
-                        let mut cur = if line_end < len { line_end + 1 } else { len };
-                        let mut span_end = len;
-                        while cur < len {
-                            let mut c_indent = 0usize;
-                            while cur + c_indent < len && c_indent < 3 && bytes[cur + c_indent] == b' ' {
-                                c_indent += 1;
-                            }
-                            let cf = cur + c_indent;
-                            let mut cflen = 0usize;
-                            while cf + cflen < len && bytes[cf + cflen] == fchar {
-                                cflen += 1;
-                            }
-                            let mut next_nl = cf + cflen;
-                            let mut trailing_ws_only = true;
-                            while next_nl < len && bytes[next_nl] != b'\n' {
-                                if !matches!(bytes[next_nl], b' ' | b'\t' | b'\r') {
-                                    trailing_ws_only = false;
-                                }
-                                next_nl += 1;
-                            }
-                            let after_line = if next_nl < len { next_nl + 1 } else { len };
-                            if cflen >= flen && trailing_ws_only {
-                                span_end = after_line;
-                                break;
-                            }
-                            cur = after_line;
-                        }
-                        spans.push((span_start, span_end));
-                        i = span_end;
-                        continue;
-                    }
-                }
-            }
-        }
 
         // Satır içi çoklu/tekli backtick (`...`, ``...``, ```...``` — en fazla 4096 bayt çok satırlı)
         if bytes[i] == b'`' {
-            let start = i;
-            let mut ticks = 0usize;
-            while i + ticks < len && bytes[i + ticks] == b'`' {
-                ticks += 1;
-            }
-            let mut j = i + ticks;
-            let scan_limit = (j + 4096).min(len);
-            let mut closed = None;
-            while j < scan_limit {
-                if bytes[j] == b'`' {
-                    let mut close_ticks = 0usize;
-                    while j + close_ticks < len && bytes[j + close_ticks] == b'`' {
-                        close_ticks += 1;
-                    }
-                    if close_ticks == ticks {
-                        closed = Some(j + close_ticks);
-                        break;
-                    }
-                    j += close_ticks;
-                    continue;
-                }
-                j += 1;
-            }
-            if let Some(end) = closed {
-                spans.push((start, end));
-                i = end;
-            } else {
-                i += ticks;
-            }
+            i = inline_span(bytes, i, &mut spans);
             continue;
         }
 
         i += 1;
     }
     spans
+}
+
+/// Satır başındaki ``` ya da ~~~ bloğunun sonu.
+fn fenced_span(bytes: &[u8], i: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut indent = 0usize;
+    while i + indent < len && indent < 3 && bytes[i + indent] == b' ' {
+        indent += 1;
+    }
+    let fstart = i + indent;
+    if fstart < len && (bytes[fstart] == b'`' || bytes[fstart] == b'~') {
+        let fchar = bytes[fstart];
+        let mut flen = 0usize;
+        while fstart + flen < len && bytes[fstart + flen] == fchar {
+            flen += 1;
+        }
+        if flen >= 3 {
+            // Info string'de backtick fence için backtick bulunamaz (CommonMark kuralı)
+            let mut line_end = fstart + flen;
+            let mut info_has_backtick = false;
+            while line_end < len && bytes[line_end] != b'\n' {
+                if fchar == b'`' && bytes[line_end] == b'`' {
+                    info_has_backtick = true;
+                }
+                line_end += 1;
+            }
+            if !info_has_backtick {
+                let mut cur = if line_end < len { line_end + 1 } else { len };
+                let mut span_end = len;
+                while cur < len {
+                    let mut c_indent = 0usize;
+                    while cur + c_indent < len && c_indent < 3 && bytes[cur + c_indent] == b' ' {
+                        c_indent += 1;
+                    }
+                    let cf = cur + c_indent;
+                    let mut cflen = 0usize;
+                    while cf + cflen < len && bytes[cf + cflen] == fchar {
+                        cflen += 1;
+                    }
+                    let mut next_nl = cf + cflen;
+                    let mut trailing_ws_only = true;
+                    while next_nl < len && bytes[next_nl] != b'\n' {
+                        if !matches!(bytes[next_nl], b' ' | b'\t' | b'\r') {
+                            trailing_ws_only = false;
+                        }
+                        next_nl += 1;
+                    }
+                    let after_line = if next_nl < len { next_nl + 1 } else { len };
+                    if cflen >= flen && trailing_ws_only {
+                        span_end = after_line;
+                        break;
+                    }
+                    cur = after_line;
+                }
+                return Some(span_end);
+            }
+        }
+    }
+    None
+}
+
+/// Satır içi ters tırnaklı kod; işlenen yerin sonunu verir.
+fn inline_span(bytes: &[u8], i: usize, spans: &mut Vec<(usize, usize)>) -> usize {
+    let (len, start) = (bytes.len(), i);
+    let mut i = i;
+    let mut ticks = 0usize;
+    while i + ticks < len && bytes[i + ticks] == b'`' {
+        ticks += 1;
+    }
+    let mut j = i + ticks;
+    let scan_limit = (j + 4096).min(len);
+    let mut closed = None;
+    while j < scan_limit {
+        if bytes[j] == b'`' {
+            let mut close_ticks = 0usize;
+            while j + close_ticks < len && bytes[j + close_ticks] == b'`' {
+                close_ticks += 1;
+            }
+            if close_ticks == ticks {
+                closed = Some(j + close_ticks);
+                break;
+            }
+            j += close_ticks;
+            continue;
+        }
+        j += 1;
+    }
+    if let Some(end) = closed {
+        spans.push((start, end));
+        i = end;
+    } else {
+        i += ticks;
+    }
+    i
 }
 
 /// Çağrı sayılmayan örnek ve alıntı metinleri: kod, düşünme blokları, alıntı satırları (`>`), girintili kod ve HTML yorumları.
@@ -214,6 +228,7 @@ pub(super) enum Ending {
 
 pub(super) const CUT_MESSAGE: &str = "Çağrı yarıda kesildi, çalıştırılmadı. Yeniden çağır; içerik uzunsa daha küçük parçalara böl.";
 
+#[cfg(test)]
 /// Yorumlu (`//`, `/* */`), tek tırnaklı, sondan virgüllü veya markdown çitli gevşek JSON'u onarır.
 /// Kesik metni de tamamlar; sonuçla iş yapılacaksa `heal_tool_arguments` kullanılmalı.
 pub fn repair_relaxed_json(raw: &str) -> Option<Value> {

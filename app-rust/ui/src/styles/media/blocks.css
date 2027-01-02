@@ -1,0 +1,122 @@
+/* Diyagram, web önizlemesi, kod, formül */
+.media-diagram {
+  display: flex;
+  width: 100%;
+  justify-content: center;
+  padding: 16px;
+  cursor: zoom-in;
+}
+.media-diagram:focus-visible {
+  outline-offset: -3px;
+}
+.media-diagram svg {
+  width: min(100%, var(--w));
+  max-width: 100% !important;
+  height: auto;
+  max-height: 560px;
+}
+.media-frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: #ffffff;
+}
+.media-code-body {
+  overflow-x: auto;
+}
+.media-code-body .code-view {
+  padding: 8px 0 9px;
+  font-size: 12.5px;
+  line-height: 20px;
+}
+.media-code-body .code-row > .code-text:first-child {
+  padding-left: 12px;
+}
+.media-drawing {
+  color: var(--text-muted);
+  mask-image: linear-gradient(transparent, #000000 70%);
+}
+.math-block {
+  margin: 0.85rem 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 2px 0;
+}
+.math-block .katex-display {
+  margin: 0;
+}
+.math-wait,
+.math-bad {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  color: var(--text-muted);
+}
+.math-wait[data-block],
+.math-bad[data-block] {
+  margin: 0.85rem 0;
+  text-align: center;
+  white-space: pre-wrap;
+}
+.math-bad {
+  border-bottom: 1px dashed var(--warning);
+  color: var(--warning-text);
+}
+
+/* Metin içi */
+.prose-minus .prose-p {
+  margin: 0 0 0.72rem;
+}
+.prose-minus code:not(.media-card *) {
+  padding: 0.12em 0.36em;
+  border-radius: 5px;
+  background: var(--bg-active);
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+}
+.prose-table {
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 0.85rem 0;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--bg-code);
+}
+.prose-table table {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.file-link {
+  color: var(--accent-text);
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.file-link-note {
+  margin-left: 8px;
+  color: var(--danger-text);
+}
+.viewer-page {
+  display: flex;
+  width: 100vw;
+  height: 100vh;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+.viewer-page .media-picture {
+  margin: auto;
+}
+.viewer-page .media-card[data-bare] > .media-head {
+  padding: 0 8px 0 14px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .media-spin,
+  .lightbox {
+    animation: none;
+  }
+}

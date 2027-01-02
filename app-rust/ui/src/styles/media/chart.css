@@ -1,0 +1,134 @@
+/* Grafik */
+.viz {
+  padding: 12px 14px 10px;
+}
+.viz:focus-visible {
+  outline-offset: -3px;
+}
+.viz-plot {
+  position: relative;
+}
+.viz svg {
+  display: block;
+}
+.viz text {
+  fill: var(--text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.viz-grid {
+  stroke: var(--border-subtle);
+  shape-rendering: crispEdges;
+}
+.viz-grid[data-zero] {
+  stroke: var(--border-strong);
+}
+.viz-cross {
+  stroke: var(--border-strong);
+}
+.viz-bar,
+.viz-slice {
+  transition: opacity 120ms ease;
+}
+.viz-bar[data-dim],
+.viz-slice[data-dim],
+.viz-pie li[data-dim] {
+  opacity: 0.42;
+}
+.viz-dot,
+.viz-slice {
+  stroke: var(--bg-code);
+  stroke-width: 2px;
+}
+.viz-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 16px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.viz-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.viz-key {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+.viz-key[data-line] {
+  width: 12px;
+  height: 3px;
+  border-radius: 2px;
+}
+.viz-tip {
+  position: absolute;
+  z-index: 2;
+  max-width: 260px;
+  padding: 7px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--bg-popover);
+  box-shadow: var(--shadow-popover);
+  font-size: 12px;
+  line-height: 19px;
+  color: var(--text-secondary);
+  pointer-events: none;
+}
+.viz-tip p {
+  color: var(--text-muted);
+}
+.viz-tip div {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+.viz-tip strong {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+.viz-pie {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 14px 34px;
+  padding: 4px 0;
+}
+.viz-pie ul {
+  flex: 1;
+  min-width: 210px;
+  max-width: 380px;
+}
+.viz-pie li {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 3px 0;
+  transition: opacity 120ms ease;
+}
+.viz-key-name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.viz-key-value,
+.viz-key-share {
+  font-variant-numeric: tabular-nums;
+}
+.viz-key-share {
+  width: 6ch;
+  text-align: right;
+  color: var(--text-muted);
+}
+.viz .viz-total {
+  fill: var(--text-primary);
+  font-size: 21px;
+  font-weight: 600;
+}

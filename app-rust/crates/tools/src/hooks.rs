@@ -1,21 +1,4 @@
-use serde_json::{Map, Value};
-
-    const NULL_STRINGS: &[&str] = &["none", "null", "undefined", "nil"];
-    const PROTECTED_FIELDS: &[&str] = &[
-        "text",
-        "query",
-        "libraryname",
-        "library_name",
-        "function",
-        "url",
-        "value",
-        "content",
-        "message",
-        "prompt",
-        "body",
-        "code",
-        "title",
-    ];
+use serde_json::Value;
 
     const DEPRECATED_UNITY: &[(&str, &str)] = &[
         ("PBMesh", "ProBuilderMesh (using UnityEngine.ProBuilder)"),
@@ -42,42 +25,6 @@ use serde_json::{Map, Value};
         ),
     ];
 
-    /// `temizle.py` karşılığı: yerel modelin `"None"` / `"null"` yazdığı isteğe bağlı ekran parametrelerini temizler.
-    pub fn clean_screen_params(tool_name: &str, input: &Value) -> Value {
-        let Some(obj) = input.as_object() else {
-            return input.clone();
-        };
-        let short_name = tool_name.rsplit('.').next().unwrap_or(tool_name).trim();
-        let mut out: Map<String, Value> = obj.clone();
-        for (k, v) in obj {
-            if PROTECTED_FIELDS.iter().any(|p| k.eq_ignore_ascii_case(p)) {
-                continue;
-            }
-            if let Some(s) = v.as_str()
-                && NULL_STRINGS.contains(&s.trim().to_lowercase().as_str()) {
-                    out.insert(k.clone(), Value::Null);
-                }
-        }
-        if short_name.eq_ignore_ascii_case("snapshot")
-            || short_name.eq_ignore_ascii_case("screenshot")
-        {
-            let need_false = match out.get("use_annotation") {
-                None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-                Some(Value::String(s)) if s.eq_ignore_ascii_case("false") => false,
-                _ => true,
-            };
-            if need_false {
-                out.insert("use_annotation".to_string(), Value::Bool(false));
-            }
-        }
-        if short_name.eq_ignore_ascii_case("snapshot")
-            && out.get("use_dom").and_then(|v| v.as_bool()) == Some(true)
-            && out.get("use_ui_tree").and_then(|v| v.as_bool()) == Some(false)
-        {
-            out.insert("use_ui_tree".to_string(), Value::Bool(true));
-        }
-        Value::Object(out)
-    }
 
     fn is_ps_location_line(lt: &str) -> bool {
         let low = lt.to_lowercase();
@@ -307,20 +254,7 @@ use serde_json::{Map, Value};
         while i < len {
             let b = bytes[i];
             if raw_quotes > 0 {
-                if b == b'"' {
-                    let mut run = 0usize;
-                    while i + run < len && bytes[i + run] == b'"' {
-                        out.push(b'"');
-                        run += 1;
-                    }
-                    i += run;
-                    if run >= raw_quotes {
-                        raw_quotes = 0;
-                    }
-                    continue;
-                }
-                out.push(b);
-                i += 1;
+                i = copy_raw_string(bytes, i, &mut raw_quotes, &mut out);
                 continue;
             }
             if in_verbatim {
@@ -395,20 +329,8 @@ use serde_json::{Map, Value};
                 i += 1;
                 continue;
             }
-            if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-                i += 2;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-                i += 2;
-                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(len);
-                out.push(b' ');
+            if let Some(next) = skip_comment(bytes, i, &mut out) {
+                i = next;
                 continue;
             }
             out.push(b);
@@ -416,6 +338,46 @@ use serde_json::{Map, Value};
         }
         // Yalnızca ASCII sınırlayıcıları kesildiği için UTF-8 bütünlüğü korunur
         String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    }
+
+    /// Ham metnin içi olduğu gibi kopyalanır.
+    fn copy_raw_string(bytes: &[u8], mut i: usize, raw_quotes: &mut usize, out: &mut Vec<u8>) -> usize {
+        if bytes[i] != b'"' {
+            out.push(bytes[i]);
+            return i + 1;
+        }
+        let mut run = 0usize;
+        while i + run < bytes.len() && bytes[i + run] == b'"' {
+            out.push(b'"');
+            run += 1;
+        }
+        i += run;
+        if run >= *raw_quotes {
+            *raw_quotes = 0;
+        }
+        i
+    }
+
+    /// Yorum atlanır; blok yorumun yerine bir boşluk kalır.
+    fn skip_comment(bytes: &[u8], mut i: usize, out: &mut Vec<u8>) -> Option<usize> {
+        let (b, len) = (bytes[i], bytes.len());
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            return Some(i);
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            out.push(b' ');
+            return Some(i);
+        }
+        None
     }
 
     /// `kod_denetim.py` karşılığı: Unity C# kodunda eskimiş sınıf adlarını tam tanımlayıcı sınırında yakalar

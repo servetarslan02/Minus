@@ -1,11 +1,11 @@
 import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, FolderOpen, Minus, Plus, X } from "lucide-react";
 import { Dialog } from "radix-ui";
-import { PanelButton } from "../SidePanel.jsx";
+import { PanelButton } from "../drawers/SidePanel.jsx";
 import { onThisPc, revealFile } from "./files.js";
 import { ActButton, CopyButton } from "./MediaCard.jsx";
-import { copyImage } from "../../utils/clipboard.js";
-import { keepInside, zoomAt } from "../../utils/media.js";
+import { copyImage } from "../../utils/files/clipboard.js";
+import { keepInside, zoomAt } from "../../utils/files/media.js";
 
 const START = { scale: 1, x: 0, y: 0 };
 

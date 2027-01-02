@@ -52,7 +52,12 @@ Microsoft/
 /lib/
 /tools/
 /runtime/
-araclar/
+# Yalnız paket listesi depoda durur; kurulum.ps1 buradan `npm ci` yapar.
+araclar/*
+!araclar/npm/
+araclar/npm/*
+!araclar/npm/package.json
+!araclar/npm/package-lock.json
 calismalar/
 .serena/
 .playwright-mcp/

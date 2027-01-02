@@ -60,7 +60,7 @@ pub async fn api_memory_auto_extract_config_post(
         if let Some(parent) = p.parent()
             && let Err(e) = std::fs::create_dir_all(parent)
         {
-            return json!({ "ok": false, "error": e.to_string() });
+            return minus_core::fail(e.to_string());
         }
         let payload =
             serde_json::to_string_pretty(&json!({ "enabled": enabled })).unwrap_or_default();
@@ -77,18 +77,18 @@ pub async fn api_memory_auto_extract_config_post(
         })();
         if let Err(e) = write_res {
             let _ = std::fs::remove_file(&tmp);
-            return json!({ "ok": false, "error": e.to_string() });
+            return minus_core::fail(e.to_string());
         }
         match std::fs::rename(&tmp, &p) {
             Ok(()) => json!({ "ok": true, "enabled": enabled }),
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
-                json!({ "ok": false, "error": e.to_string() })
+                minus_core::fail(e.to_string())
             }
         }
     })
     .await
-    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    .unwrap_or_else(|e| minus_core::fail(e.to_string()));
     Json(res)
 }
 
@@ -135,7 +135,7 @@ pub(crate) fn add_edge(db: &Path, body: &Value, default_confidence: f64) -> Resu
 }
 
 fn bad_request(error: String) -> Response {
-    (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": error }))).into_response()
+    crate::server::api_error(StatusCode::BAD_REQUEST, error)
 }
 
 pub async fn api_memory_graph_list(State(state): State<Arc<AppState>>, Query(params): Query<HashMap<String, String>>) -> Response {
@@ -159,11 +159,7 @@ pub async fn api_memory_graph_delete(
     AxumPath(id): AxumPath<i64>,
 ) -> Response {
     if id <= 0 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Geçersiz kenar kimliği (id > 0 olmalı)." })),
-        )
-            .into_response();
+        return crate::server::api_error(StatusCode::BAD_REQUEST, "Geçersiz kenar kimliği (id > 0 olmalı).");
     }
     let db = state.paths.memory_db.clone();
     let res = tokio::task::spawn_blocking(move || delete_memory_edge(&db, id))
@@ -173,11 +169,7 @@ pub async fn api_memory_graph_delete(
         Ok(removed) => {
             Json(json!({ "ok": true, "removed": removed })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": e })),
-        )
-            .into_response(),
+        Err(e) => crate::server::api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 

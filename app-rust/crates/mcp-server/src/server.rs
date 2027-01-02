@@ -1,6 +1,7 @@
 //! Minus'un kendi MCP sunucusu: hafıza, belge araması, notlar, beceriler ve şablonlar dış istemcilere açılır.
 //! Aynı işleyiciyi `Minus.exe mcp-stdio` ve HTTP `/mcp` ucu kullanır.
 
+use minus_core::tool_names as tool;
 use minus_memory::{build_session_start_context, list_notes, list_skills, find_memory_edges, read_note, search_notes, upsert_memory_edge, EdgeQuery, LibraryStore, Relevance};
 use minus_rag::RagStore;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -175,11 +176,31 @@ impl Server<'_> {
         Some((format!("Beceri: {skill}"), text))
     }
 
+    fn memory_add(&self, args: &Value) -> Value {
+        let memory_db = self.memory_db;
+        const MAX_MCP_MEMORY_CHARS: usize = 32_000;
+        let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if content.is_empty() {
+            json!({ "error": "content gerekli" })
+        } else if content.chars().count() > MAX_MCP_MEMORY_CHARS {
+            json!({ "error": format!("content en fazla {MAX_MCP_MEMORY_CHARS} karakter olabilir") })
+        } else {
+            let category = args.get("category").and_then(|v| v.as_str()).unwrap_or("genel");
+            let keywords = args.get("keywords").and_then(|v| v.as_str()).unwrap_or("");
+            let workspace = args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
+            let importance = args.get("importance").and_then(|v| v.as_f64()).unwrap_or(0.7);
+            match minus_memory::add_memory_scoped(memory_db, content, category, keywords, importance, workspace) {
+                Ok(id) => json!({ "ok": true, "id": id }),
+                Err(e) => json!({ "error": e }),
+            }
+        }
+    }
+
     /// Hata, sonuçta `error` alanı olarak döner.
     fn call(&self, name: &str, args: &Value) -> Value {
         let Self { data_dir, memory_db, notes_dir, rag, .. } = *self;
         match name {
-            "rag_search" => {
+            tool::RAG_SEARCH => {
                 let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
                 let raw_lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5);
                 if raw_lim == 0 {
@@ -188,7 +209,7 @@ impl Server<'_> {
                     json!(rag.search_hybrid(q, None, (raw_lim as usize).clamp(1, 50)))
                 }
             }
-            "memory_search" => {
+            tool::MEMORY_SEARCH => {
                 let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
                 let cat = args.get("category").and_then(|v| v.as_str()).unwrap_or("");
                 let ws = args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
@@ -213,24 +234,7 @@ impl Server<'_> {
                     json!(found)
                 }
             }
-            "memory_add" => {
-                const MAX_MCP_MEMORY_CHARS: usize = 32_000;
-                let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
-                if content.is_empty() {
-                    json!({ "error": "content gerekli" })
-                } else if content.chars().count() > MAX_MCP_MEMORY_CHARS {
-                    json!({ "error": format!("content en fazla {MAX_MCP_MEMORY_CHARS} karakter olabilir") })
-                } else {
-                    let category = args.get("category").and_then(|v| v.as_str()).unwrap_or("genel");
-                    let keywords = args.get("keywords").and_then(|v| v.as_str()).unwrap_or("");
-                    let workspace = args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
-                    let importance = args.get("importance").and_then(|v| v.as_f64()).unwrap_or(0.7);
-                    match minus_memory::add_memory_scoped(memory_db, content, category, keywords, importance, workspace) {
-                        Ok(id) => json!({ "ok": true, "id": id }),
-                        Err(e) => json!({ "error": e }),
-                    }
-                }
-            }
+            tool::MEMORY_ADD => self.memory_add(args),
             "memory_graph_add" => {
                 let s = args.get("subject").and_then(|v| v.as_str()).unwrap_or("");
                 let p = args
@@ -292,7 +296,7 @@ fn decode_uri_name(name: &str) -> String {
 fn tool_definitions() -> Value {
     json!([
         {
-            "name": "rag_search",
+            "name": tool::RAG_SEARCH,
             "description": "Minus hibrit vektör + BM25 RAG deposunda arama yapar.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
@@ -305,7 +309,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "memory_search",
+            "name": tool::MEMORY_SEARCH,
             "description": "Minus SQLite hafızasında arama yapar.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
@@ -314,7 +318,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "memory_add",
+            "name": tool::MEMORY_ADD,
             "description": "Minus SQLite hafızasına tekilleştirilmiş kayıt ekler.",
             "annotations": { "readOnlyHint": false },
             "inputSchema": {

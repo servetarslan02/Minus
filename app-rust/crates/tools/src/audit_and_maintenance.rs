@@ -1,5 +1,6 @@
 //! Araç çağrılarının denetim kaydı ve büyüyen günlüklerin arşivlenmesi.
 
+use minus_core::Locked as _;
 use minus_core::now_ms;
 use serde_json::Value;
 use std::{
@@ -112,8 +113,7 @@ fn open_append(path: &Path) -> Result<File, String> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        options.custom_flags(minus_core::limits::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     if is_link(path) {
         return Err("Güvenlik engeli: denetim log dosyası sembolik bağ olamaz".into());
@@ -122,8 +122,7 @@ fn open_append(path: &Path) -> Result<File, String> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        if file.metadata().map_err(|e| e.to_string())?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if file.metadata().map_err(|e| e.to_string())?.file_attributes() & minus_core::limits::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err("Güvenlik engeli: denetim log dosyası reparse point olamaz".into());
         }
     }
@@ -140,7 +139,7 @@ pub fn append_audit_log(logs_dir: &Path, year_month: &str, entry: &Value) -> Res
         return Err("Geçersiz denetim dönemi adı (YYYY-MM beklenir)".into());
     }
     let line = format!("{}\n", redacted(entry));
-    let _guard = AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = AUDIT_LOCK.locked();
     if is_link(logs_dir) {
         return Err("Güvenlik engeli: log dizini sembolik bağ olamaz".into());
     }
@@ -200,7 +199,7 @@ fn log_name(file: &str) -> Option<(&str, bool)> {
 /// `max_bytes` sınırını aşan günlükleri `logs/arsiv` altına sıkıştırır, arşivlenenlerin adını döner. Yarıda kalmış eski
 /// çevirmeleri de toplar. Çalışan motorun açık tuttuğu günlüğe dokunulmaz.
 pub fn rotate_large_logs(logs_dir: &Path, max_bytes: u64) -> Vec<String> {
-    let _guard = AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = AUDIT_LOCK.locked();
     let archives = logs_dir.join("arsiv");
     let mut rotated: Vec<String> = Vec::new();
     let mut files: Vec<_> = fs::read_dir(logs_dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
@@ -239,6 +238,11 @@ pub fn rotate_large_logs(logs_dir: &Path, max_bytes: u64) -> Vec<String> {
 fn drop_old_archives(archives: &Path) {
     let mut groups: HashMap<String, Vec<String>> = HashMap::new();
     for name in fs::read_dir(archives).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()) {
+        // Sıkıştırma sürerken program kapanmışsa yarım arşiv kalır; aslı durduğu için silinir.
+        if name.ends_with(".zst.tmp") {
+            let _ = fs::remove_file(archives.join(&name));
+            continue;
+        }
         let Some(log) = name.strip_suffix(".zst").and_then(|n| n.rsplit_once('-')).map(|(log, _)| log) else { continue };
         groups.entry(if log.starts_with(AUDIT_PREFIX) { AUDIT_PREFIX.into() } else { log.to_lowercase() }).or_default().push(name);
     }
@@ -359,7 +363,7 @@ mod tests {
 
 #[cfg(test)]
 mod extra_migration_tests {
-    use crate::{audit_and_maintenance, screen_capture, todos, tool_cache};
+    use crate::{audit_and_maintenance, todos, tool_cache};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_test_dir(tag: &str) -> std::path::PathBuf {
@@ -373,7 +377,7 @@ mod extra_migration_tests {
     }
 
     #[test]
-    fn tool_cache_exact_and_semantic_and_invalidate() {
+    fn tool_cache_exact_and_invalidate() {
         let dir = temp_test_dir("cache");
         let db = dir.join("tool-onbellek.db");
         tool_cache::put_cached(
@@ -387,10 +391,6 @@ mod extra_migration_tests {
         .unwrap();
         assert_eq!(
             tool_cache::get_cached(&db, "k1", "web_search", 60.0),
-            Some("ok-result".to_string())
-        );
-        assert_eq!(
-            tool_cache::get_semantic_cached(&db, "web_search", "rust cargo build", 60.0),
             Some("ok-result".to_string())
         );
         let removed = tool_cache::invalidate_ns(&db, "web").unwrap();
@@ -413,15 +413,23 @@ mod extra_migration_tests {
     }
 
     #[test]
-    fn screen_capture_enforces_full_size_policy() {
-        let out = screen_capture::enforce_screen_args(
-            "ekran.Snapshot",
-            &serde_json::json!({ "use_annotation": true }),
-        );
-        assert_eq!(out["use_annotation"], serde_json::json!(false));
-        assert_eq!(out["max_width"], serde_json::json!(2560));
-        assert_eq!(out["max_height"], serde_json::json!(1600));
-        assert_eq!(out["user_control_lock"], serde_json::json!(false));
+    fn a_compression_cut_off_by_closing_is_finished_next_time() {
+        let logs = std::env::temp_dir().join(format!("minus_yarim_{}", minus_core::now_ms()));
+        let archives = logs.join("arsiv");
+        std::fs::create_dir_all(&archives).unwrap();
+        // Kapanma anı: asıl günlük ayrılmış, arşivi yarım.
+        std::fs::write(logs.join("minus.log.rotating.1"), "kaybolmaması gereken satır\n".repeat(50)).unwrap();
+        std::fs::write(archives.join("minus.log-1.zst.tmp"), "yarım").unwrap();
+
+        super::rotate_large_logs(&logs, u64::MAX);
+
+        let left: Vec<String> = std::fs::read_dir(&archives).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].ends_with(".zst"), "{left:?}");
+        let text = zstd::decode_all(std::fs::File::open(archives.join(&left[0])).unwrap()).unwrap();
+        assert_eq!(String::from_utf8(text).unwrap().lines().count(), 50);
+        assert!(!logs.join("minus.log.rotating.1").exists());
+        let _ = std::fs::remove_dir_all(&logs);
     }
 
     #[test]
@@ -446,14 +454,6 @@ mod extra_migration_tests {
 
     #[test]
     fn tool_cache_readonly_shell_and_stats_prune_clear() {
-        assert!(tool_cache::is_readonly_shell_command("git status"));
-        assert!(tool_cache::is_readonly_shell_command("Get-ChildItem src"));
-        assert!(tool_cache::is_readonly_shell_command("git log -n 5"));
-        assert!(!tool_cache::is_readonly_shell_command("git status > a.txt"));
-        assert!(!tool_cache::is_readonly_shell_command("Remove-Item foo.txt"));
-        assert!(!tool_cache::is_readonly_shell_command("git commit -m x"));
-        assert!(!tool_cache::is_readonly_shell_command("dir | Out-File x.txt"));
-        assert!(!tool_cache::is_readonly_shell_command(""));
 
         let dir = temp_test_dir("cache_stats");
         let db = dir.join("tool-onbellek.db");
@@ -573,12 +573,6 @@ mod extra_migration_tests {
 
     #[test]
     fn p1_16_17_18_cache_store_blocks_git_output_redacts_secrets_and_ignores_negative_prune() {
-        assert!(!tool_cache::is_readonly_shell_command("git diff --output=evil.txt"));
-        assert!(!tool_cache::is_readonly_shell_command("git log -c core.pager=calc"));
-        assert!(!tool_cache::is_readonly_shell_command("git diff --ext-diff"));
-        assert!(!tool_cache::is_readonly_shell_command("rg foo .aws/credentials"));
-        assert!(!tool_cache::is_readonly_shell_command("cat server.pem"));
-        assert!(!tool_cache::is_readonly_shell_command("type auth.json"));
 
         let dir = temp_test_dir("p1_16_cache");
         let db = dir.join("tool-onbellek.db");

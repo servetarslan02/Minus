@@ -1,6 +1,7 @@
 //! Self-Healing 2.0: Araç çalıştıktan sonra dönen işletim sistemi / dosya / komut hatalarını
 //! 0 LLM çağrısı ile deterministik sınıflandırıp modele doğrudan kurtarma reçetesi üretir.
 
+use minus_core::tool_names as tool;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolErrorKind {
     NotFound,
@@ -38,7 +39,7 @@ pub fn classify_tool_error(
         || low.contains("old_string not found")
         || low.contains("not found in the file")
         || low.contains("eşleşen blok bulunamad")
-        || (matches!(tn.as_str(), "edit_file" | "patch_file")
+        || (matches!(tn.as_str(), tool::EDIT_FILE | "patch_file")
             && !low.contains("dosya bulunamad")
             && !low.contains("os error 2)")
             && !low.contains("os error 3)")
@@ -87,6 +88,11 @@ pub fn classify_tool_error(
         });
     }
 
+    run_error_advice(&tn, &low, posix_hint)
+}
+
+/// Komut, zaman aşımı, derleme, ağ ve parametre hataları.
+fn run_error_advice(tn: &str, low: &str, posix_hint: Option<&str>) -> Option<ToolErrorAdvice> {
     // 4. Komut bulunamadı / POSIX komutu
     if low.contains("is not recognized as the name of a cmdlet")
         || low.contains("commandnotfoundexception")
@@ -112,7 +118,7 @@ pub fn classify_tool_error(
     {
         return Some(ToolErrorAdvice {
             kind: ToolErrorKind::Timeout,
-            hint: if tn == "powershell" {
+            hint: if tn == tool::POWERSHELL {
                 "Komut zaman aşımına uğradı; uzun süren işlemi run_background_job ile arka planda başlat.".to_string()
             } else {
                 "Karşı taraf zamanında yanıt vermedi; bir kez daha dene, yine olmazsa başka bir kaynak ya da araç kullan.".to_string()

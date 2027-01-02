@@ -1,17 +1,17 @@
 import React, { Suspense, lazy, useState } from "react";
 import { AppWindow, AudioLines, Box, Braces, Clapperboard, Code2, FileQuestion, FileSpreadsheet, FileText, Image, Presentation, Table2 } from "lucide-react";
-import CodeView from "../chat/CodeView.jsx";
-import { PanelButton } from "../SidePanel.jsx";
+import CodeView from "../chat/messages/CodeView.jsx";
+import { PanelButton } from "../drawers/SidePanel.jsx";
 import ImageView from "./ImageView.jsx";
 import WebFrame from "./WebFrame.jsx";
 import MediaCard, { CopyButton, FileMenu, Fold, FoldRow, MediaError, MediaState } from "./MediaCard.jsx";
 import { AudioView, VideoView } from "./Player.jsx";
 import { openInPanel, revealFile, useFile, useFlash, useText } from "./files.js";
-import { detectPrismLang } from "../../utils/codeTheme.js";
-import { basenameOf, detectMediaKind, formatBytes } from "../../utils/media.js";
+import { detectPrismLang } from "../../utils/chat/codeTheme.js";
+import { basenameOf, detectMediaKind, formatBytes } from "../../utils/files/media.js";
 
-const Model3DViewer = lazy(() => import("../Model3DViewer.jsx"));
-const DataTableCard = lazy(() => import("../DataTableCard.jsx"));
+const Model3DViewer = lazy(() => import("./Model3DViewer.jsx"));
+const DataTableCard = lazy(() => import("../markdown/DataTableCard.jsx"));
 const PdfView = lazy(() => import("./PdfView.jsx"));
 const OfficeView = lazy(() => import("./OfficeView.jsx"));
 

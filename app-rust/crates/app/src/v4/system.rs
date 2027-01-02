@@ -11,7 +11,6 @@ use minus_scheduler::{ScheduledTaskStore, ToolTaskQueue};
 use minus_tools::{audit_and_maintenance, sandbox::FileHistory};
 use serde_json::{json, Value};
 use std::{
-    path::PathBuf,
     sync::{Arc, OnceLock},
 };
 
@@ -46,11 +45,7 @@ pub async fn api_file_history_list() -> Json<Value> {
     let res = tokio::task::spawn_blocking(|| {
         let fh = global_file_history();
         let items = fh.list_snapshots();
-        let total_snapshots: usize = items
-            .iter()
-            .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
-            .map(|p| fh.snapshot_count(std::path::Path::new(p)))
-            .sum();
+        let total_snapshots: u64 = items.iter().filter_map(|v| v["count"].as_u64()).sum();
         json!({
             "ok": true,
             "snapshot_count": total_snapshots,
@@ -58,63 +53,7 @@ pub async fn api_file_history_list() -> Json<Value> {
         })
     })
     .await
-    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
-    Json(res)
-}
-
-pub async fn api_file_history_undo(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> Json<Value> {
-    let path_str = body
-        .get("path")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if path_str.is_empty() {
-        return Json(json!({ "ok": false, "error": "Dosya yolu gerekli." }));
-    }
-    let raw_pb = PathBuf::from(&path_str);
-    let pb = if raw_pb.is_absolute() {
-        raw_pb
-    } else {
-        state.paths.root.join(raw_pb)
-    };
-    if crate::server::is_protected_windows_path(&pb) {
-        return Json(json!({ "ok": false, "restored": false, "error": "Güvenlik engeli: korumalı sistem veya sır yolu." }));
-    }
-    let root = state.paths.root.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let Ok(canon_root) = std::fs::canonicalize(&root) else {
-            return json!({ "ok": false, "restored": false, "error": "Çalışma alanı kökü çözülemedi." });
-        };
-        if let Ok(meta) = std::fs::symlink_metadata(&pb)
-            && meta.file_type().is_symlink()
-        {
-            return json!({ "ok": false, "restored": false, "error": "Güvenlik engeli: sembolik bağ (symlink) geri yüklenemez." });
-        }
-        let canon_target = if pb.exists() {
-            std::fs::canonicalize(&pb).ok()
-        } else {
-            pb.parent().and_then(|p| std::fs::canonicalize(p).ok()).map(|cp| {
-                cp.join(pb.file_name().unwrap_or_default())
-            })
-        };
-        let Some(canon_pb) = canon_target else {
-            return json!({ "ok": false, "restored": false, "error": "Yol doğrulanamadı." });
-        };
-        if !canon_pb.starts_with(&canon_root) || crate::server::is_protected_windows_path(&canon_pb) {
-            return json!({ "ok": false, "restored": false, "error": "Güvenlik engeli: yalnızca çalışma alanı kökü içindeki dosyalar geri yüklenebilir." });
-        }
-        match global_file_history().undo_last_edit(&canon_pb) {
-            Ok(true) => json!({ "ok": true, "restored": true, "path": path_str }),
-            Ok(false) => json!({ "ok": false, "restored": false, "error": "Geri alınacak kayıt bulunamadı." }),
-            Err(e) => json!({ "ok": false, "error": e }),
-        }
-    })
-    .await
-    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    .unwrap_or_else(|e| minus_core::fail(e.to_string()));
     Json(res)
 }
 
@@ -301,7 +240,7 @@ pub async fn api_maintenance_auto_clean(State(state): State<Arc<AppState>>) -> J
     let paths = state.paths.clone();
     let res = tokio::task::spawn_blocking(move || run_auto_maintenance(&paths))
         .await
-        .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+        .unwrap_or_else(|e| minus_core::fail(e.to_string()));
     Json(res)
 }
 
@@ -329,7 +268,7 @@ pub async fn api_scheduled_tasks_list(State(state): State<Arc<AppState>>) -> Jso
 pub async fn api_scheduled_tasks_run(State(state): State<Arc<AppState>>, AxumPath(id): AxumPath<i64>) -> Json<Value> {
     Json(match crate::server::background::run_task_now(&state, id).await {
         Ok(()) => json!({ "ok": true }),
-        Err(e) => json!({ "ok": false, "error": e }),
+        Err(e) => minus_core::fail(e),
     })
 }
 
@@ -346,7 +285,7 @@ pub async fn api_scheduled_tasks_runs(State(state): State<Arc<AppState>>, AxumPa
 pub async fn api_scheduled_tasks_create(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Json<Value> {
     Json(match create_scheduled_task(&state.paths.data_dir, &body) {
         Ok(id) => json!({ "ok": true, "id": id }),
-        Err(e) => json!({ "ok": false, "error": e }),
+        Err(e) => minus_core::fail(e),
     })
 }
 
@@ -380,8 +319,8 @@ pub async fn api_scheduled_tasks_delete(
     let store = ScheduledTaskStore::new(&state.paths.data_dir);
     match store.delete(id) {
         Ok(true) => Json(json!({ "ok": true })),
-        Ok(false) => Json(json!({ "ok": false, "error": "Görev bulunamadı." })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
+        Ok(false) => Json(minus_core::fail("Görev bulunamadı.")),
+        Err(e) => Json(minus_core::fail(e)),
     }
 }
 
@@ -394,8 +333,8 @@ pub async fn api_scheduled_tasks_toggle(
     let store = ScheduledTaskStore::new(&state.paths.data_dir);
     match store.set_enabled(id, enabled) {
         Ok(true) => Json(json!({ "ok": true, "id": id, "enabled": enabled })),
-        Ok(false) => Json(json!({ "ok": false, "error": "Görev bulunamadı." })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
+        Ok(false) => Json(minus_core::fail("Görev bulunamadı.")),
+        Err(e) => Json(minus_core::fail(e)),
     }
 }
 

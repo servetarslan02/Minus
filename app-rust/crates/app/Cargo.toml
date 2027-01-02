@@ -21,7 +21,6 @@ minus-audio = { path = "../audio" }
 minus-browser = { path = "../browser" }
 minus-auth = { path = "../auth" }
 minus-mcp-server = { path = "../mcp-server" }
-minus-eval = { path = "../eval" }
 axum.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
@@ -44,6 +43,8 @@ encoding_rs = "0.8.44"
 minus-agent = { path = "../agent", features = ["test-allow-local-cloud"] }
 
 [target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
+windows-core = "0.62"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

@@ -64,10 +64,8 @@ mod tests {
         let ac2 = ac.clone();
         let h = tokio::spawn(async move { ac2.acquire_high().await.unwrap() });
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(ac.should_preempt_low());
         drop(low);
         let _high = h.await.unwrap();
-        assert!(!ac.should_preempt_low());
     }
 
     #[tokio::test]
@@ -77,12 +75,7 @@ mod tests {
         let ac2 = ac.clone();
         let h = tokio::spawn(async move { ac2.acquire_high().await.unwrap() });
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(ac.should_preempt_low());
         h.abort();
         let _ = h.await;
-        assert!(
-            !ac.should_preempt_low(),
-            "iptal edilen high waiter sonrası preempt_low temizlenmeli"
-        );
     }
 }

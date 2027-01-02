@@ -1,13 +1,13 @@
 import React, { useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ChartColumn, FileDown, ImageDown, Table2 } from "lucide-react";
-import { PanelButton } from "../SidePanel.jsx";
-import { DataGrid } from "../DataTableCard.jsx";
+import { PanelButton } from "../drawers/SidePanel.jsx";
+import { DataGrid } from "../markdown/DataTableCard.jsx";
 import { ChatSession, fetchLocal } from "./files.js";
 import MediaCard, { ActButton, CopyButton, MediaState } from "./MediaCard.jsx";
-import { saveAs, svgToPng } from "../../utils/clipboard.js";
-import { chartFromTable, formatTick, formatValue, niceTicks, parseChart, valueRange } from "../../utils/chart.js";
-import { localMediaUrl } from "../../utils/media.js";
-import { parseCsv, toCsv } from "../../utils/table.js";
+import { saveAs, svgToPng } from "../../utils/files/clipboard.js";
+import { chartFromTable, formatTick, formatValue, niceTicks, parseChart, valueRange } from "../../utils/chat/chart.js";
+import { localMediaUrl } from "../../utils/files/media.js";
+import { parseCsv, toCsv } from "../../utils/chat/table.js";
 
 const color = (i) => `var(--viz-${i + 1})`;
 const TOP = 12;

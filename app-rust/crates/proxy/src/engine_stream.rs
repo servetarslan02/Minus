@@ -8,8 +8,6 @@ use std::collections::HashSet;
 
 /// Tek bir olayın üst sınırı; motor satır sonu göndermeyi keserse bellek dolmasın.
 const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
-/// Bir araç çağrısının argümanları için üst sınır. Aşan çağrı kesik sayılır, yarısı çalıştırılmaz.
-pub(crate) const MAX_TOOL_ARGS_BYTES: usize = 512 * 1024;
 const MAX_TOOL_CALLS: usize = 64;
 
 #[derive(Debug, PartialEq)]
@@ -383,7 +381,7 @@ pub(crate) enum Arguments {
 
 impl ToolBuffer {
     pub(crate) fn push(&mut self, text: &str) {
-        if self.overflowed || self.arguments.len() + text.len() > MAX_TOOL_ARGS_BYTES {
+        if self.overflowed || self.arguments.len() + text.len() > minus_core::limits::MAX_STREAM_TOOL_ARGS_BYTES {
             self.overflowed = true;
             return;
         }
@@ -447,7 +445,7 @@ pub(crate) mod test_support {
         let mut engine = EngineStream::new(offered.iter().map(|s| s.to_string()));
         let mut deltas = Vec::new();
         for chunk in chunks {
-            deltas.extend(engine.push(format!("data: {chunk}\n\n").as_bytes(), &mut |_| {}).unwrap());
+            deltas.extend(engine.push(minus_core::sse_data(chunk).as_bytes(), &mut |_| {}).unwrap());
         }
         deltas.extend(engine.push(b"data: [DONE]\n\n", &mut |_| {}).unwrap());
         let (rest, finish) = engine.end(&mut |_| {});
@@ -589,7 +587,7 @@ mod tests {
         for _ in 0..3 {
             huge.push(&"a".repeat(300 * 1024));
         }
-        assert!(huge.arguments.len() <= MAX_TOOL_ARGS_BYTES);
+        assert!(huge.arguments.len() <= minus_core::limits::MAX_STREAM_TOOL_ARGS_BYTES);
         assert!(matches!(huge.take(false), Arguments::Cut));
     }
 

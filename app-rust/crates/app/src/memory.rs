@@ -1,6 +1,7 @@
 //! Hafızanın bulutla çalışan yüzü: anlam vektörleri, sohbetten kendiliğinden öğrenme ve Büyük Özet.
 //! Bulut yanıt vermezse hafıza kelime aramasıyla çalışmayı sürdürür; hiçbir adım sohbeti bekletmez.
 
+use minus_core::Locked as _;
 use minus_core::now_ms;
 use minus_memory::{
     add_memory_scoped, duplicate_of, load_global_summary, memories_changed_since, memories_without_vector, save_global_summary, search_memories,
@@ -287,11 +288,11 @@ static LAST_RUN: LazyLock<Mutex<Value>> = LazyLock::new(|| Mutex::new(json!({ "s
 
 /// Son öğrenme denemesinin sonucu (arayüzde gösterilir).
 pub(crate) fn last_run() -> Value {
-    LAST_RUN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    LAST_RUN.locked().clone()
 }
 
 fn record_run(run: Value) {
-    *LAST_RUN.lock().unwrap_or_else(|e| e.into_inner()) = run;
+    *LAST_RUN.locked() = run;
 }
 
 /// Hafızaya talimat sokmaya çalışan metin.
@@ -432,7 +433,10 @@ async fn learn(memory: &Memory, user: &str) -> Result<(String, usize, usize), St
             (Remembered::Added(_), Some(old)) => {
                 let db = memory.db.clone();
                 let linked = tokio::task::spawn_blocking(move || supersede_memory(&db, old, &content, Some(category), Some(importance))).await;
-                linked.map_err(|e| e.to_string())??;
+                // Karşılaştırma eskisini zaten geçersiz kıldıysa bağlanacak bir şey kalmaz; kalan bilgiler yine öğrenilir.
+                if let Err(e) = linked.map_err(|e| e.to_string())? {
+                    eprintln!("[minus-memory] eski kayıt bağlanmadı: {e}");
+                }
             }
             _ => {}
         }

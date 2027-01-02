@@ -1,4 +1,5 @@
 pub mod runtime;
+use minus_core::Locked as _;
 pub use runtime::{
     pipe_job_response, start_llama_server, stop_llama_server,
 };
@@ -24,14 +25,18 @@ pub mod context;
 pub mod healing;
 pub mod tool_output;
 
+#[cfg(test)]
+pub use context::offload_large_tool_output;
 pub use context::{
     estimate_messages_tokens, hard_clamp_context,
     is_context_overflow_error, is_read_only_tool, read_instruction_file,
-    offload_large_tool_output, prepend_notice_to_or_insert_user,
+    prepend_notice_to_or_insert_user,
     own_user_text, strip_wrapped_context, system_prompt, wrap_user_message, GenerationRunStore, QueuedPrompt,
 };
+#[cfg(test)]
+pub use healing::repair_relaxed_json;
 pub use healing::{
-    extract_healed_tool_calls, split_text_tool_calls, ToolTagHold, find_code_spans, heal_tool_arguments, repair_relaxed_json,
+    extract_healed_tool_calls, split_text_tool_calls, ToolTagHold, find_code_spans, heal_tool_arguments, 
     HealedToolCall, ProgressGuard, ProgressVerdict, RepetitionGuard, ThinkingStreamSplitter, ToolObservation,
 };
 
@@ -99,7 +104,7 @@ pub struct AppState {
 }
 
 /// Belirteç tahmini. Ağırlıklar Qwen4 sözlüğüyle kod, JSON, günlük ve Türkçe/İngilizce metinlerde ölçülerek
-/// ayarlandı (ortalama sapma %6); bu sözlükte her rakam ayrı belirteçtir. Kopyası: `ui/src/utils/contextMath.js`.
+/// ayarlandı (ortalama sapma %6); bu sözlükte her rakam ayrı belirteçtir. Kopyası: `ui/src/utils/engine/contextMath.js`.
 pub fn estimate_tokens(text: &str) -> usize {
     let units: usize = text
         .chars()
@@ -257,91 +262,136 @@ fn collapse_ws_clip(s: &str, max_chars: usize) -> String {
 /// Konuşmanın başındaki ilk kullanıcı hedeflerini, varsa önceki sıkıştırma özetini, çalıştırılan araç/dosya
 /// işlemlerini, başarısız denemeleri, diske aktarılan dosya yollarını ve en son kalınan noktayı korur.
 pub fn build_compaction_summary(messages: &[Value], max_chars: usize) -> String {
-    let mut prior_summaries: Vec<String> = Vec::new();
-    let mut user_msgs: Vec<String> = Vec::new();
-    let mut tool_actions: Vec<String> = Vec::new();
-    let mut error_notes: Vec<String> = Vec::new();
-    let mut offloaded_refs: Vec<String> = Vec::new();
-    let mut assistant_notes: Vec<String> = Vec::new();
-
+    let mut digest = Digest::default();
     for m in messages {
-        let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("msg");
-        let raw_content = match m.get("content") {
-            Some(Value::String(s)) => s.trim().to_string(),
-            Some(Value::Array(arr)) => arr
-                .iter()
-                .filter_map(|p| p.get("text").and_then(|v| v.as_str()).map(str::trim))
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" "),
-            _ => String::new(),
-        };
-        let tc_brief = format_tool_calls_brief(m);
-
-        if !raw_content.is_empty() && is_compaction_summary_text(&raw_content) {
-            prior_summaries.push(raw_content);
-            continue;
-        }
-
-        for line in raw_content.lines() {
-            if line.contains("[TAM ÇIKTI DOSYAYA KAYDEDİLDİ:") {
-                let clipped = collapse_ws_clip(line, 160);
-                if !offloaded_refs.contains(&clipped) {
-                    offloaded_refs.push(clipped);
-                }
-            }
-        }
-
-        match role {
-            "user" => {
-                let own_text = strip_wrapped_context(&raw_content).trim();
-                if !own_text.is_empty() {
-                    user_msgs.push(own_text.to_string());
-                }
-            }
-            "assistant" => {
-                if !tc_brief.is_empty() {
-                    tool_actions.push(tc_brief);
-                }
-                if !raw_content.is_empty() {
-                    assistant_notes.push(raw_content);
-                }
-            }
-            "tool" => {
-                let tname = m
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("tool");
-                if !raw_content.is_empty() && !raw_content.starts_with("[Temizlendi:") {
-                    let lower = raw_content.to_ascii_lowercase();
-                    if lower.contains("error")
-                        || lower.contains("failed")
-                        || lower.contains("panicked")
-                        || lower.contains("ebusy")
-                        || lower.contains("exception")
-                        || lower.contains("hata:")
-                    {
-                        error_notes.push(format!("{tname}: {}", collapse_ws_clip(&raw_content, 130)));
-                    }
-                    tool_actions.push(format!("{tname} => {}", collapse_ws_clip(&raw_content, 110)));
-                }
-            }
-            _ => {}
-        }
+        digest.add(m);
     }
+    let Digest { prior_summaries, user_msgs, tool_actions, error_notes, offloaded_refs, assistant_notes } = digest;
 
     let mut sections: Vec<String> = vec!["[OTOMATIK OZET]".to_string()];
+    sections.extend(prior_section(&prior_summaries, max_chars));
+    sections.extend(goals_section(&user_msgs, max_chars));
+    sections.extend(actions_section(tool_actions, max_chars));
+    sections.extend(errors_section(error_notes));
+    sections.extend(offloaded_section(offloaded_refs));
+    sections.extend(notes_section(&assistant_notes, max_chars));
 
-    if let Some(last_prior) = prior_summaries.last() {
-        let prior_budget = (max_chars / 3).clamp(180, 1800);
-        sections.push(format!(
-            "### Önceki Özet\n{}",
-            trim_head_tail(last_prior, prior_budget)
-        ));
+    let joined = sections.join("\n\n");
+    let mut chars = joined.chars();
+    let out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{} …", out.trim_end())
+    } else {
+        out
+    }
+}
+
+/// Özetlenecek konuşmadan toplananlar.
+#[derive(Default)]
+struct Digest {
+    prior_summaries: Vec<String>,
+    user_msgs: Vec<String>,
+    tool_actions: Vec<String>,
+    error_notes: Vec<String>,
+    offloaded_refs: Vec<String>,
+    assistant_notes: Vec<String>,
+}
+
+impl Digest {
+    fn add(&mut self, m: &Value) {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("msg");
+            let raw_content = content_text(m);
+            let tc_brief = format_tool_calls_brief(m);
+
+            if !raw_content.is_empty() && is_compaction_summary_text(&raw_content) {
+                self.prior_summaries.push(raw_content);
+                return;
+            }
+
+            self.note_offloaded(&raw_content);
+
+            match role {
+                "user" => {
+                    let own_text = strip_wrapped_context(&raw_content).trim();
+                    if !own_text.is_empty() {
+                        self.user_msgs.push(own_text.to_string());
+                    }
+                }
+                "assistant" => {
+                    if !tc_brief.is_empty() {
+                        self.tool_actions.push(tc_brief);
+                    }
+                    if !raw_content.is_empty() {
+                        self.assistant_notes.push(raw_content);
+                    }
+                }
+                "tool" => self.tool_result(m, raw_content),
+                _ => {}
+            }
     }
 
-    if !user_msgs.is_empty() {
+    /// Diske aktarılmış tam çıktıların yolları, her biri bir kez.
+    fn note_offloaded(&mut self, content: &str) {
+        for line in content.lines() {
+            if line.contains("[TAM ÇIKTI DOSYAYA KAYDEDİLDİ:") {
+                let clipped = collapse_ws_clip(line, 160);
+                if !self.offloaded_refs.contains(&clipped) {
+                    self.offloaded_refs.push(clipped);
+                }
+            }
+        }
+    }
+
+    fn tool_result(&mut self, m: &Value, raw_content: String) {
+            let tname = m
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("tool");
+            if !raw_content.is_empty() && !raw_content.starts_with("[Temizlendi:") {
+                let lower = raw_content.to_ascii_lowercase();
+                if lower.contains("error")
+                    || lower.contains("failed")
+                    || lower.contains("panicked")
+                    || lower.contains("ebusy")
+                    || lower.contains("exception")
+                    || lower.contains("hata:")
+                {
+                    self.error_notes.push(format!("{tname}: {}", collapse_ws_clip(&raw_content, 130)));
+                }
+                self.tool_actions.push(format!("{tname} => {}", collapse_ws_clip(&raw_content, 110)));
+            }
+    }
+}
+
+fn content_text(m: &Value) -> String {
+    match m.get("content") {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|v| v.as_str()).map(str::trim))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+/// Bir önceki sıkıştırmanın özeti.
+fn prior_section(prior_summaries: &[String], max_chars: usize) -> Option<String> {
+    let last_prior = prior_summaries.last()?;
+        let prior_budget = (max_chars / 3).clamp(180, 1800);
+        Some(format!(
+            "### Önceki Özet\n{}",
+            trim_head_tail(last_prior, prior_budget)
+        ))
+}
+
+/// İlk iki istek ve son istek.
+fn goals_section(user_msgs: &[String], max_chars: usize) -> Option<String> {
+    if user_msgs.is_empty() {
+        return None;
+    }
         let mut goal_lines: Vec<String> = Vec::new();
         let per_user = (max_chars / 6).clamp(90, 360);
         for (idx, u) in user_msgs.iter().take(2).enumerate() {
@@ -352,10 +402,14 @@ pub fn build_compaction_summary(messages: &[Value], max_chars: usize) -> String 
         {
             goal_lines.push(format!("- Son istek: {}", collapse_ws_clip(last_u, per_user)));
         }
-        sections.push(format!("### Ana Hedef ve Kullanıcı İstekleri\n{}", goal_lines.join("\n")));
-    }
+        Some(format!("### Ana Hedef ve Kullanıcı İstekleri\n{}", goal_lines.join("\n")))
+}
 
-    if !tool_actions.is_empty() {
+/// Yapılan işlemler: tekrarsız; çoksa baştan ve sondan.
+fn actions_section(tool_actions: Vec<String>, max_chars: usize) -> Option<String> {
+    if tool_actions.is_empty() {
+        return None;
+    }
         let mut seen = std::collections::HashSet::new();
         let mut deduped: Vec<String> = Vec::new();
         for a in tool_actions {
@@ -376,10 +430,14 @@ pub fn build_compaction_summary(messages: &[Value], max_chars: usize) -> String 
             v
         };
         let lines: Vec<String> = selected.into_iter().map(|s| format!("- {s}")).collect();
-        sections.push(format!("### Yapılan İşlemler ve Araçlar\n{}", lines.join("\n")));
-    }
+        Some(format!("### Yapılan İşlemler ve Araçlar\n{}", lines.join("\n")))
+}
 
-    if !error_notes.is_empty() {
+/// Son beş farklı hata.
+fn errors_section(error_notes: Vec<String>) -> Option<String> {
+    if error_notes.is_empty() {
+        return None;
+    }
         let mut seen_e = std::collections::HashSet::new();
         let mut err_lines: Vec<String> = Vec::new();
         for e in error_notes.into_iter().rev() {
@@ -391,19 +449,27 @@ pub fn build_compaction_summary(messages: &[Value], max_chars: usize) -> String 
             }
         }
         err_lines.reverse();
-        sections.push(format!("### Hatalar ve Başarısız Denemeler\n{}", err_lines.join("\n")));
-    }
+        Some(format!("### Hatalar ve Başarısız Denemeler\n{}", err_lines.join("\n")))
+}
 
-    if !offloaded_refs.is_empty() {
+/// Diske kaydedilen ilk beş tam çıktı.
+fn offloaded_section(offloaded_refs: Vec<String>) -> Option<String> {
+    if offloaded_refs.is_empty() {
+        return None;
+    }
         let ref_lines: Vec<String> = offloaded_refs
             .into_iter()
             .take(5)
             .map(|r| format!("- {r}"))
             .collect();
-        sections.push(format!("### Diske Kaydedilen Tam Çıktılar\n{}", ref_lines.join("\n")));
-    }
+        Some(format!("### Diske Kaydedilen Tam Çıktılar\n{}", ref_lines.join("\n")))
+}
 
-    if !assistant_notes.is_empty() {
+/// Modelin son üç notu.
+fn notes_section(assistant_notes: &[String], max_chars: usize) -> Option<String> {
+    if assistant_notes.is_empty() {
+        return None;
+    }
         let per_note = (max_chars / 5).clamp(90, 420);
         let tail_notes: Vec<String> = assistant_notes
             .iter()
@@ -412,17 +478,7 @@ pub fn build_compaction_summary(messages: &[Value], max_chars: usize) -> String 
             .rev()
             .map(|n| format!("- {}", collapse_ws_clip(n, per_note)))
             .collect();
-        sections.push(format!("### Son Durum ve Kaldığı Yer\n{}", tail_notes.join("\n")));
-    }
-
-    let joined = sections.join("\n\n");
-    let mut chars = joined.chars();
-    let out: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{} …", out.trim_end())
-    } else {
-        out
-    }
+        Some(format!("### Son Durum ve Kaldığı Yer\n{}", tail_notes.join("\n")))
 }
 
 /// Baş + SON korumalı kırpma (`bulut_ozet.py` -> `kirp`).
@@ -468,7 +524,7 @@ fn load_strata_api_key() -> Option<String> {
 pub fn get_strata_api_key() -> Option<String> {
     let lock = STRATA_KEY_CACHE.get_or_init(|| Mutex::new(None));
     {
-        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = lock.locked();
         if let Some((ts, ref cached)) = *g
             && ts.elapsed() < Duration::from_secs(5)
         {
@@ -476,7 +532,7 @@ pub fn get_strata_api_key() -> Option<String> {
         }
     }
     let fresh = load_strata_api_key();
-    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = lock.locked();
     *g = Some((std::time::Instant::now(), fresh.clone()));
     fresh
 }
@@ -643,4 +699,3 @@ mod tests {
         assert!(non_empty_env("MINUS_NONEXISTENT_ENV_VAR_XYZ").is_none());
     }
 }
-

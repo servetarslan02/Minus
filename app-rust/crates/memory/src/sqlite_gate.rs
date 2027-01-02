@@ -2,13 +2,14 @@
 //! Eşzamanlı iş parçacıklarının aynı DB dosyasına yazarken `SQLITE_BUSY`
 //! almasını önlemek için yol bazlı kilitleme + WAL + `busy_timeout` uygular.
 
+use minus_core::Locked as _;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
 const MAX_GATE_CACHE_ENTRIES: usize = 128;
@@ -32,10 +33,7 @@ fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
 }
 
 fn busy_jitter_sleep(attempt: u32) {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(7);
+    let nanos = u64::from(minus_core::since_epoch(SystemTime::now()).subsec_nanos());
     let jitter = nanos % 17;
     let backoff_ms = 8 + (attempt as u64) * 14 + jitter;
     std::thread::sleep(Duration::from_millis(backoff_ms));
@@ -73,7 +71,7 @@ fn canonical_key(path: &Path) -> PathBuf {
 
 fn lock_for(path: &Path) -> Arc<Mutex<()>> {
     let key = canonical_key(path);
-    let mut map = db_locks().lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = db_locks().locked();
     if map.len() >= MAX_GATE_CACHE_ENTRIES && !map.contains_key(&key) {
         map.retain(|_, v| Arc::strong_count(v) > 1);
         if map.len() >= MAX_GATE_CACHE_ENTRIES {
@@ -99,7 +97,7 @@ pub fn open_sqlite_wal(path: &Path) -> Result<Connection, rusqlite::Error> {
     let cur_created = fs::metadata(path).ok().and_then(|m| m.created().ok());
 
     let cached_sig_matches = {
-        let map = wal_ready_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let map = wal_ready_cache().locked();
         map.get(&key).is_some_and(|sig| *sig == cur_created)
     };
     let is_wal = if cached_sig_matches {
@@ -132,7 +130,7 @@ pub fn open_sqlite_wal(path: &Path) -> Result<Connection, rusqlite::Error> {
             return Err(e);
         }
         let updated_created = fs::metadata(path).ok().and_then(|m| m.created().ok());
-        let mut map = wal_ready_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = wal_ready_cache().locked();
         if map.len() >= MAX_GATE_CACHE_ENTRIES && !map.contains_key(&key) {
             map.retain(|p, _| p.exists());
             if map.len() >= MAX_GATE_CACHE_ENTRIES {
@@ -172,7 +170,7 @@ pub fn open_sqlite_ro(path: &Path) -> Result<Connection, rusqlite::Error> {
 /// Dosyanın yazma kilidini, bağlantı açmadan, iş bitene dek tutar.
 pub(crate) fn with_write_lock<T>(path: &Path, work: impl FnOnce() -> T) -> T {
     let gate = lock_for(path);
-    let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = gate.locked();
     work()
 }
 
@@ -183,61 +181,9 @@ where
     F: FnOnce(&mut Connection) -> Result<T, rusqlite::Error>,
 {
     let gate = lock_for(path);
-    let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = gate.locked();
     let mut conn = open_sqlite_wal(path).map_err(|e| e.to_string())?;
     f(&mut conn).map_err(|e| e.to_string())
-}
-
-struct ImmediateRollbackGuard<'a> {
-    conn: &'a Connection,
-    committed: bool,
-}
-
-impl Drop for ImmediateRollbackGuard<'_> {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = self.conn.execute_batch("ROLLBACK");
-        }
-    }
-}
-
-/// `BEGIN IMMEDIATE` + `SQLITE_BUSY` için sınırlı jitter'lı yeniden deneme ile atomik yazma işlemi yürütür.
-pub fn with_db_write_immediate<T, F>(path: &Path, f: F) -> Result<T, String>
-where
-    F: FnOnce(&Connection) -> Result<T, rusqlite::Error>,
-{
-    let gate = lock_for(path);
-    let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
-    let conn = open_sqlite_wal(path).map_err(|e| e.to_string())?;
-    let mut last_err = None;
-    let mut started = false;
-    for attempt in 0..BUSY_RETRY_ATTEMPTS {
-        match conn.execute_batch("BEGIN IMMEDIATE") {
-            Ok(()) => {
-                started = true;
-                last_err = None;
-                break;
-            }
-            Err(e) if is_sqlite_busy(&e) && attempt + 1 < BUSY_RETRY_ATTEMPTS => {
-                last_err = Some(e);
-                busy_jitter_sleep(attempt);
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    if !started {
-        return Err(last_err
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "SQLITE_BUSY".into()));
-    }
-    let mut rollback_guard = ImmediateRollbackGuard {
-        conn: &conn,
-        committed: false,
-    };
-    let res = f(&conn).map_err(|e| e.to_string())?;
-    conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
-    rollback_guard.committed = true;
-    Ok(res)
 }
 
 #[cfg(test)]
@@ -364,55 +310,4 @@ mod tests {
         let _ = fs::remove_file(format!("{}-shm", tmp.display()));
     }
 
-    #[test]
-    fn with_db_write_immediate_handles_contention_and_caches_stay_bounded() {
-        let dir = std::env::temp_dir().join(format!(
-            "minus_gate_bound_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        let db = dir.join("busy.db");
-        with_db_write_immediate(&db, |tx| {
-            tx.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT);")
-        })
-        .unwrap();
-
-        // Ayrı ham bağlantı kısa süreli IMMEDIATE kilit tutarken with_db_write_immediate bekleyip başarmalı
-        let db_clone = db.clone();
-        let holder = thread::spawn(move || {
-            let conn = Connection::open(&db_clone).unwrap();
-            conn.busy_timeout(Duration::from_millis(5000)).unwrap();
-            conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO items (v) VALUES ('raw');")
-                .unwrap();
-            thread::sleep(Duration::from_millis(60));
-            conn.execute_batch("COMMIT;").unwrap();
-        });
-        thread::sleep(Duration::from_millis(15));
-        with_db_write_immediate(&db, |tx| {
-            tx.execute("INSERT INTO items (v) VALUES ('gate')", [])
-        })
-        .unwrap();
-        holder.join().unwrap();
-
-        let cnt: i64 = with_db_write(&db, |conn| {
-            conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
-        })
-        .unwrap();
-        assert_eq!(cnt, 2);
-
-        // 150 farklı DB yolu açıldığında cache boyutları MAX_GATE_CACHE_ENTRIES sınırını aşmamalı
-        for i in 0..150 {
-            let p = dir.join(format!("b_{i}.db"));
-            let _ = open_sqlite_wal(&p).unwrap();
-            let _ = fs::remove_file(&p);
-            let _ = fs::remove_file(format!("{}-wal", p.display()));
-            let _ = fs::remove_file(format!("{}-shm", p.display()));
-        }
-        assert!(db_locks().lock().unwrap().len() <= MAX_GATE_CACHE_ENTRIES);
-        assert!(wal_ready_cache().lock().unwrap().len() <= MAX_GATE_CACHE_ENTRIES);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
 }

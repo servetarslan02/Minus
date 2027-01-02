@@ -3,9 +3,9 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
-import { niceTicks } from "../../utils/chart.js";
-import { checkFbx, checkGltf } from "../../utils/modelCheck.js";
-import { checkZip } from "../../utils/unzip.js";
+import { niceTicks } from "../../utils/chat/chart.js";
+import { checkFbx, checkGltf } from "../../utils/engine/modelCheck.js";
+import { checkZip } from "../../utils/files/unzip.js";
 
 const MAX_3MF = 150 * 1024 * 1024; // içindeki model XML'i
 

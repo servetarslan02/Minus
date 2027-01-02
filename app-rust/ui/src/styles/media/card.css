@@ -1,0 +1,224 @@
+/* Sohbette gösterilen içerikler: resim, ses, video, 3B, PDF, tablo, belge, grafik, diyagram, formül ve kod. */
+:root,
+[data-theme="dark"] {
+  /* Sıra renk körlüğünde komşu renkler ayrışacak biçimde seçildi; karıştırma. */
+  --viz-1: #338ced;
+  --viz-2: #e76624;
+  --viz-3: #00a888;
+  --viz-4: #d28e05;
+  --viz-5: #e24d8b;
+  --viz-6: #0aac23;
+  --viz-7: #9887ef;
+  --viz-8: #eb6263;
+  --check: rgba(255, 255, 255, 0.045);
+}
+[data-theme="light"] {
+  --viz-1: #257de0;
+  --viz-2: #f47230;
+  --viz-3: #00b894;
+  --viz-4: #f2a600;
+  --viz-5: #ee7fac;
+  --viz-6: #008a17;
+  --viz-7: #6a4ce2;
+  --viz-8: #ec4647;
+  --check: rgba(24, 24, 27, 0.05);
+}
+
+/* Ortak kart */
+.media-block,
+.media-figure,
+.media-gallery,
+.media-missing {
+  margin: 0.85rem 0;
+}
+.media-block[data-full] {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  margin: 0;
+}
+.media-card {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--bg-code);
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-primary);
+}
+.media-card[data-full] {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  border: 0;
+  border-radius: 0;
+}
+.media-head {
+  display: flex;
+  flex-shrink: 0;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 5px 0 12px;
+}
+.media-head:not(:last-child) {
+  border-bottom: 1px solid var(--border-subtle);
+}
+/* Kapanan gösterim: kapalı hâli komut satırıdır (activity-row). */
+.media-fold-box[data-closed] {
+  margin: 0.25rem 0;
+}
+.media-title {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+}
+button.media-title {
+  height: 28px;
+  margin-left: -6px;
+  padding-left: 6px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+button.media-title:hover {
+  background: var(--bg-hover);
+}
+button.media-title:focus-visible {
+  outline-offset: -2px;
+}
+.media-warn {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  color: var(--danger-text);
+}
+.media-card[data-bare] {
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+.media-card[data-bare] > .media-head {
+  height: 32px;
+  padding: 0 0 2px 2px;
+  border-bottom: 0;
+}
+.media-expanded[data-bare],
+.media-expanded .media-gallery {
+  margin: 0;
+}
+.media-icon {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+.media-name {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 13px;
+  font-weight: 500;
+}
+.media-meta {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 10px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+.media-actions {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 1px;
+  margin-left: auto;
+}
+.media-state {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px 24px;
+  text-align: center;
+  color: var(--text-secondary);
+}
+.media-state[data-busy] {
+  color: var(--text-muted);
+}
+.media-state-detail {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.media-note {
+  flex-shrink: 0;
+  padding: 6px 12px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.media-problem {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--warning-soft);
+  color: var(--warning-text);
+  overflow-wrap: anywhere;
+}
+.media-source {
+  max-height: 220px;
+  overflow: auto;
+  padding: 10px 44px 10px 12px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 19px;
+  color: var(--text-secondary);
+}
+.media-source-copy {
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+}
+.media-expanded {
+  position: fixed;
+  z-index: 90;
+  inset: 12px;
+  display: flex;
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 0;
+  overscroll-behavior: contain;
+  flex-direction: column;
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-popover);
+}
+.media-expanded::backdrop {
+  background: rgba(0, 0, 0, 0.55);
+}
+.media-expanded .media-compare {
+  margin: auto;
+}
+@container (max-width: 460px) {
+  .media-wide {
+    display: none;
+  }
+}
+.media-block,
+.viewer-page {
+  container-type: inline-size;
+}

@@ -1,5 +1,6 @@
 //! Belge deposu: kaydetme, silme, sayım ve vektörü eksik parçaların tamamlanması.
 
+use minus_core::Locked as _;
 use crate::{
     embeddings::{embed_from, embed_sources, mask_private_keys, EmbedRole, EmbedSource},
     extractors::is_document,
@@ -322,7 +323,7 @@ impl RagStore {
         static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
         {
-            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let mut last = LAST.locked();
             if last.is_some_and(|at| at.elapsed() < EVERY) {
                 return;
             }

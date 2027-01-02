@@ -7,7 +7,7 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 const WEEKS_KEPT: usize = 4;
@@ -88,7 +88,7 @@ pub fn outdated<T>(mut backups: Vec<(i64, T)>) -> Vec<T> {
 
 pub(crate) fn modified_ms(path: &Path) -> i64 {
     let modified = fs::metadata(path).and_then(|m| m.modified()).ok();
-    modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
+    modified.map_or(0, |t| minus_core::since_epoch(t).as_millis() as i64)
 }
 
 /// `minus-memory-yedek-<zaman>.db` dosyaları ve eski sürümün `minus-memory-YYYYMMDD` klasörleri.

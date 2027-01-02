@@ -1,5 +1,6 @@
 //! `cloudflared` ile geçici dış adres. Süreci `ProcessSupervisor` yönetir; Minus kapanınca o da kapanır.
 
+use minus_core::Locked as _;
 use minus_core::ProcessSupervisor;
 use serde_json::{json, Value};
 use std::{
@@ -35,7 +36,7 @@ struct Watch {
 
 impl Watch {
     fn progress(&self) -> MutexGuard<'_, Progress> {
-        self.progress.lock().unwrap_or_else(|e| e.into_inner())
+        self.progress.locked()
     }
 
     fn follow(&self, output: impl Read) {
@@ -67,16 +68,16 @@ impl Watch {
 static RUNNING: Mutex<Option<(u16, Arc<Watch>)>> = Mutex::new(None);
 
 fn running() -> MutexGuard<'static, Option<(u16, Arc<Watch>)>> {
-    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+    RUNNING.locked()
 }
 
 /// Tüneli açar ve adresini bekler. Zaten açıksa aynı adresi verir; yeniden başlatmak adresi değiştirirdi.
 pub fn start_cloudflare_tunnel(cloudflared_exe: &Path, supervisor: &Arc<ProcessSupervisor>, local_port: u16) -> Value {
     if !cloudflared_exe.is_file() {
-        return json!({ "ok": false, "error": format!("cloudflared.exe bulunamadı: {}", cloudflared_exe.display()) });
+        return minus_core::fail(format!("cloudflared.exe bulunamadı: {}", cloudflared_exe.display()));
     }
     let mut command = Command::new(cloudflared_exe);
-    command.args(["tunnel", "--no-autoupdate", "--url", &format!("http://127.0.0.1:{local_port}")]);
+    command.args(["tunnel", "--no-autoupdate", "--url", &minus_core::local_url(local_port)]);
     start(command, supervisor, local_port, URL_WAIT)
 }
 
@@ -88,10 +89,10 @@ fn start(mut command: Command, supervisor: &Arc<ProcessSupervisor>, port: u16, w
             None => {
                 command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
                 #[cfg(windows)]
-                std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+                std::os::windows::process::CommandExt::creation_flags(&mut command, minus_core::CREATE_NO_WINDOW);
                 let mut child = match command.spawn() {
                     Ok(child) => child,
-                    Err(e) => return json!({ "ok": false, "error": format!("cloudflared başlatılamadı: {e}") }),
+                    Err(e) => return minus_core::fail(format!("cloudflared başlatılamadı: {e}")),
                 };
                 let watch = Arc::new(Watch::default());
                 if let Some(output) = child.stderr.take() {
@@ -109,7 +110,7 @@ fn start(mut command: Command, supervisor: &Arc<ProcessSupervisor>, port: u16, w
     if progress.ended {
         let why = progress.last_lines.iter().cloned().collect::<Vec<_>>().join(" | ");
         let error = if why.is_empty() { "cloudflared adres vermeden kapandı.".to_string() } else { format!("cloudflared adres vermeden kapandı: {why}") };
-        return json!({ "ok": false, "error": error });
+        return minus_core::fail(error);
     }
     let message = match &progress.url {
         Some(url) => format!("Cloudflare tüneli hazır: {url}"),

@@ -1,10 +1,11 @@
 //! Alt süreçlerin ömrü: Windows Job Object bağları ve süreç ağacını kapatma.
 
+use crate::Locked;
 use std::{
     collections::HashMap,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     process::Child,
-    sync::{Mutex, PoisonError},
+    sync::{Mutex},
     time::{Duration, Instant},
 };
 use windows::{
@@ -78,7 +79,7 @@ static APP_JOB: Mutex<Option<Job>> = Mutex::new(None);
 static SHELL_JOB: Mutex<Option<Job>> = Mutex::new(None);
 
 fn assign_to(slot: &Mutex<Option<Job>>, flags: JOB_OBJECT_LIMIT, child: &Child) -> bool {
-    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut slot = slot.locked();
     let result = (|| {
         if slot.is_none() {
             *slot = Some(Job::with_limits(flags)?);

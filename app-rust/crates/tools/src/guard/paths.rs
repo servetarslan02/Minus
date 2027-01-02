@@ -45,7 +45,7 @@ pub fn environment(name: &str) -> Option<String> {
 }
 
 pub fn home() -> String {
-    std::env::var("USERPROFILE").ok().filter(|v| v.len() > 3).unwrap_or_else(|| r"C:\Users\Kullanici".into())
+    minus_core::home_var().ok().filter(|v| v.len() > 3).unwrap_or_else(|| r"C:\Users\Kullanici".into())
 }
 
 /// Silinmesi her derinlikte zararlı klasörler.

@@ -1,6 +1,7 @@
 //! Metin hazırlığı: aramada kullanılan sözcükler ve belgenin parçalara bölünmesi.
 
 use std::collections::HashSet;
+pub use minus_core::text::fold;
 
 /// Parçanın hedef ve en küçük uzunluğu (karakter). Hedef, 512 belirteçlik gömme modellerine de sığar.
 const TARGET: usize = 1200;
@@ -9,25 +10,6 @@ const SMALL: usize = 300;
 const OVERLAP: usize = 160;
 /// Türkçede ekler sonda olduğundan sözcüğün ilk beş harfi gövde yerine geçer.
 const STEM: usize = 5;
-
-/// Küçük harf, aksansız: `Iğdır`, `IĞDIR` ve `igdir` aynı yazılır.
-pub fn fold(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars().flat_map(char::to_lowercase) {
-        match c {
-            '\u{300}'..='\u{36f}' => {}
-            'ı' | 'î' => out.push('i'),
-            'ş' => out.push('s'),
-            'ğ' => out.push('g'),
-            'ç' => out.push('c'),
-            'ö' => out.push('o'),
-            'ü' | 'û' => out.push('u'),
-            'â' => out.push('a'),
-            c => out.push(c),
-        }
-    }
-    out
-}
 
 const MONTHS: [&str; 12] = ["ocak", "subat", "mart", "nisan", "mayis", "haziran", "temmuz", "agustos", "eylul", "ekim", "kasim", "aralik"];
 

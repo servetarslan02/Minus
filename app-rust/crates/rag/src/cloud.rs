@@ -1,6 +1,7 @@
 //! Ücretsiz bulut yapay zekâ çağrıları: Google Gemini ve Cloudflare Workers AI.
 //! Bağlantılar açık tutulur; kotası dolan ya da kapanan anahtar–model çifti bir süre atlanır, sıradaki denenir.
 
+use minus_core::Locked as _;
 use crate::{discover_cloudflare_accounts, discover_gemini_keys, load_embed_config, CloudflareAccount};
 use base64::Engine;
 use reqwest::Client;
@@ -39,6 +40,8 @@ impl CloudError {
             // Gemini "PerDay", Cloudflare "daily free allocation" der.
             429 if self.message.contains("PerDay") || self.message.contains("daily") => Some(Duration::from_secs(3600)),
             429 => Some(Duration::from_secs(60)),
+            // Google geçersiz anahtarı 400 ile bildirir.
+            400 if self.message.contains("API_KEY_INVALID") || self.message.contains("API key not valid") => Some(Duration::from_secs(3600)),
             401 | 403 | 404 | 410 => Some(Duration::from_secs(3600)),
             // Ulaşılamayan sunucu her soruda yeniden beklenmez.
             0 => Some(Duration::from_secs(30)),
@@ -50,7 +53,10 @@ impl CloudError {
 
 impl std::fmt::Display for CloudError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let message: String = self.message.chars().take(200).collect();
+        // Sunucunun JSON gövdesinden yalnız açıklama gösterilir.
+        let body = serde_json::from_str::<Value>(&self.message).ok();
+        let said = body.as_ref().and_then(|v| v.pointer("/error/message").or_else(|| v.pointer("/errors/0/message"))).and_then(Value::as_str);
+        let message: String = said.unwrap_or(&self.message).chars().take(200).collect();
         match self.status {
             0 => write!(f, "{message}"),
             status => write!(f, "HTTP {status}: {message}"),
@@ -82,11 +88,11 @@ fn slot(key: &impl Hash, model: &str) -> (u64, String) {
 }
 
 fn is_resting(key: &impl Hash, model: &str) -> bool {
-    RESTING.lock().unwrap_or_else(|e| e.into_inner()).get(&slot(key, model)).is_some_and(|until| *until > Instant::now())
+    RESTING.locked().get(&slot(key, model)).is_some_and(|until| *until > Instant::now())
 }
 
 fn note_result(key: &impl Hash, model: &str, error: Option<&CloudError>) {
-    let mut resting = RESTING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut resting = RESTING.locked();
     match error.and_then(CloudError::rest) {
         Some(rest) => {
             resting.insert(slot(key, model), Instant::now() + rest);
@@ -357,6 +363,16 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 5, "kotası dolan anahtar yalnızca bir kez denenir");
         assert!(is_resting(&"anahtar-a", "deneme-modeli") && !is_resting(&"anahtar-a", "baska-model"));
+    }
+
+    #[test]
+    fn a_rejected_key_rests_and_only_the_explanation_is_shown() {
+        let body = r#"{"error":{"code":400,"message":"API key not valid.","status":"INVALID_ARGUMENT"}}"#;
+        let error = CloudError::new(400, body);
+        assert_eq!(error.rest(), Some(Duration::from_secs(3600)));
+        assert_eq!(error.to_string(), "HTTP 400: API key not valid.");
+        assert_eq!(CloudError::new(429, r#"{"errors":[{"message":"daily limit"}]}"#).to_string(), "HTTP 429: daily limit");
+        assert!(CloudError::new(400, "ses biçimi bozuk").rest().is_none());
     }
 
     #[test]

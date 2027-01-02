@@ -56,8 +56,7 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        if (meta.file_attributes() & minus_core::limits::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return true;
         }
     }
@@ -202,7 +201,7 @@ mod tests {
     fn find_hf_hub_dir_never_returns_hardcoded_serve_user_path() {
         let p = find_hf_hub_dir();
         let s = p.to_string_lossy().to_ascii_lowercase();
-        if let Ok(up) = env::var("USERPROFILE")
+        if let Ok(up) = minus_core::home_var()
             && !up.to_ascii_lowercase().contains(r"\users\serve") {
                 assert!(!s.contains(r"c:\users\serve\.cache\huggingface\hub"));
             }

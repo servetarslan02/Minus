@@ -1,5 +1,6 @@
 //! Karma arama: sözcük (FTS5/BM25) ve anlam (vektör) sıraları birleştirilir (Reciprocal Rank Fusion).
 
+use minus_core::Locked as _;
 use crate::{
     embeddings::{embed_from, embed_sources, EmbedRole},
     load_embed_config,
@@ -12,7 +13,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, PoisonError},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 /// Her sıradan birleştirmeye giren aday sayısı.
@@ -124,7 +125,7 @@ fn matrix(conn: &Connection, db: &Path, model: &str) -> rusqlite::Result<Arc<Mat
     let revision: i64 = conn.query_row("SELECT n FROM revision", [], |r| r.get(0))?;
     let key = (db.to_path_buf(), model.to_string());
     // Kilit yükleme boyunca tutulur; aynı anda gelen iki arama aynı vektörleri iki kez okumaz.
-    let mut loaded = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut loaded = LOADED.locked();
     let old = loaded.get(&key).cloned();
     if let Some(current) = old.as_ref().filter(|m| m.revision == revision) {
         return Ok(current.clone());

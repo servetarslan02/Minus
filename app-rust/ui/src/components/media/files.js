@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { api, getAuthHeaders } from "../../api.js";
-import { saveAs } from "../../utils/clipboard.js";
-import { localMediaUrl } from "../../utils/media.js";
+import { saveAs } from "../../utils/files/clipboard.js";
+import { localMediaUrl } from "../../utils/files/media.js";
 
 /** İçeriğin ait olduğu sohbet. Kısa yazılan dosya adı önce o sohbetin klasöründe aranır. */
 export const ChatSession = createContext("");

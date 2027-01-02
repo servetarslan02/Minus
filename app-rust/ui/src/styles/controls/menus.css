@@ -1,0 +1,72 @@
+/* Kademeli efor & xhigh uyumlu prizma ışıltı efektleri */
+@keyframes ultrathinkShift {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+@keyframes effortPulseGlow {
+  0%, 100% {
+    box-shadow: 0 0 0 1px rgba(155, 138, 251, 0.34), 0 0 14px -2px rgba(232, 121, 169, 0.28);
+  }
+  50% {
+    box-shadow: 0 0 0 1px rgba(86, 180, 233, 0.40), 0 0 20px -1px rgba(155, 138, 251, 0.42);
+  }
+}
+.ultrathink-text {
+  background: linear-gradient(90deg, #9b8afb, #e879a9, #f0b44c, #56b4e9, #9b8afb);
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: ultrathinkShift 3.2s linear infinite;
+}
+[data-theme="light"] .ultrathink-text {
+  background: linear-gradient(90deg, #5b46e8, #c43678, #c77710, #177bb5, #5b46e8);
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.ultrathink-bar {
+  background: linear-gradient(90deg, #9b8afb, #e879a9, #f0b44c, #56b4e9, #9b8afb);
+  background-size: 240% 100%;
+  animation: ultrathinkShift 2.8s linear infinite;
+}
+.ultrathink-pill {
+  animation: effortPulseGlow 3.2s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ultrathink-text,
+  .ultrathink-bar,
+  .ultrathink-pill {
+    animation: none;
+  }
+}
+
+/* Saf obsidian açılır paneller — sıfır blur GPU yükü */
+.glass-panel {
+  background: #181a20;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.62);
+}
+[data-theme="light"] .glass-panel {
+  background: #ffffff;
+  border: 1px solid rgba(24, 24, 27, 0.12);
+  box-shadow: 0 14px 32px rgba(24, 24, 27, 0.14);
+}
+
+details > summary {
+  list-style: none;
+}
+details > summary::-webkit-details-marker {
+  display: none;
+}
+details[open] > summary .accordion-chevron {
+  transform: rotate(90deg);
+}

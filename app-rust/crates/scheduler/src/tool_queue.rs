@@ -1,5 +1,6 @@
 //! Sohbet turlarında çalışan araçların listesi ve tek aracın iptali.
 
+use minus_core::Locked as _;
 use minus_core::now_ms;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -35,7 +36,7 @@ impl ToolTaskQueue {
     }
 
     pub fn start_task(&self, id: &str, tool_name: &str) -> Result<(), String> {
-        let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.tasks.locked();
         if !map.contains_key(id) {
             while map.len() >= TOOL_TASK_MAX_ENTRIES {
                 let evict = map
@@ -69,7 +70,7 @@ impl ToolTaskQueue {
 
     pub fn append_output(&self, id: &str, chunk: &str) {
         const TRUNC_MARKER: &str = "\n...[truncated]";
-        let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.tasks.locked();
         if let Some(t) = map.get_mut(id) {
             if t.output.ends_with(TRUNC_MARKER) {
                 return;
@@ -97,7 +98,7 @@ impl ToolTaskQueue {
     }
 
     pub fn finish(&self, id: &str, ok: bool) {
-        let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.tasks.locked();
         if let Some(t) = map.get_mut(id) {
             t.status = if t.cancelled {
                 "cancelled".into()
@@ -111,7 +112,7 @@ impl ToolTaskQueue {
     }
 
     pub fn cancel(&self, id: &str) -> bool {
-        let mut map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.tasks.locked();
         if let Some(t) = map.get_mut(id)
             && t.status == "running"
         {
@@ -124,12 +125,12 @@ impl ToolTaskQueue {
     }
 
     pub fn is_cancelled(&self, id: &str) -> bool {
-        let map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.tasks.locked();
         map.get(id).map(|t| t.cancelled).unwrap_or(false)
     }
 
     pub fn list(&self) -> Value {
-        let map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.tasks.locked();
         let mut list: Vec<&ToolTaskState> = map.values().collect();
         list.sort_by(|a, b| {
             b.started_at_ms

@@ -4,12 +4,13 @@
 
 mod index;
 
+use minus_core::Locked as _;
 use minus_core::safe_resolve_under;
 use serde_json::{json, Value};
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard},
     time::{Duration, SystemTime},
 };
 
@@ -28,7 +29,7 @@ const MISSING: &str = "Not bulunamadı";
 /// Kaydetme, silme ve geçmiş aynı anda ilerlemez; iki kayıt birbirinin önceki hâlini atlamaz.
 fn write_lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    LOCK.locked()
 }
 
 fn is_valid_name(name: &str) -> bool {
@@ -63,7 +64,7 @@ fn note_files(notes_dir: &Path) -> impl Iterator<Item = (String, PathBuf, fs::Me
 }
 
 fn millis(time: SystemTime) -> u64 {
-    time.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    minus_core::since_epoch(time).as_millis() as u64
 }
 
 pub fn list_notes(notes_dir: &Path) -> Vec<Value> {

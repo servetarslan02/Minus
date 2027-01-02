@@ -47,6 +47,16 @@ pub(super) fn copy(set: &Path, mirror: &Path, manifest: &Manifest) -> Result<Pat
     Ok(done)
 }
 
+/// Kopyalanırken program kapanmışsa yerel yedek durur ama ikinci diske hiç gitmez; en yeni tam yedek eksikse tamamlanır.
+pub(super) fn catch_up(local: &Path, mirror: &Path) -> Result<(), String> {
+    let newest = sets_in(local).into_iter().find_map(|(_, path, manifest)| Some((path, manifest.filter(|m| m.complete)?)));
+    let Some((set, manifest)) = newest else { return Ok(()) };
+    if set.file_name().is_none_or(|name| mirror.join(name).exists()) {
+        return Ok(());
+    }
+    copy(&set, mirror, &manifest).map(|_| ())
+}
+
 fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
@@ -148,6 +158,14 @@ mod tests {
         fs::write(set.join(format!("{}.zst", manifest.files[0].path)), "bozuk").unwrap();
         assert!(copy(&set, &mirror, &manifest).is_err());
         assert_eq!(fs::read_dir(&mirror).unwrap().count(), 0, "bozuk kopya kalmamalı");
+
+        // Kopyalama yarıda kapanmış: yalnız hazırlık klasörü var; sonraki açılış yedeği tamamlar.
+        fs::remove_dir_all(&set).unwrap();
+        let whole = PathBuf::from(back_up_everything(&paths).unwrap()["backup_dir"].as_str().unwrap());
+        fs::create_dir_all(mirror.join(".hazirlanan-1")).unwrap();
+        catch_up(whole.parent().unwrap(), &mirror).unwrap();
+        assert!(read_manifest(&mirror.join(whole.file_name().unwrap())).unwrap().complete);
+        assert!(!mirror.join(".hazirlanan-1").exists());
         let _ = fs::remove_dir_all(&paths.root);
     }
 }

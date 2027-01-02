@@ -9,7 +9,6 @@ mod v4;
 mod window;
 
 use minus_core::{AppPaths, InstanceError, InstanceInfo, InstanceLock, ModelConfig};
-use minus_eval::run_core_eval_suite;
 use minus_mcp_server::run_mcp_stdio_loop_full;
 use minus_proxy::build_agent_launch_profile;
 use minus_rag::RagStore;
@@ -47,7 +46,6 @@ Minus kullanımı:
 
   Minus.exe                        Pencereyi ve sunucuyu açar
   Minus.exe serve                  Pencere açmadan yalnızca sunucuyu çalıştırır
-  Minus.exe bench | eval           Hızlı kalite denetimini çalıştırır
   Minus.exe mcp-stdio              Minus'u başka uygulamalara MCP sunucusu olarak açar
   Minus.exe start [ajan] [--lean]  Dış ajanı (claude, codex, aider...) yerel modele bağlı başlatır
   Minus.exe --help | -h            Bu yardımı gösterir";
@@ -65,11 +63,6 @@ fn main() -> ExitCode {
         "--help" | "-h" | "help" => {
             println!("{CLI_HELP}");
             ExitCode::SUCCESS
-        }
-        "bench" | "eval" => {
-            let report = run_core_eval_suite();
-            println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
-            if report.passed { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }
         "serve" => serve(),
         "start" => start_agent(&args),
@@ -107,8 +100,8 @@ fn open_app() -> ExitCode {
 fn show_running_copy(running: Option<InstanceInfo>) {
     match running {
         Some(copy) if copy.headless => desktop::show_info(&format!(
-            "Minus şu anda penceresiz çalışıyor.\nTarayıcıdan http://127.0.0.1:{}/ adresini açabilirsin.",
-            copy.port
+            "Minus şu anda penceresiz çalışıyor.\nTarayıcıdan {}/ adresini açabilirsin.",
+            minus_core::local_url(copy.port)
         )),
         Some(copy) => {
             desktop::focus_window_of(copy.pid);
@@ -191,7 +184,7 @@ fn running_context(port: u16) -> Option<u64> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
     runtime.block_on(async {
         let client = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().ok()?;
-        let models: serde_json::Value = client.get(format!("http://127.0.0.1:{port}/v1/models")).send().await.ok()?.json().await.ok()?;
+        let models: serde_json::Value = client.get(format!("{}/v1/models", minus_core::local_url(port))).send().await.ok()?.json().await.ok()?;
         models.pointer("/data/0/context_length")?.as_u64().filter(|c| *c > 0)
     })
 }

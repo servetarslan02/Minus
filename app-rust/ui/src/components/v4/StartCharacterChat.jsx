@@ -1,8 +1,8 @@
 import React, { useState } from "react";
 import { MessageCircle } from "lucide-react";
 import { apiOk } from "../../api.js";
-import { requestOpenSession } from "../../hooks/useOpenSessionEvent.js";
-import { Button } from "../ui.jsx";
+import { requestOpenSession } from "../../hooks/session/useOpenSessionEvent.js";
+import { Button } from "../common/ui.jsx";
 
 /** Karakter kartıyla yeni bir sohbet açar; hazır karakteri önce kaydeder. */
 export default function StartCharacterChat({ character, toast }) {

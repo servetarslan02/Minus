@@ -1,5 +1,6 @@
-import { promptAction } from "./utils/confirmDialog.js";
-import { takeKeyFromLink } from "./utils/remoteAccess.js";
+import { readStored, writeStored } from "./utils/app/storage.js";
+import { promptAction } from "./utils/app/confirmDialog.js";
+import { takeKeyFromLink } from "./utils/features/remoteAccess.js";
 
 try {
   if (typeof window !== "undefined") takeKeyFromLink(window.location, window.history, localStorage);
@@ -7,11 +8,7 @@ try {
 
 export function getAuthHeaders() {
   let key = "";
-  try {
-    if (typeof localStorage !== "undefined") {
-      key = localStorage.getItem("minus_api_key") || "";
-    }
-  } catch {}
+  key = readStored("minus_api_key");
   if (!key) {
     try {
       if (typeof sessionStorage !== "undefined") {
@@ -78,11 +75,7 @@ export async function api(url, opts = {}) {
       inputType: "password",
     });
     if (entered && entered.trim()) {
-      try {
-        if (typeof localStorage !== "undefined") {
-          localStorage.setItem("minus_api_key", entered.trim());
-        }
-      } catch {}
+      writeStored("minus_api_key", entered.trim());
       return api(url, { ...opts, _retriedAuth: true });
     }
   }

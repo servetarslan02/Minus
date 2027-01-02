@@ -3,6 +3,7 @@
 //! Yalnız modelin o turda değiştirdiği dosyaların projesi derlenir. Projeye ait olmayan Rust dosyasının
 //! sözdizimine `rustfmt` bakar. İnternete çıkılmaz.
 
+use minus_core::Locked as _;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -153,7 +154,7 @@ impl Pipe {
             let mut chunk = [0u8; 16 * 1024];
             if let Some(mut pipe) = pipe {
                 while let Ok(n @ 1..) = pipe.read(&mut chunk) {
-                    sink.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
+                    sink.locked().extend_from_slice(&chunk[..n]);
                 }
             }
             let _ = done.send(());
@@ -164,7 +165,7 @@ impl Pipe {
     /// Boru kapanana ya da `until` gelene kadar okunanlar.
     fn text(self, until: Instant) -> String {
         let _ = self.ended.recv_timeout(until.saturating_duration_since(Instant::now()));
-        String::from_utf8_lossy(&self.bytes.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
+        String::from_utf8_lossy(&self.bytes.locked()).into_owned()
     }
 }
 
@@ -173,7 +174,7 @@ pub(crate) fn run(mut cmd: Command, input: Option<Vec<u8>>, limit: Duration, can
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+        cmd.creation_flags(minus_core::CREATE_NO_WINDOW);
     }
     let Ok(mut child) = cmd.spawn() else {
         return Ran::Missing;

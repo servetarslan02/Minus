@@ -150,11 +150,11 @@ impl AppPaths {
     }
 
     pub fn llama_base(&self) -> String {
-        format!("http://127.0.0.1:{}", self.llama_port)
+        crate::local_url(self.llama_port)
     }
 
     pub fn strata_base(&self) -> String {
-        format!("http://127.0.0.1:{}", self.strata_port)
+        crate::local_url(self.strata_port)
     }
 }
 

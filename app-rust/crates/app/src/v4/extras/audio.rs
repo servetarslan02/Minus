@@ -63,10 +63,10 @@ pub async fn api_audio_tts(State(state): State<Arc<AppState>>, Json(body): Json<
     let started = Instant::now();
     let text = body.get("input").or_else(|| body.get("text")).and_then(Value::as_str).unwrap_or_default().trim().to_string();
     if text.is_empty() {
-        return Json(json!({ "ok": false, "error": "Okunacak metin boş." }));
+        return Json(minus_core::fail("Okunacak metin boş."));
     }
     if text.chars().count() > MAX_TTS_CHARS {
-        return Json(json!({ "ok": false, "error": format!("Bir kerede en fazla {MAX_TTS_CHARS} karakter okunur.") }));
+        return Json(minus_core::fail(format!("Bir kerede en fazla {MAX_TTS_CHARS} karakter okunur.")));
     }
     match minus_rag::speak(&state.paths.data_dir, &text, VOICE).await {
         Ok((sound, engine)) => {
@@ -77,7 +77,7 @@ pub async fn api_audio_tts(State(state): State<Arc<AppState>>, Json(body): Json<
         }
         Err(e) => {
             eprintln!("[minus-audio] tts başarısız: {e}");
-            Json(json!({ "ok": false, "error": format!("Seslendirilemedi ({e})") }))
+            Json(minus_core::fail(format!("Seslendirilemedi ({e})")))
         }
     }
 }
@@ -110,12 +110,12 @@ pub async fn api_audio_stt(State(state): State<Arc<AppState>>, Json(body): Json<
     let b64 = raw.split_once(',').map(|(_, r)| r).unwrap_or(raw).to_string();
     drop(body);
     if b64.len() > MAX_STT_BASE64_CHARS {
-        return Json(json!({ "ok": false, "error": "Ses dosyası çok büyük (en fazla 25 MB)." }));
+        return Json(minus_core::fail("Ses dosyası çok büyük (en fazla 25 MB)."));
     }
     match decode_base64_simple(&b64) {
-        Ok(bytes) if bytes.is_empty() => return Json(json!({ "ok": false, "error": "Ses verisi boş." })),
+        Ok(bytes) if bytes.is_empty() => return Json(minus_core::fail("Ses verisi boş.")),
         Ok(_) => {}
-        Err(e) => return Json(json!({ "ok": false, "error": e })),
+        Err(e) => return Json(minus_core::fail(e)),
     }
     match minus_rag::transcribe(&state.paths.data_dir, &b64, mime, &lang).await {
         Ok((text, engine)) => {
@@ -126,7 +126,7 @@ pub async fn api_audio_stt(State(state): State<Arc<AppState>>, Json(body): Json<
         }
         Err(e) => {
             eprintln!("[minus-audio] stt başarısız: {e}");
-            Json(json!({ "ok": false, "error": format!("Ses tanıma başarısız ({e})") }))
+            Json(minus_core::fail(format!("Ses tanıma başarısız ({e})")))
         }
     }
 }

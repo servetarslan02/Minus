@@ -7,7 +7,6 @@ use minus_browser::{cdp_ensure_page_target_for_url, is_safe_browser_navigation_u
 use minus_core::{now_ms, port_open};
 use serde_json::{json, Value};
 use std::sync::Arc;
-const LIVE_CDP_PORT: u16 = 9222;
 
 fn live_browser_actions_store() -> &'static std::sync::Mutex<Vec<Value>> {
     static STORE: std::sync::OnceLock<std::sync::Mutex<Vec<Value>>> = std::sync::OnceLock::new();
@@ -78,7 +77,7 @@ pub async fn api_browser_native_layout(Json(body): Json<Value>) -> Json<Value> {
         width,
         height,
     });
-    let cdp_ready = tokio::task::spawn_blocking(|| port_open(LIVE_CDP_PORT))
+    let cdp_ready = tokio::task::spawn_blocking(|| port_open(minus_browser::cdp_port()))
         .await
         .unwrap_or(false);
     Json(json!({
@@ -97,95 +96,74 @@ fn is_this_computer(typed: &str) -> bool {
     (name == "localhost" || name == "127.0.0.1") && port.parse::<u16>().is_ok()
 }
 
-pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
-    let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let ok = match action {
-        "navigate" => {
-            let raw = body.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if raw.is_empty() {
-                return Json(json!({ "ok": false, "error": "URL gerekli" }));
-            }
-            let lower_raw = raw.to_ascii_lowercase();
-            if lower_raw.starts_with("javascript:")
-                || lower_raw.starts_with("data:")
-                || lower_raw.starts_with("file:")
-                || lower_raw.starts_with("vbscript:")
-            {
-                return Json(json!({ "ok": false, "error": "Bu URL şeması güvenlik nedeniyle engellendi." }));
-            }
-            let engine = body.get("engine").and_then(|v| v.as_str()).unwrap_or("ddg");
-            let target = if lower_raw.starts_with("http://") || lower_raw.starts_with("https://") {
-                raw.to_string()
-            } else if is_this_computer(&lower_raw) {
-                // Geliştirme sunucuları https konuşmaz.
-                format!("http://{raw}")
-            } else if let Some(q) = raw.strip_prefix("!g ") {
-                format!("https://www.google.com/search?q={}", percent_encoding::utf8_percent_encode(q.trim(), percent_encoding::NON_ALPHANUMERIC))
-            } else if let Some(q) = raw.strip_prefix("!ddg ") {
-                format!("https://duckduckgo.com/?q={}", percent_encoding::utf8_percent_encode(q.trim(), percent_encoding::NON_ALPHANUMERIC))
-            } else if let Some(q) = raw.strip_prefix("!gh ") {
-                format!("https://github.com/search?q={}", percent_encoding::utf8_percent_encode(q.trim(), percent_encoding::NON_ALPHANUMERIC))
-            } else if let Some(q) = raw.strip_prefix("!yt ") {
-                format!("https://www.youtube.com/results?search_query={}", percent_encoding::utf8_percent_encode(q.trim(), percent_encoding::NON_ALPHANUMERIC))
-            } else if raw.contains('.') && !raw.contains(' ') {
-                format!("https://{raw}")
-            } else {
-                let enc = percent_encoding::utf8_percent_encode(raw, percent_encoding::NON_ALPHANUMERIC);
-                match engine {
-                    "google" => format!("https://www.google.com/search?q={enc}"),
-                    "github" => format!("https://github.com/search?q={enc}"),
-                    "youtube" => format!("https://www.youtube.com/results?search_query={enc}"),
-                    _ => format!("https://duckduckgo.com/?q={enc}"),
-                }
-            };
-            if let Err(e) = is_safe_browser_navigation_url_async(&target).await {
-                return Json(json!({ "ok": false, "error": e }));
-            }
-            record_live_browser_action("native:navigate", &json!({ "url": target }));
-            crate::window::send_window_cmd(crate::window::WindowCmd::BrowserNavigate(target))
-        }
-        "home" => crate::window::send_window_cmd(crate::window::WindowCmd::BrowserHome),
-        "back" => crate::window::send_window_cmd(crate::window::WindowCmd::BrowserBack),
-        "forward" => crate::window::send_window_cmd(crate::window::WindowCmd::BrowserForward),
-        "reload" => crate::window::send_window_cmd(crate::window::WindowCmd::BrowserReload),
-        "find" => {
-            let (active_id, tabs) = crate::window::native_browser_tabs_json();
-            let active_url = tabs
-                .iter()
-                .find(|t| t["id"].as_u64() == Some(active_id as u64))
-                .and_then(|t| t["url"].as_str())
-                .unwrap_or("")
-                .to_string();
-            let expected_origin = reqwest::Url::parse(&active_url)
-                .ok()
-                .filter(|u| matches!(u.scheme(), "http" | "https"))
-                .map(|u| u.origin().ascii_serialization());
-            let q = body.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let q_js = serde_json::to_string(q).unwrap_or_else(|_| "\"\"".into());
-            let js = format!("if({q_js}) window.find({q_js}, false, false, true);");
-            crate::window::send_window_cmd(crate::window::WindowCmd::BrowserEval {
-                tab_id: (active_id != 0).then_some(active_id),
-                expected_origin,
-                script: js,
-            })
-        }
-        "zoom" => {
-            let pct = body.get("percent").and_then(Value::as_u64).unwrap_or(100).clamp(50, 200) as u32;
-            crate::window::send_window_cmd(crate::window::WindowCmd::BrowserZoom(pct))
-        }
-        "reader_mode" => {
-            let (active_id, tabs) = crate::window::native_browser_tabs_json();
-            let active_url = tabs
-                .iter()
-                .find(|t| t["id"].as_u64() == Some(active_id as u64))
-                .and_then(|t| t["url"].as_str())
-                .unwrap_or("")
-                .to_string();
-            let expected_origin = reqwest::Url::parse(&active_url)
-                .ok()
-                .filter(|u| matches!(u.scheme(), "http" | "https"))
-                .map(|u| u.origin().ascii_serialization());
-            let js = r#"(() => {
+/// Adres çubuğuna yazılanı gezilecek güvenli adrese çevirir.
+async fn navigate_target(body: &Value) -> Result<String, String> {
+    let raw = body.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if raw.is_empty() {
+        return Err("URL gerekli".into());
+    }
+    let lower_raw = raw.to_ascii_lowercase();
+    if lower_raw.starts_with("javascript:")
+        || lower_raw.starts_with("data:")
+        || lower_raw.starts_with("file:")
+        || lower_raw.starts_with("vbscript:")
+    {
+        return Err("Bu URL şeması güvenlik nedeniyle engellendi.".into());
+    }
+    let target = if lower_raw.starts_with("http://") || lower_raw.starts_with("https://") {
+        raw.to_string()
+    } else if is_this_computer(&lower_raw) {
+        // Geliştirme sunucuları https konuşmaz.
+        format!("http://{raw}")
+    } else if let Some(url) = bang_search(raw) {
+        url
+    } else if raw.contains('.') && !raw.contains(' ') {
+        format!("https://{raw}")
+    } else {
+        search_url(body.get("engine").and_then(|v| v.as_str()).unwrap_or("ddg"), raw)
+    };
+    is_safe_browser_navigation_url_async(&target).await?;
+    Ok(target)
+}
+
+fn search_url(engine: &str, query: &str) -> String {
+    let enc = percent_encoding::utf8_percent_encode(query, percent_encoding::NON_ALPHANUMERIC);
+    match engine {
+        "google" => format!("https://www.google.com/search?q={enc}"),
+        "github" => format!("https://github.com/search?q={enc}"),
+        "youtube" => format!("https://www.youtube.com/results?search_query={enc}"),
+        _ => format!("https://duckduckgo.com/?q={enc}"),
+    }
+}
+
+/// `!g`, `!ddg`, `!gh`, `!yt` kısayolları.
+fn bang_search(raw: &str) -> Option<String> {
+    [("!g ", "google"), ("!ddg ", "ddg"), ("!gh ", "github"), ("!yt ", "youtube")]
+        .into_iter()
+        .find_map(|(bang, engine)| raw.strip_prefix(bang).map(|q| search_url(engine, q.trim())))
+}
+
+/// Betiği etkin sekmede çalıştırır; sekmenin kaynağı değiştiyse pencere reddeder.
+fn eval_on_active_page(script: String) -> bool {
+    let (active_id, tabs) = crate::window::native_browser_tabs_json();
+    let active_url = tabs
+        .iter()
+        .find(|t| t["id"].as_u64() == Some(active_id as u64))
+        .and_then(|t| t["url"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let expected_origin = reqwest::Url::parse(&active_url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .map(|u| u.origin().ascii_serialization());
+    crate::window::send_window_cmd(crate::window::WindowCmd::BrowserEval {
+        tab_id: (active_id != 0).then_some(active_id),
+        expected_origin,
+        script,
+    })
+}
+
+const READER_MODE_JS: &str = r#"(() => {
               const id = '__minus-reader-overlay';
               const ex = document.getElementById(id);
               if (ex) { ex.remove(); return; }
@@ -212,19 +190,38 @@ pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
               ov.appendChild(inner);
               document.body.appendChild(ov);
             })();"#;
-            crate::window::send_window_cmd(crate::window::WindowCmd::BrowserEval {
-                tab_id: (active_id != 0).then_some(active_id),
-                expected_origin,
-                script: js.to_string(),
-            })
+
+pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
+    let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let ok = match action {
+        "navigate" => match navigate_target(&body).await {
+            Ok(target) => {
+                record_live_browser_action("native:navigate", &json!({ "url": target }));
+                crate::window::send_window_cmd(crate::window::WindowCmd::BrowserNavigate(target))
+            }
+            Err(e) => return Json(minus_core::fail(e)),
+        },
+        "home" => crate::window::send_window_cmd(crate::window::WindowCmd::BrowserHome),
+        "back" => crate::window::send_window_cmd(crate::window::WindowCmd::BrowserBack),
+        "forward" => crate::window::send_window_cmd(crate::window::WindowCmd::BrowserForward),
+        "reload" => crate::window::send_window_cmd(crate::window::WindowCmd::BrowserReload),
+        "find" => {
+            let q = body.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let q_js = serde_json::to_string(q).unwrap_or_else(|_| "\"\"".into());
+            eval_on_active_page(format!("if({q_js}) window.find({q_js}, false, false, true);"))
         }
+        "zoom" => {
+            let pct = body.get("percent").and_then(Value::as_u64).unwrap_or(100).clamp(50, 200) as u32;
+            crate::window::send_window_cmd(crate::window::WindowCmd::BrowserZoom(pct))
+        }
+        "reader_mode" => eval_on_active_page(READER_MODE_JS.to_string()),
         "new_tab" => {
             // Adres verilmezse pencere kendi başlangıç sayfasını açar; o sayfa yerel olduğu için adres denetiminden geçmez.
             let url = body.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|u| !crate::window::is_home_url(u)).unwrap_or("").to_string();
             if !url.is_empty()
                 && let Err(e) = is_safe_browser_navigation_url_async(&url).await
             {
-                return Json(json!({ "ok": false, "error": e }));
+                return Json(minus_core::fail(e));
             }
             crate::window::send_window_cmd(crate::window::WindowCmd::BrowserNewTab(url))
         }
@@ -236,7 +233,7 @@ pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
             let id = body.get("id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             crate::window::send_window_cmd(crate::window::WindowCmd::BrowserCloseTab(id))
         }
-        other => return Json(json!({ "ok": false, "error": format!("Bilinmeyen eylem: {other}") })),
+        other => return Json(minus_core::fail(format!("Bilinmeyen eylem: {other}"))),
     };
     let (active_id, tabs) = crate::window::native_browser_tabs_json();
     Json(json!({
@@ -250,7 +247,7 @@ pub async fn api_browser_native_action(Json(body): Json<Value>) -> Json<Value> {
 
 pub async fn api_browser_native_state() -> Json<Value> {
     let (active_id, tabs) = crate::window::native_browser_tabs_json();
-    let cdp_ready = tokio::task::spawn_blocking(|| port_open(LIVE_CDP_PORT))
+    let cdp_ready = tokio::task::spawn_blocking(|| port_open(minus_browser::cdp_port()))
         .await
         .unwrap_or(false);
     let now = now_ms();
@@ -274,9 +271,9 @@ pub async fn api_browser_native_state() -> Json<Value> {
 
 pub async fn api_browser_native_extract(State(state): State<Arc<AppState>>) -> Json<Value> {
     let active_url = crate::window::native_browser_url();
-    let target = match cdp_ensure_page_target_for_url(&state.http, LIVE_CDP_PORT, Some(&active_url)).await {
+    let target = match cdp_ensure_page_target_for_url(&state.http, minus_browser::cdp_port(), Some(&active_url)).await {
         Ok(t) => t,
-        Err(e) => return Json(json!({ "ok": false, "error": e })),
+        Err(e) => return Json(minus_core::fail(e)),
     };
     let ws_url = target
         .get("webSocketDebuggerUrl")
@@ -284,7 +281,7 @@ pub async fn api_browser_native_extract(State(state): State<Arc<AppState>>) -> J
         .unwrap_or("")
         .to_string();
     if ws_url.is_empty() {
-        return Json(json!({ "ok": false, "error": "Aktif tarayıcı sekmesi bulunamadı." }));
+        return Json(minus_core::fail("Aktif tarayıcı sekmesi bulunamadı."));
     }
     match tokio::task::spawn_blocking(move || {
         minus_browser::cdp_run_agent_tool(&ws_url, "browser_snapshot", &json!({}))
@@ -300,8 +297,8 @@ pub async fn api_browser_native_extract(State(state): State<Arc<AppState>>) -> J
             "console_errors": snap.get("console_errors").cloned().unwrap_or_else(|| json!([])),
             "net_errors": snap.get("net_errors").cloned().unwrap_or_else(|| json!([]))
         })),
-        Ok(Err(e)) => Json(json!({ "ok": false, "error": e })),
-        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        Ok(Err(e)) => Json(minus_core::fail(e)),
+        Err(e) => Json(minus_core::fail(e.to_string())),
     }
 }
 
@@ -315,7 +312,7 @@ pub async fn api_browser_native_rag_save(
     let skip_extract = body.get("no_extract").and_then(|v| v.as_bool()).unwrap_or(false);
     let active_url = crate::window::native_browser_url();
     if text.is_empty() && !skip_extract
-        && let Ok(target) = cdp_ensure_page_target_for_url(&state.http, LIVE_CDP_PORT, Some(&active_url)).await {
+        && let Ok(target) = cdp_ensure_page_target_for_url(&state.http, minus_browser::cdp_port(), Some(&active_url)).await {
             let ws_url = target.get("webSocketDebuggerUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if !ws_url.is_empty()
                 && let Ok(Ok(snap)) = tokio::task::spawn_blocking(move || {
@@ -327,18 +324,18 @@ pub async fn api_browser_native_rag_save(
                 }
         }
     if text.trim().is_empty() {
-        return Json(json!({ "ok": false, "error": "Kaydedilecek sayfa metni boş." }));
+        return Json(minus_core::fail("Kaydedilecek sayfa metni boş."));
     }
     const MAX_NATIVE_RAG_BYTES: usize = 2 * 1024 * 1024;
     if text.len() > MAX_NATIVE_RAG_BYTES {
-        return Json(json!({ "ok": false, "error": "Sayfa metni 2 MB RAG kayıt sınırını aşıyor." }));
+        return Json(minus_core::fail("Sayfa metni 2 MB RAG kayıt sınırını aşıyor."));
     }
     let doc_path = if url.is_empty() { format!("web/{title}") } else { url.clone() };
     let raw_full = if title.is_empty() { text } else { format!("# {title}\nKaynak: {url}\n\n{text}") };
     let full_text = redact_sensitive_text(&raw_full);
     match minus_rag::RagStore::new(&state.paths.data_dir).ingest(&doc_path, "web", &full_text, now_ms()).await {
         Ok(done) => Json(json!({ "ok": true, "chunks_added": done.chunks, "embedding_mode": done.mode, "url": url })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
+        Err(e) => Json(minus_core::fail(e)),
     }
 }
 

@@ -1,10 +1,10 @@
 import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, FileText, Minus, MoveHorizontal, Plus } from "lucide-react";
-import { PanelButton } from "../SidePanel.jsx";
+import { PanelButton } from "../drawers/SidePanel.jsx";
 import { keepPlace, placeOf, useFile, useNear } from "./files.js";
 import MediaCard, { BigButton, FileMenu, MediaError, MediaState, useBig } from "./MediaCard.jsx";
 import { getAuthHeaders } from "../../api.js";
-import { basenameOf } from "../../utils/media.js";
+import { basenameOf } from "../../utils/files/media.js";
 
 let engine = null;
 /** pdf.js yalnız ilk PDF görününce iner. Öteki derleme Chromium 140 ister; güncellenmemiş WebView2'de açılmaz. */

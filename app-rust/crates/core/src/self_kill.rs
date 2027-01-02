@@ -1,9 +1,10 @@
 //! Ajanın kabuk komutuyla Minus'u veya üzerinde çalıştığı model motorunu kapatmasını önler:
 //! ikisinden biri kapanırsa sohbet kopar.
 
+use crate::Locked;
 use std::{
     collections::BTreeSet,
-    sync::{LazyLock, Mutex, PoisonError},
+    sync::{LazyLock, Mutex},
 };
 
 const PROTECTED_IMAGES: &[&str] = &[
@@ -49,16 +50,16 @@ pub struct SelfKillGuard {
 
 impl SelfKillGuard {
     pub fn protect_pid(&self, pid: u32) {
-        self.pids.lock().unwrap_or_else(PoisonError::into_inner).insert(pid);
+        self.pids.locked().insert(pid);
     }
 
     pub fn unprotect_pid(&self, pid: u32) {
-        self.pids.lock().unwrap_or_else(PoisonError::into_inner).remove(&pid);
+        self.pids.locked().remove(&pid);
     }
 
     /// Portun kendisini ve denetim anında onu dinleyen süreci korur; motor sonradan başlasa da geçerlidir.
     pub fn protect_ports(&self, ports: impl IntoIterator<Item = u16>) {
-        self.ports.lock().unwrap_or_else(PoisonError::into_inner).extend(ports);
+        self.ports.locked().extend(ports);
     }
 
     pub fn check_shell_command(&self, command: &str) -> Result<(), String> {
@@ -77,10 +78,10 @@ impl SelfKillGuard {
         if numbers.contains(&own) {
             return Err(refusal(&format!("PID {own}")));
         }
-        if let Some(pid) = self.pids.lock().unwrap_or_else(PoisonError::into_inner).intersection(&numbers).next() {
+        if let Some(pid) = self.pids.locked().intersection(&numbers).next() {
             return Err(refusal(&format!("PID {pid}")));
         }
-        let ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let ports = self.ports.locked().clone();
         for port in ports {
             if numbers.contains(&u32::from(port))
                 || crate::pid_listening_on(port).is_some_and(|pid| numbers.contains(&pid))

@@ -1,0 +1,58 @@
+/* 3B model */
+.model-stage {
+  position: relative;
+  height: 380px;
+  background: radial-gradient(circle at 50% 42%, var(--bg-elevated), var(--bg-code) 72%);
+}
+.media-card[data-full] .model-stage,
+.media-expanded .model-stage {
+  flex: 1;
+  height: auto;
+  min-height: 0;
+}
+.model-host,
+.model-still {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.model-host {
+  cursor: grab;
+}
+.model-host:active {
+  cursor: grabbing;
+}
+.model-host:focus-visible {
+  outline-offset: -3px;
+}
+.model-host canvas {
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
+  touch-action: none;
+}
+.model-still {
+  object-fit: contain;
+}
+.model-stage .media-state {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.model-size,
+.model-missing {
+  position: absolute;
+  bottom: 8px;
+  left: 12px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+.model-missing {
+  right: 12px;
+  left: auto;
+  color: var(--warning-text);
+  pointer-events: auto;
+}

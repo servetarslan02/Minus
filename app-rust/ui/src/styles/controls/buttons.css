@@ -1,0 +1,100 @@
+/* Düğme: boy data-size'dan, renk sınıftan gelir */
+.ui-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 90ms ease-out;
+}
+.ui-btn[data-size="xs"] {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+.ui-btn[data-size="md"] {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 10px;
+  font-size: 13px;
+}
+/* Tek düğme: ok, asıl düğmenin içinde sağda durur. */
+.ui-split {
+  position: relative;
+  display: inline-flex;
+}
+.ui-split > button:first-child {
+  padding-right: 36px !important; /* Button kendi boşluğunu sınıfla verir */
+}
+.ui-split-more {
+  position: absolute;
+  inset: 4px 4px 4px auto;
+  display: grid;
+  width: 24px;
+  place-items: center;
+  border-radius: 6px;
+  color: inherit;
+  cursor: pointer;
+}
+.ui-split-more[data-on="primary"] {
+  color: #fff;
+}
+.ui-split-more:hover,
+.ui-split-more[data-state="open"] {
+  background: color-mix(in srgb, currentColor 20%, transparent);
+}
+.ui-split-more svg {
+  transition: transform 0.15s;
+}
+.ui-split-more[data-state="open"] svg {
+  transform: rotate(180deg);
+}
+.ui-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.ui-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* Minus çubuğu: uygulamanın durum işareti */
+.mark {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 14px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--border-strong);
+}
+.mark[data-state="on"] {
+  background: var(--live);
+}
+.mark[data-state="wait"] {
+  background: var(--warning);
+}
+.mark[data-state="bad"] {
+  background: var(--danger);
+}
+.mark[data-state="info"] {
+  background: var(--info);
+}
+.mark[data-busy] {
+  animation: markBusy 1.4s ease-in-out infinite;
+}
+@keyframes markBusy {
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mark[data-busy] {
+    animation: none;
+  }
+}

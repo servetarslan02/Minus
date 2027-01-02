@@ -1,5 +1,5 @@
 import { Box, ListChecks, Plug, Settings2, Sparkles } from "lucide-react";
-import { TABS } from "../../utils/settingPlaces.js";
+import { TABS } from "../../utils/app/settingPlaces.js";
 
 const page = (id, desc, wide = false) => ({ id, label: TABS[id], desc, wide });
 

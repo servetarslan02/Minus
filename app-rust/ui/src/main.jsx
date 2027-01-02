@@ -3,9 +3,9 @@ import { createRoot } from "react-dom/client";
 import { MotionConfig } from "framer-motion";
 import "./index.css";
 import App from "./App.jsx";
-import MediaViewerPage from "./components/MediaViewerPage.jsx";
-import CrashCard from "./components/CrashCard.jsx";
-import GlassTooltipLayer from "./components/GlassTooltipLayer.jsx";
+import MediaViewerPage from "./components/media/MediaViewerPage.jsx";
+import CrashCard from "./components/status/CrashCard.jsx";
+import GlassTooltipLayer from "./components/tooltip/GlassTooltipLayer.jsx";
 
 class RootErrorBoundary extends React.Component {
   constructor(props) {

@@ -1,20 +1,17 @@
+import { readStored, writeStored } from "../../utils/app/storage.js";
 import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AudioLines, Clapperboard, Maximize2, Minimize2, Pause, PictureInPicture2, Play, Volume2, VolumeX } from "lucide-react";
-import { PanelButton, PanelMenu } from "../SidePanel.jsx";
+import { PanelButton, PanelMenu } from "../drawers/SidePanel.jsx";
 import { fetchLocal, keepPlace, placeOf, useFile, useNear } from "./files.js";
 import MediaCard, { ActButton, CardName, FileMenu, MediaError, MediaState, Noted } from "./MediaCard.jsx";
-import { basenameOf, formatBytes, formatTime, wavePeaks } from "../../utils/media.js";
+import { basenameOf, formatBytes, formatTime, wavePeaks } from "../../utils/files/media.js";
 
 const SPEEDS = [0.75, 1, 1.25, 1.5, 2];
 let playing = null; // aynı anda tek kayıt çalar
 
 const savedVolume = () => {
-  try {
-    const v = Number(localStorage.getItem("minus_media_volume"));
-    return v > 0 && v <= 1 ? v : 1;
-  } catch {
-    return 1;
-  }
+  const v = Number(readStored("minus_media_volume"));
+  return v > 0 && v <= 1 ? v : 1;
 };
 
 /** `<audio>` ve `<video>` için ortak denetim: durum, çalma, ilerletme, ses, hız. */
@@ -67,9 +64,7 @@ function usePlayer(ref, key) {
     onProgress: (e) => e.target.buffered.length && patch({ loaded: e.target.buffered.end(e.target.buffered.length - 1) }),
     onVolumeChange: (e) => {
       patch({ volume: e.target.volume, muted: e.target.muted });
-      try {
-        if (!e.target.muted && e.target.volume > 0) localStorage.setItem("minus_media_volume", String(e.target.volume));
-      } catch {}
+      if (!e.target.muted && e.target.volume > 0) writeStored("minus_media_volume", String(e.target.volume));
     },
     onRateChange: (e) => patch({ speed: e.target.playbackRate }),
     onError: (e) => patch({ on: false, error: e.target.error?.code === 2 ? "Dosya okunurken bağlantı kesildi." : "Bu kayıt burada açılamıyor: dosya bozuk ya da kodlaması desteklenmiyor." }),

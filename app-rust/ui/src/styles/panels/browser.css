@@ -1,0 +1,223 @@
+/* Siteler bu ekranın üstünde ayrı bir pencerede çizildiği için araçlar açılır menü değil, sayfayı iten satırlardır. */
+.browser-tools {
+  display: grid;
+  flex-shrink: 0;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 2px 6px;
+  padding: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.browser-tools > button,
+.browser-tools > div {
+  display: flex;
+  height: 34px;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.browser-tools > button {
+  cursor: pointer;
+}
+.browser-tools > button:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.browser-tools > button > svg {
+  flex-shrink: 0;
+  width: 15px;
+  height: 15px;
+  color: var(--text-secondary);
+}
+.browser-tools > div {
+  justify-content: space-between;
+  padding: 0 2px;
+}
+
+/* Siyah çizilmiş site simgeleri (GitHub gibi) koyu temada da görünsün. */
+.site-icon {
+  border-radius: 4px;
+}
+[data-theme="dark"] .site-icon {
+  padding: 1px;
+  background: #e8eaee;
+}
+
+.bstart {
+  display: flex;
+  width: 100%;
+  max-width: 600px;
+  min-height: 100%;
+  flex-direction: column;
+  margin: 0 auto;
+  padding: clamp(28px, 11vh, 120px) 24px 32px;
+}
+.bstart-search {
+  display: flex;
+  height: 48px;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 12px;
+  padding: 0 18px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-control);
+  color: var(--text-muted);
+  cursor: text;
+}
+.bstart-search:focus-within {
+  border-color: var(--accent);
+}
+.bstart-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  background: transparent;
+  font-size: 15px;
+  color: var(--text-primary);
+  outline: none;
+}
+.bstart-search input::placeholder {
+  color: var(--text-muted);
+}
+.bstart-engines {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 2px;
+  margin-top: 12px;
+}
+.bstart-engines button {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.bstart-engines button:hover {
+  color: var(--text-primary);
+}
+.bstart-engines button[aria-checked="true"] {
+  background: var(--bg-active);
+  font-weight: 550;
+  color: var(--text-primary);
+}
+.bstart section {
+  margin-top: 36px;
+}
+.bstart h3 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  padding: 0 12px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.bstart h3 button {
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.bstart h3 button:hover {
+  color: var(--text-primary);
+}
+.bstart-sites {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(190px, 100%), 1fr));
+  gap: 2px 8px;
+}
+.bstart li {
+  position: relative;
+}
+.bstart li > button:first-child {
+  display: flex;
+  width: 100%;
+  height: 40px;
+  align-items: center;
+  gap: 12px;
+  padding: 0 12px;
+  border-radius: 9px;
+  text-align: left;
+  font-size: 13.5px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.bstart li:hover > button:first-child {
+  background: var(--bg-hover);
+}
+.bstart li span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.bstart li small {
+  max-width: 45%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.bstart-remove {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: none;
+  width: 24px;
+  height: 24px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.bstart li:hover .bstart-remove,
+.bstart li:focus-within .bstart-remove {
+  display: inline-flex;
+}
+.bstart-remove:hover {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+.browser-suggestions {
+  flex-shrink: 0;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.browser-suggestions button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  text-align: left;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.browser-suggestions button:hover {
+  background: var(--bg-hover);
+}
+.browser-agent,
+.browser-error {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 8px 5px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.browser-error {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}

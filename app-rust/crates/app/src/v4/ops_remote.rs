@@ -1,3 +1,5 @@
+use minus_core::tool_names as tool;
+use crate::v4::has_symlink_ancestor;
 use axum::{
     extract::{Extension, State},
     http::{HeaderMap, StatusCode},
@@ -7,7 +9,6 @@ use axum::{
 use minus_agent::AppState;
 use super::auth_mw::Caller;
 use minus_auth::{start_cloudflare_tunnel, RemoteAuthConfig};
-use minus_eval::run_core_eval_suite;
 use minus_mcp_server::handle_mcp_jsonrpc_full;
 use minus_rag::RagStore;
 use minus_tools::sandbox::run_git_readonly;
@@ -35,25 +36,6 @@ fn redact_git_url_creds(s: &str) -> String {
     out
 }
 
-fn has_symlink_ancestor(path: &Path, stop_at: &Path) -> bool {
-    let mut cur = path;
-    loop {
-        if let Ok(meta) = std::fs::symlink_metadata(cur)
-            && meta.file_type().is_symlink()
-        {
-            return true;
-        }
-        if cur == stop_at {
-            break;
-        }
-        match cur.parent() {
-            Some(p) if p != cur => cur = p,
-            _ => break,
-        }
-    }
-    false
-}
-
 pub async fn api_project_git(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
@@ -69,22 +51,22 @@ pub async fn api_project_git(
         })
         .unwrap_or_else(|| state.paths.root.clone());
     if crate::server::is_protected_windows_path(&raw_repo) {
-        return Json(json!({ "ok": false, "error": "Güvenlik engeli: korumalı sistem dizininde git çalıştırılamaz." }));
+        return Json(minus_core::fail("Güvenlik engeli: korumalı sistem dizininde git çalıştırılamaz."));
     }
     if has_symlink_ancestor(&raw_repo, &state.paths.root) {
-        return Json(json!({ "ok": false, "error": "Güvenlik engeli: sembolik bağ (symlink) içeren yolda git çalıştırılamaz." }));
+        return Json(minus_core::fail("Güvenlik engeli: sembolik bağ (symlink) içeren yolda git çalıştırılamaz."));
     }
     let Ok(canon_root) = std::fs::canonicalize(&state.paths.root) else {
-        return Json(json!({ "ok": false, "error": "Çalışma alanı kökü çözülemedi." }));
+        return Json(minus_core::fail("Çalışma alanı kökü çözülemedi."));
     };
     let Ok(repo) = std::fs::canonicalize(&raw_repo) else {
-        return Json(json!({ "ok": false, "error": "Geçerli bir proje klasörü bulunamadı." }));
+        return Json(minus_core::fail("Geçerli bir proje klasörü bulunamadı."));
     };
     if !repo.starts_with(&canon_root) || crate::server::is_protected_windows_path(&repo) {
-        return Json(json!({ "ok": false, "error": "Güvenlik engeli: git yalnızca çalışma alanı kökü içinde çalıştırılabilir." }));
+        return Json(minus_core::fail("Güvenlik engeli: git yalnızca çalışma alanı kökü içinde çalıştırılabilir."));
     }
     if !repo.is_dir() {
-        return Json(json!({ "ok": false, "error": "Geçerli bir proje klasörü bulunamadı." }));
+        return Json(minus_core::fail("Geçerli bir proje klasörü bulunamadı."));
     }
     let op = body.get("op").and_then(|v| v.as_str()).unwrap_or("status");
     let args: Vec<&'static str> = match op {
@@ -92,11 +74,11 @@ pub async fn api_project_git(
         "diff" => vec!["diff", "--stat"],
         "log" => vec!["log", "-n", "15", "--oneline"],
         "branch" => vec!["branch", "--list"],
-        _ => return Json(json!({ "ok": false, "error": "Sadece status/diff/log/branch desteklenir." })),
+        _ => return Json(minus_core::fail("Sadece status/diff/log/branch desteklenir.")),
     };
     let mut res = tokio::task::spawn_blocking(move || run_git_readonly(&repo, &args))
         .await
-        .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+        .unwrap_or_else(|e| minus_core::fail(e.to_string()));
     if let Some(obj) = res.as_object_mut() {
         for key in ["stdout", "stderr", "output", "error"] {
             if let Some(s) = obj.get(key).and_then(|v| v.as_str()).map(redact_git_url_creds) {
@@ -119,7 +101,7 @@ pub async fn api_mcp_server_endpoint(
     let is_mem_write = req.pointer("/method").and_then(|v| v.as_str()) == Some("tools/call")
         && matches!(
             req.pointer("/params/name").and_then(|v| v.as_str()),
-            Some("memory_add")
+            Some(tool::MEMORY_ADD)
         );
     let res = tokio::task::spawn_blocking(move || {
         let rag = RagStore::new(&paths.data_dir);
@@ -238,7 +220,7 @@ async fn download_cloudflared(runtime_dir: &Path) -> Result<PathBuf, String> {
         check.args(["-NoProfile", "-NonInteractive", "-Command", "$s = Get-AuthenticodeSignature -LiteralPath $env:MINUS_CHECK_FILE; \"$($s.Status)|$($s.SignerCertificate.Subject)\""]);
         check.env("MINUS_CHECK_FILE", &part).env_remove("PSModulePath").kill_on_drop(true);
         #[cfg(windows)]
-        check.creation_flags(0x0800_0000);
+        check.creation_flags(minus_core::CREATE_NO_WINDOW);
         let signed = String::from_utf8_lossy(&check.output().await.map_err(|e| e.to_string())?.stdout).trim().to_string();
         if !is_cloudflare_signature(&signed) {
             return Err(format!("indirilen dosyada geçerli Cloudflare imzası yok ({signed})"));
@@ -267,10 +249,7 @@ pub async fn api_remote_tunnel_start(
             .read()
             .unwrap_or_else(|e| e.into_inner());
         if !cfg.enabled || cfg.api_keys.is_empty() {
-            return Json(json!({
-                "ok": false,
-                "error": "Cloudflare tüneli başlatmadan önce uzaktan erişimi açın ve en az 1 API anahtarı oluşturun."
-            }));
+            return Json(minus_core::fail("Cloudflare tüneli başlatmadan önce uzaktan erişimi açın ve en az 1 API anahtarı oluşturun."));
         }
     }
     let runtime_dir = state.paths.runtime_dir.clone();
@@ -278,11 +257,11 @@ pub async fn api_remote_tunnel_start(
     let web_port = crate::server::actual_web_port().unwrap_or(state.paths.web_port);
     let exe = match download_cloudflared(&runtime_dir).await {
         Ok(exe) => exe,
-        Err(error) => return Json(json!({ "ok": false, "error": error })),
+        Err(error) => return Json(minus_core::fail(error)),
     };
     let res = tokio::task::spawn_blocking(move || start_cloudflare_tunnel(&exe, &sup, web_port))
     .await
-    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    .unwrap_or_else(|e| minus_core::fail(e.to_string()));
     if let Some(host) = res["url"].as_str().and_then(|url| url.strip_prefix("https://")) {
         wait_until_published(&state.http, host).await;
     }
@@ -310,32 +289,7 @@ pub async fn api_remote_tunnel_status() -> Json<Value> {
 
 pub async fn api_remote_tunnel_stop(State(state): State<Arc<AppState>>) -> Json<Value> {
     let stopped = tokio::task::spawn_blocking(move || minus_auth::stop_cloudflare_tunnel(&state.supervisor)).await;
-    Json(stopped.unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })))
-}
-
-pub async fn api_eval_run() -> Json<Value> {
-    let started = std::time::Instant::now();
-    match tokio::task::spawn_blocking(run_core_eval_suite).await {
-        Ok(report) => {
-            let ms = started.elapsed().as_millis() as u64;
-            if report.passed {
-                eprintln!(
-                    "[minus-eval] geçti (ms={ms}, healed={}/{})",
-                    report.tool_healing_passed, report.tool_healing_total
-                );
-            } else {
-                eprintln!(
-                    "[minus-eval] hata tespit edildi (ms={ms}, failures={})",
-                    report.failures.len()
-                );
-            }
-            Json(json!({ "ok": true, "report": report }))
-        }
-        Err(e) => {
-            eprintln!("[minus-eval] spawn_blocking hatası: {e}");
-            Json(json!({ "ok": false, "error": e.to_string() }))
-        }
-    }
+    Json(stopped.unwrap_or_else(|e| minus_core::fail(e.to_string())))
 }
 
 #[cfg(test)]

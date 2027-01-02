@@ -1,4 +1,4 @@
-//! Ek v4 domain modülleri: ses, canlı tarayıcı, kütüphane/kuyruk, çalışma alanı dosyaları, hafıza grafı, araştırma/battle.
+//! Ek v4 domain modülleri: ses, canlı tarayıcı, kütüphane/kuyruk, çalışma alanı dosyaları, hafıza grafı, içe aktarma.
 
 pub mod audio;
 pub mod browser_home;
@@ -6,7 +6,7 @@ mod browser_live;
 pub use browser_home::api_browser_home_page;
 pub mod library_queue;
 pub mod memory_graph;
-pub mod research_battle;
+pub mod imports;
 pub mod workspace_files;
 
 pub use audio::{api_audio_stt, api_audio_tts};
@@ -24,8 +24,8 @@ pub use memory_graph::{
     api_memory_graph_delete, api_memory_graph_list,
     memory_learning_enabled,
 };
-pub use research_battle::{
-    api_battle_compare, api_mcp_import, api_youtube_transcript,
+pub use imports::{
+    api_mcp_import, api_youtube_transcript,
 };
 pub use workspace_files::{
     api_chat_extract_attachment, api_workspace_file_read, api_workspace_files,

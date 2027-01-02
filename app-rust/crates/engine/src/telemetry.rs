@@ -1,5 +1,6 @@
 //! Gerçek `usage` & `timings` telemetrisi ve `profile_stats.db` deposu.
 
+use minus_core::Locked as _;
 use minus_core::now_ms;
 use minus_memory::{open_sqlite_ro, with_db_write};
 use rusqlite::params;
@@ -141,12 +142,12 @@ impl ProfileStatsStore {
         let set = INIT_DBS.get_or_init(|| Mutex::new(HashSet::new()));
         let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let non_empty = std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false);
-        if non_empty && set.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+        if non_empty && set.locked().contains(&key) {
             return Ok(());
         }
         Self::ensure_schema(path)?;
         let final_key = std::fs::canonicalize(path).unwrap_or(key);
-        set.lock().unwrap_or_else(|e| e.into_inner()).insert(final_key);
+        set.locked().insert(final_key);
         Ok(())
     }
 
@@ -177,6 +178,10 @@ impl ProfileStatsStore {
     }
 
     pub fn record(&self, rec: &TurnStatRecord) -> Result<(), String> {
+        // Yanıt üretmeden durdurulan tur ölçüm değildir; sıfırları ortalamaları düşürür.
+        if rec.prompt_tokens + rec.completion_tokens == 0 {
+            return Ok(());
+        }
         Self::ensure_schema_once(&self.db_path)?;
         let ttft_ms = finite_non_neg(rec.ttft_ms).unwrap_or(0.0);
         let decode_tps = finite_non_neg(rec.decode_tps).unwrap_or(0.0);
@@ -261,7 +266,7 @@ impl ProfileStatsStore {
         let mut by_model = Vec::new();
         match conn.prepare(
             "SELECT model, backend, COUNT(*) AS runs,
-                    AVG(decode_tps), AVG(ttft_ms), AVG(cache_hit_pct),
+                    AVG(NULLIF(decode_tps, 0)), AVG(NULLIF(ttft_ms, 0)), AVG(cache_hit_pct),
                     SUM(prompt_tokens), SUM(completion_tokens),
                     SUM(tool_calls), SUM(tool_healed), SUM(tool_errors)
              FROM turn_stats GROUP BY model, backend ORDER BY runs DESC",
@@ -413,6 +418,24 @@ mod tests {
         assert_eq!(rec["tool_calls"].as_i64(), Some(2));
         assert_eq!(rec["tool_healed"].as_i64(), Some(1));
         assert_eq!(rec["tool_errors"].as_i64(), Some(0));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn an_empty_turn_is_not_counted_and_an_unmeasured_speed_does_not_lower_the_average() {
+        let tmp = std::env::temp_dir().join(format!("minus-telem-empty-{}", now_ms()));
+        let store = ProfileStatsStore::new(&tmp);
+        let turn = |tokens: u64, tps: f64| TurnStatRecord {
+            session_id: "s".into(), model: "m".into(), backend: "strata".into(), prompt_tokens: tokens, cached_tokens: 0,
+            completion_tokens: tokens, ttft_ms: 10.0, decode_tps: tps, cache_hit_pct: 0.0, tool_calls: 0, tool_healed: 0,
+            tool_errors: 0, client: "test".into(),
+        };
+        for rec in [turn(0, 0.0), turn(5, 0.0), turn(5, 40.0)] {
+            store.record(&rec).unwrap();
+        }
+        let sum = store.summary(10);
+        assert_eq!(sum["by_model"][0]["runs"], 2);
+        assert_eq!(sum["by_model"][0]["avg_decode_tps"].as_f64(), Some(40.0));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

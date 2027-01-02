@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::env;
 
 /// Minus'un kendi ad alanları; bu adla kaydedilen dış sunucunun araçları çağrılamaz.
-pub const RESERVED_SERVER_NAMES: &[&str] = &["core", "memory", "notes", "web", "unity", "terminator"];
+pub const RESERVED_SERVER_NAMES: &[&str] = &["core", "memory", "notes", "web", "unity"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

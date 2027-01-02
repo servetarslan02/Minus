@@ -2,12 +2,13 @@
 //! bir sonuç döner. Ara okumalar ana bağlama girmez. Yetkisi ana ajandan dardır: yazamaz, komut
 //! çalıştıramaz, yeni alt ajan açamaz; web kapalıysa onun web araçları da kapalıdır.
 
+use minus_core::tool_names as tool;
 use super::tool_runner::{fetch_web_page, is_network_tool, run_rag_search_tool, sanitize_untrusted_boundary_tags};
 use super::*;
 
 const SYSTEM: &str = "Sen izole bir Minus alt-ajanısın. Görevi verilen salt okunur araçlarla kendin araştır; dosya değiştiremez, komut çalıştıramazsın. Bitince yalnızca sonucu kısa, net ve yapılandırılmış olarak yaz: dayandığın dosya yollarını ve satır numaralarını belirt, bulamadığını söyle, tahmini tahmin diye yaz.";
 const WRAP_UP: &str = "[SINIR] Araç hakkın bitti. Yeni araç çağırma; şimdiye kadar bulduklarınla sonucu yaz, eksik kalanı belirt.";
-const TOOLS: [&str; 7] = ["read_file", "search_files", "find_files", "list_directory", "rag_search", "web_search", "web_fetch_content"];
+const TOOLS: [&str; 7] = [tool::READ_FILE, tool::SEARCH_FILES, tool::FIND_FILES, tool::LIST_DIRECTORY, tool::RAG_SEARCH, tool::WEB_SEARCH, tool::WEB_FETCH_CONTENT];
 const MAX_ROUNDS: usize = 15;
 const MAX_CALLS_PER_ROUND: usize = 8;
 const TOTAL_LIMIT: Duration = Duration::from_secs(900);
@@ -135,8 +136,8 @@ impl Subagent<'_> {
         let started = std::time::Instant::now();
         let work = async {
             match name.as_str() {
-                "rag_search" => run_rag_search_tool(self.state, &args, started).await.combined,
-                "web_fetch_content" => fetch_web_page(&args).await.unwrap_or_else(|e| e),
+                tool::RAG_SEARCH => run_rag_search_tool(self.state, &args, started).await.combined,
+                tool::WEB_FETCH_CONTENT => fetch_web_page(&args).await.unwrap_or_else(|e| e),
                 _ => {
                     let (state, session, tool, args) = (self.state.clone(), self.session_id.to_string(), name.clone(), args.clone());
                     tokio::task::spawn_blocking(move || execute_agent_tool_with_ctx(&state, Some(&session), &tool, &args).combined)

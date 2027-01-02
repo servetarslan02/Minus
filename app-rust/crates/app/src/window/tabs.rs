@@ -8,7 +8,7 @@ pub const DEFAULT_HOME_URL: &str = "http://127.0.0.1:8765/browser-home";
 
 pub fn default_home_url() -> String {
     let port = crate::server::actual_web_port().unwrap_or(8765);
-    format!("http://127.0.0.1:{port}/browser-home")
+    format!("{}/browser-home", minus_core::local_url(port))
 }
 /// Yerleşik otomatik çerez/GDPR/KVKK engelleyici + kozmetik reklam gizleyici + pasif konsol/ağ izleyici.
 pub(super) const COOKIE_CONSENT_AUTO_DISMISS_JS: &str = r#"
@@ -225,13 +225,21 @@ pub enum WindowCmd {
     /// Model bu sohbette bilgisayarı kullanmaya başladı.
     PcUse { sid: String },
     PcPanel(super::PanelAsk),
+    /// Ana görünümün tarayıcı süreci öldü.
+    ViewLost,
+    /// Uzun süredir kapalı duran tarayıcı panelinin sayfalarını bellekten atar.
+    TrimBrowser,
 }
 
 /// Sekmenin adı ve yüklenme durumu burada tutulmaz; onların tek yeri `TabSummary` listesidir.
 pub(super) struct NativeTab {
     pub(super) id: u32,
     pub(super) url: String,
-    pub(super) webview: wry::WebView,
+    /// Henüz açılmamış ya da bellekten atılmış sekmede yoktur; sekme seçilince kurulur.
+    pub(super) webview: Option<wry::WebView>,
+    pub(super) downloads: std::rc::Rc<std::cell::Cell<u32>>,
+    /// Kişi bu sayfaya bir şey yazdı; yazdığı kaybolmasın diye sayfa bellekten atılmaz.
+    pub(super) typed: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 #[derive(Clone, Debug)]
@@ -377,7 +385,7 @@ pub(super) fn is_main_minus_ui_url(url: &str) -> bool {
             false
         }
     };
-    let prefix_ip = format!("http://127.0.0.1:{port}");
+    let prefix_ip = minus_core::local_url(port);
     let prefix_lh = format!("http://localhost:{port}");
     !is_home_url(url) && (matches_origin(&prefix_ip) || matches_origin(&prefix_lh))
 }
@@ -435,23 +443,24 @@ pub(super) fn set_tab_title_in_snapshot(tab_id: u32, title: &str) {
 }
 
 /// Aynı sayfada kalan sekmenin adını ve yüklenme durumunu korur, adresi değişeni yeniden kurar.
-fn summarize(previous: &[TabSummary], id: u32, url: &str) -> TabSummary {
+fn summarize(previous: &[TabSummary], id: u32, url: &str, loaded: bool) -> TabSummary {
     previous
         .iter()
         .find(|t| t.id == id && t.url == url)
         .cloned()
+        .map(|t| TabSummary { loading: t.loading && loaded, ..t })
         .unwrap_or_else(|| TabSummary {
             id,
             url: url.to_string(),
             title: short_title_from_url(url),
-            loading: !is_home_url(url),
+            loading: loaded && !is_home_url(url),
         })
 }
 
 pub(super) fn sync_tabs_snapshot(active_id: u32, tabs: &[NativeTab]) {
     let active_url = tabs.iter().find(|t| t.id == active_id).map(|t| t.url.clone());
     if let Ok(mut g) = native_tabs_snapshot_store().lock() {
-        let list: Vec<TabSummary> = tabs.iter().map(|t| summarize(&g.1, t.id, &t.url)).collect();
+        let list: Vec<TabSummary> = tabs.iter().map(|t| summarize(&g.1, t.id, &t.url, t.webview.is_some())).collect();
         save_tabs_to_disk(active_id, &list);
         *g = (active_id, list);
     }
@@ -530,11 +539,12 @@ mod tests {
     #[test]
     fn summarize_keeps_title_and_loading_only_while_the_page_is_the_same() {
         let old = [TabSummary { id: 3, url: "https://a.test/".into(), title: "A sitesi".into(), loading: false }];
-        let same = summarize(&old, 3, "https://a.test/");
+        let same = summarize(&old, 3, "https://a.test/", true);
         assert_eq!((same.title.as_str(), same.loading), ("A sitesi", false));
-        let moved = summarize(&old, 3, "https://b.test/");
+        let moved = summarize(&old, 3, "https://b.test/", true);
         assert_eq!((moved.title.as_str(), moved.loading), ("b.test", true));
-        assert!(!summarize(&old, 4, DEFAULT_HOME_URL).loading);
+        assert!(!summarize(&old, 4, DEFAULT_HOME_URL, true).loading);
+        assert!(!summarize(&old, 4, "https://c.test/", false).loading);
     }
 
     #[test]

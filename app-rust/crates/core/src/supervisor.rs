@@ -1,11 +1,12 @@
 //! Minus'un adla yönettiği uzun ömürlü alt süreçler (motorlar, ses sunucuları, tünel).
 
+use crate::Locked;
 use crate::process::{assign_child_to_global_job, terminate_tree, wait_exit};
 use crate::self_kill_guard;
 use std::{
     collections::BTreeMap,
     process::{Child, ExitStatus},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -69,7 +70,7 @@ impl ProcessSupervisor {
     }
 
     fn children(&self) -> MutexGuard<'_, BTreeMap<String, Tracked>> {
-        self.children.lock().unwrap_or_else(PoisonError::into_inner)
+        self.children.locked()
     }
 
     /// Süreci adıyla kaydeder; aynı adlı eskisi varsa kapatılır. `kill_on_close` süreci Minus'un

@@ -45,7 +45,7 @@ cd Minus
 
 - **`data/qwen4.yaml`:** Model sağlayıcıları (Strata / yerel llama-server) ve bağlam penceresi ayarları.
 - **`data/modeller.ini`:** `llama-server` kullanıyorsanız yerel `.gguf` model yollarınızı bu dosyada belirtin.
-- **`data/mcps.json`:** Harici MCP sunucuları (`chrome-devtools`, `context7`, `shadcn`, `magicui`, `terminator`).
+- **`data/mcps.json`:** Harici MCP sunucuları (`chrome-devtools`, `context7`, `shadcn`, `magicui`).
 - **`data/beceriler/`:** `@beceri-adi` ile çağrılabilen modüler beceriler.
 
 ## Gizlilik

@@ -1,5 +1,6 @@
 //! Canlı API trafik müfettişi (`ApiMonitor`) ve Replay deposu.
 
+use minus_core::Locked as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -29,6 +30,20 @@ fn find_ascii_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
 fn redact_secrets_in_str(s: &str) -> String {
     let mut out = s.to_string();
 
+    redact_pem_blocks(&mut out);
+
+    redact_url_credentials(&mut out);
+
+    redact_prefixed_keys(&mut out);
+
+    redact_jwts(&mut out);
+
+    redact_auth_schemes(&mut out);
+    out
+}
+
+/// PEM özel anahtar blokları (kapalı ya da kesik).
+fn redact_pem_blocks(out: &mut String) {
     // PEM özel anahtar blokları (kapalı veya kesik/unclosed)
     let mut pem_search = 0usize;
     while let Some(rel) = out[pem_search..].find("-----BEGIN ") {
@@ -50,7 +65,10 @@ fn redact_secrets_in_str(s: &str) -> String {
             break;
         }
     }
+}
 
+/// Adresteki `user:pass@` bölümü.
+fn redact_url_credentials(out: &mut String) {
     // URL user:pass@host kimlik bilgileri
     let mut url_search = 0usize;
     while let Some(rel) = out[url_search..].find("://") {
@@ -69,7 +87,10 @@ fn redact_secrets_in_str(s: &str) -> String {
         }
         url_search = auth_start;
     }
+}
 
+/// Bilinen ön ekli API anahtarları.
+fn redact_prefixed_keys(out: &mut String) {
     for prefix in [
         "sk-ant-",
         "sk-proj-",
@@ -116,7 +137,10 @@ fn redact_secrets_in_str(s: &str) -> String {
             }
         }
     }
+}
 
+/// Çıplak JWT (`eyJ...`) belirteçleri.
+fn redact_jwts(out: &mut String) {
     // Çıplak JWT (`eyJ...<dot>...`) tokenlarını maskele
     let mut jwt_search = 0usize;
     while let Some(rel) = out[jwt_search..].find("eyJ") {
@@ -133,11 +157,14 @@ fn redact_secrets_in_str(s: &str) -> String {
             jwt_search = end.max(start + 3).min(out.len());
         }
     }
+}
 
+/// `Bearer|Basic|Token <belirteç>` kalıpları, büyük-küçük harfe bakmadan.
+fn redact_auth_schemes(out: &mut String) {
     // `Bearer <token>`, `Basic <token>`, `Token <token>` kalıplarını tek geçişli ASCII case-insensitive maskele
     for scheme in ["bearer ", "basic ", "token "] {
         let mut b_search = 0usize;
-        while let Some(pos) = find_ascii_ci(&out, scheme, b_search) {
+        while let Some(pos) = find_ascii_ci(out, scheme, b_search) {
             let tok_start = pos + scheme.len();
             let tok_end = out[tok_start..]
                 .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '=')))
@@ -151,7 +178,6 @@ fn redact_secrets_in_str(s: &str) -> String {
             }
         }
     }
-    out
 }
 
 const MAX_JSON_REDACT_DEPTH: usize = 64;
@@ -275,7 +301,7 @@ impl ApiMonitor {
                 }));
             }
         }
-        let mut q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = self.entries.locked();
         if q.len() >= self.max_entries {
             q.pop_front();
         }
@@ -284,7 +310,7 @@ impl ApiMonitor {
 
     /// Özet listeyi döner; büyük `replay_payload` alanları `/api/monitor/replay/{id}` için saklanır.
     pub fn list(&self, limit: usize) -> Vec<ApiTraceEntry> {
-        let q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let q = self.entries.locked();
         q.iter()
             .rev()
             .take(limit)
@@ -297,7 +323,7 @@ impl ApiMonitor {
     }
 
     pub fn get_replay(&self, id: &str) -> Option<Value> {
-        let q = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let q = self.entries.locked();
         q.iter()
             .rev()
             .find(|e| e.id == id)

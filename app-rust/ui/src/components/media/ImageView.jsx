@@ -1,11 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Columns2, Copy, FolderOpen, Globe, Image, ImageOff, Images, Maximize2, MoreHorizontal } from "lucide-react";
-import { PanelButton, PanelMenu } from "../SidePanel.jsx";
+import { PanelButton, PanelMenu } from "../drawers/SidePanel.jsx";
 import { onThisPc, revealFile, useFile } from "./files.js";
 import Lightbox from "./Lightbox.jsx";
 import MediaCard, { BigButton, CopyButton, FileMenu, MediaError, useBig, useTell } from "./MediaCard.jsx";
-import { copyImage, copyText } from "../../utils/clipboard.js";
-import { basenameOf } from "../../utils/media.js";
+import { copyImage, copyText } from "../../utils/files/clipboard.js";
+import { basenameOf } from "../../utils/files/media.js";
 
 const MAX_HEIGHT = 440;
 const MAX_PIXELS = 300_000_000; // açılınca piksel başına 4 bayt tutar

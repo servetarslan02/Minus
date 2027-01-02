@@ -41,6 +41,7 @@ fn find_old(conn: &Connection, max_age_days: i64) -> SqlResult<Vec<(String, Stri
     .collect()
 }
 
+#[cfg(test)]
 /// Son yanıtı `max_age_days` günden eski, özeti çıkarılmış ve yıldızsız sohbetler.
 pub fn retention_find_old_sessions(session_db: &Path, max_age_days: i64) -> Vec<(String, String)> {
     if max_age_days <= 0 || !session_db.exists() {
@@ -49,6 +50,7 @@ pub fn retention_find_old_sessions(session_db: &Path, max_age_days: i64) -> Vec<
     open_sqlite_ro(session_db).and_then(|conn| find_old(&conn, max_age_days)).unwrap_or_default()
 }
 
+#[cfg(test)]
 pub fn retention_clean_sessions(session_db: &Path, backup_dir: &Path, max_age_days: i64, dry_run: bool) -> Value {
     retention_clean_sessions_excluding(session_db, backup_dir, max_age_days, dry_run, &HashSet::new())
 }

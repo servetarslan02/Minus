@@ -1,5 +1,6 @@
 //! Çalışan motorun seçimi (`EngineRouter`) ve öncelikli istek kabulü.
 
+use minus_core::Locked as _;
 use minus_core::AppPaths;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -82,7 +83,7 @@ async fn probe_endpoint_health(base_url: &str) -> bool {
     }
     let key = base_url.trim_end_matches('/').to_string();
     {
-        let cache = health_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let cache = health_cache().locked();
         if let Some((ts, alive)) = cache.get(&key)
             && ts.elapsed() < HEALTH_CACHE_TTL
         {
@@ -99,7 +100,7 @@ async fn probe_endpoint_health(base_url: &str) -> bool {
         }
         Err(_) => false,
     };
-    let mut cache = health_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = health_cache().locked();
     cache.insert(key, (Instant::now(), alive));
     alive
 }
@@ -161,10 +162,6 @@ impl AdmissionController {
             high_waiting: AtomicUsize::new(0),
             high_drained: Notify::new(),
         })
-    }
-
-    pub fn should_preempt_low(&self) -> bool {
-        self.high_waiting.load(Ordering::Acquire) > 0
     }
 
     pub async fn acquire_high(self: &Arc<Self>) -> Result<AdmissionPermit, &'static str> {
@@ -229,7 +226,6 @@ mod tests {
         });
 
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(ctrl.should_preempt_low());
 
         let c_low = ctrl.clone();
         let o_low = order.clone();

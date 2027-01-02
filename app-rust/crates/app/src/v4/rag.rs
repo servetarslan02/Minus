@@ -88,10 +88,7 @@ pub async fn api_rag_embed_config_post(
             "local" => "local",
             "disabled" => "disabled",
             other => {
-                return Json(json!({
-                    "ok": false,
-                    "error": format!("Geçersiz sağlayıcı modu: {other}")
-                }));
+                return Json(minus_core::fail(format!("Geçersiz sağlayıcı modu: {other}")));
             }
         };
         cfg.provider = norm.to_string();
@@ -101,10 +98,7 @@ pub async fn api_rag_embed_config_post(
         if !trimmed.is_empty()
             && let Err(err) = minus_rag::validate_cloud_embed_url(trimmed)
         {
-            return Json(json!({
-                "ok": false,
-                "error": err
-            }));
+            return Json(minus_core::fail(err));
         }
         cfg.api_url = trimmed.to_string();
     }
@@ -125,10 +119,7 @@ pub async fn api_rag_embed_config_post(
     if let Some(acc) = body.get("cf_account_id").and_then(|v| v.as_str())
         && !acc.trim().is_empty() {
             if !minus_rag::is_valid_cf_account_id(acc) {
-                return Json(json!({
-                    "ok": false,
-                    "error": "Geçersiz Cloudflare Account ID: yalnızca harf, rakam, '_' ve '-' (en fazla 64 karakter) kullanılabilir."
-                }));
+                return Json(minus_core::fail("Geçersiz Cloudflare Account ID: yalnızca harf, rakam, '_' ve '-' (en fazla 64 karakter) kullanılabilir."));
             }
             cfg.cf_account_id = acc.trim().to_string();
         }
@@ -151,7 +142,7 @@ pub async fn api_rag_embed_config_post(
             "gemini_env_keys_count": discover_gemini_keys(&cfg).len(),
             "cloudflare_env_ready": !discover_cloudflare_accounts(&cfg).is_empty()
         })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
+        Err(e) => Json(minus_core::fail(e)),
     }
 }
 
@@ -170,7 +161,7 @@ pub async fn api_rag_embed_control(
             let sup = state.supervisor.clone();
             let res = tokio::task::spawn_blocking(move || start_embedding_server(&paths, &sup))
                 .await
-                .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+                .unwrap_or_else(|e| minus_core::fail(e.to_string()));
             Json(res)
         }
         "stop" => {
@@ -189,7 +180,7 @@ pub async fn api_rag_embed_control(
                 "port": DEFAULT_EMBED_PORT
             }))
         }
-        _ => Json(json!({ "ok": false, "error": "Sadece start veya stop desteklenir." })),
+        _ => Json(minus_core::fail("Sadece start veya stop desteklenir.")),
     }
 }
 
@@ -201,11 +192,11 @@ pub async fn api_rag_ingest(
     let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
     if text.len() > MAX_INGEST_BYTES {
-        return Json(json!({ "ok": false, "error": "Metin 2 MB RAG ingest sınırını aşıyor." }));
+        return Json(minus_core::fail("Metin 2 MB RAG ingest sınırını aşıyor."));
     }
     match RagStore::new(&state.paths.data_dir).ingest(path, "api", text, now_ms()).await {
         Ok(done) => Json(json!({ "ok": true, "path": done.path, "chunks_added": done.chunks, "embedding_mode": done.mode, "embedding_dim": done.dim })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
+        Err(e) => Json(minus_core::fail(e)),
     }
 }
 
@@ -236,28 +227,28 @@ pub async fn api_rag_sync_folder(
 ) -> Json<Value> {
     let dir = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
     if dir.is_empty() {
-        return Json(json!({ "ok": false, "error": "Klasör yolu boş." }));
+        return Json(minus_core::fail("Klasör yolu boş."));
     }
     let raw_pb = PathBuf::from(dir);
     let cand = if raw_pb.is_absolute() { raw_pb } else { state.paths.root.join(raw_pb) };
     if crate::server::is_protected_windows_path(&cand) {
-        return Json(json!({ "ok": false, "error": "Korumalı veya geçersiz klasör yolu indekslenemez." }));
+        return Json(minus_core::fail("Korumalı veya geçersiz klasör yolu indekslenemez."));
     }
     if let Ok(meta) = std::fs::symlink_metadata(&cand)
         && meta.file_type().is_symlink()
     {
-        return Json(json!({ "ok": false, "error": "Sembolik bağ (symlink) klasör indekslenemez." }));
+        return Json(minus_core::fail("Sembolik bağ (symlink) klasör indekslenemez."));
     }
     let Ok(canon_dir) = std::fs::canonicalize(&cand) else {
-        return Json(json!({ "ok": false, "error": "Klasör bulunamadı." }));
+        return Json(minus_core::fail("Klasör bulunamadı."));
     };
     if crate::server::is_protected_windows_path(&canon_dir) {
-        return Json(json!({ "ok": false, "error": "Korumalı sistem klasörü indekslenemez." }));
+        return Json(minus_core::fail("Korumalı sistem klasörü indekslenemez."));
     }
     let rag = RagStore::new(&state.paths.data_dir);
     match rag.sync_folder_async(&canon_dir).await {
         Ok(v) => Json(v),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
+        Err(e) => Json(minus_core::fail(e)),
     }
 }
 

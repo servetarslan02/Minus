@@ -187,7 +187,7 @@ pub fn index_tools(db: &Path, server: &str, tools: &[Value]) -> Result<usize, St
     if named.is_empty() {
         return Ok(0);
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    let now = minus_core::since_epoch(std::time::SystemTime::now()).as_secs_f64();
     with_db_write(db, |conn| {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS araclar(ns TEXT, ad TEXT, baslik TEXT, aciklama TEXT, semajson TEXT, kategori TEXT, guncelleme REAL, PRIMARY KEY(ns, ad));",

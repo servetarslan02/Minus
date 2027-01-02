@@ -1,3 +1,4 @@
+use crate::v4::has_symlink_ancestor;
 use axum::{
     extract::{Path as AxumPath, State},
     http::StatusCode,
@@ -41,25 +42,6 @@ pub async fn api_rag_archive_sessions(
 }
 
 const MAX_RAG_PLAIN_TEXT_BYTES: u64 = 8 * 1024 * 1024;
-
-fn has_symlink_ancestor(p: &std::path::Path, stop_at: &std::path::Path) -> bool {
-    let mut cur = p;
-    loop {
-        if let Ok(meta) = std::fs::symlink_metadata(cur)
-            && meta.file_type().is_symlink()
-        {
-            return true;
-        }
-        if cur == stop_at {
-            break;
-        }
-        match cur.parent() {
-            Some(parent) if parent != cur => cur = parent,
-            _ => break,
-        }
-    }
-    false
-}
 
 fn validate_and_extract_rag_ingest_file(
     raw_path: &str,
@@ -121,7 +103,7 @@ fn validate_and_extract_rag_ingest_file(
             decode_text(&buf).ok_or_else(|| "Dosya metin değil; yalnızca metin, PDF, Word, Excel, PowerPoint ve resim dosyaları eklenebilir.".to_string())
         }
     }?;
-    let mtime_ms = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
+    let mtime_ms = meta.modified().ok().map_or(0, |t| minus_core::since_epoch(t).as_millis() as i64);
     Ok((minus_rag::plain_path(&canon), text, mtime_ms))
 }
 
@@ -131,7 +113,7 @@ pub async fn api_rag_ingest_file(
 ) -> Json<Value> {
     let path_str = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if path_str.is_empty() {
-        return Json(json!({ "ok": false, "error": "Dosya yolu gerekli." }));
+        return Json(minus_core::fail("Dosya yolu gerekli."));
     }
     let path_for_read = path_str.clone();
     let root = state.paths.root.clone();
@@ -152,10 +134,10 @@ pub async fn api_rag_ingest_file(
                     }
                     Json(json!({ "ok": true, "path": path_str, "chunks_added": done.chunks, "embedding_mode": done.mode }))
                 }
-                Err(e) => Json(json!({ "ok": false, "error": e })),
+                Err(e) => Json(minus_core::fail(e)),
             }
         }
-        Err(e) => Json(json!({ "ok": false, "error": e })),
+        Err(e) => Json(minus_core::fail(e)),
     }
 }
 
@@ -166,7 +148,7 @@ pub async fn api_library_list(State(state): State<Arc<AppState>>) -> Response {
         .unwrap_or_else(|e| Err(e.to_string()));
     match res {
         Ok(templates) => Json(json!({ "ok": true, "templates": templates })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+        Err(e) => crate::server::api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -186,7 +168,7 @@ pub async fn api_library_add(
         .unwrap_or_else(|e| Err(e.to_string()));
     match res {
         Ok(id) => Json(json!({ "ok": true, "id": id })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+        Err(e) => crate::server::api_error(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -195,11 +177,7 @@ pub async fn api_library_delete(
     AxumPath(id): AxumPath<i64>,
 ) -> Response {
     if id <= 0 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Geçersiz şablon kimliği (id > 0 olmalı)." })),
-        )
-            .into_response();
+        return crate::server::api_error(StatusCode::BAD_REQUEST, "Geçersiz şablon kimliği (id > 0 olmalı).");
     }
     let data_dir = state.paths.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || LibraryStore::new(&data_dir).delete_template(id))
@@ -207,7 +185,7 @@ pub async fn api_library_delete(
         .unwrap_or_else(|e| Err(e.to_string()));
     match res {
         Ok(removed) => Json(json!({ "ok": true, "removed": removed })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+        Err(e) => crate::server::api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -218,7 +196,7 @@ pub async fn api_characters_list(State(state): State<Arc<AppState>>) -> Response
         .unwrap_or_else(|e| Err(e.to_string()));
     match res {
         Ok(characters) => Json(json!({ "ok": true, "characters": characters })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+        Err(e) => crate::server::api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -234,7 +212,7 @@ pub async fn api_characters_upsert(
         .unwrap_or_else(|e| Err(e.to_string()));
     match res {
         Ok(id) => Json(json!({ "ok": true, "id": id })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+        Err(e) => crate::server::api_error(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -243,11 +221,7 @@ pub async fn api_characters_delete(
     AxumPath(id): AxumPath<i64>,
 ) -> Response {
     if id <= 0 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Geçersiz karakter kimliği (id > 0 olmalı)." })),
-        )
-            .into_response();
+        return crate::server::api_error(StatusCode::BAD_REQUEST, "Geçersiz karakter kimliği (id > 0 olmalı).");
     }
     let data_dir = state.paths.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || CharacterStore::new(&data_dir).delete(id))
@@ -255,7 +229,7 @@ pub async fn api_characters_delete(
         .unwrap_or_else(|e| Err(e.to_string()));
     match res {
         Ok(removed) => Json(json!({ "ok": true, "removed": removed })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+        Err(e) => crate::server::api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -264,11 +238,7 @@ pub async fn api_queue_list(
     AxumPath(sid): AxumPath<String>,
 ) -> Response {
     if !is_valid_queue_sid(&sid) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Geçersiz oturum kimliği (sid)." })),
-        )
-            .into_response();
+        return crate::server::api_error(StatusCode::BAD_REQUEST, "Geçersiz oturum kimliği (sid).");
     }
     let data_dir = state.paths.data_dir.clone();
     let items = tokio::task::spawn_blocking(move || {
@@ -285,26 +255,14 @@ pub async fn api_queue_enqueue(
     Json(body): Json<Value>,
 ) -> Response {
     if !is_valid_queue_sid(&sid) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Geçersiz oturum kimliği (sid)." })),
-        )
-            .into_response();
+        return crate::server::api_error(StatusCode::BAD_REQUEST, "Geçersiz oturum kimliği (sid).");
     }
     let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if content.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Kuyruk mesajı boş olamaz." })),
-        )
-            .into_response();
+        return crate::server::api_error(StatusCode::BAD_REQUEST, "Kuyruk mesajı boş olamaz.");
     }
     if content.chars().count() > MAX_QUEUE_CONTENT_CHARS {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Kuyruk mesajı uzunluk üst sınırını aşıyor." })),
-        )
-            .into_response();
+        return crate::server::api_error(StatusCode::BAD_REQUEST, "Kuyruk mesajı uzunluk üst sınırını aşıyor.");
     }
     let data_dir = state.paths.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
@@ -329,7 +287,7 @@ pub async fn api_queue_enqueue(
     .unwrap_or_else(|e| Err(e.to_string()));
     match res {
         Ok((id, item)) => Json(json!({ "ok": true, "id": id, "item": item })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+        Err(e) => crate::server::api_error(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -338,11 +296,7 @@ pub async fn api_queue_pop(
     AxumPath(sid): AxumPath<String>,
 ) -> Response {
     if !is_valid_queue_sid(&sid) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Geçersiz oturum kimliği (sid)." })),
-        )
-            .into_response();
+        return crate::server::api_error(StatusCode::BAD_REQUEST, "Geçersiz oturum kimliği (sid).");
     }
     let data_dir = state.paths.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
@@ -362,11 +316,7 @@ pub async fn api_queue_delete(
     AxumPath((sid, item_id)): AxumPath<(String, i64)>,
 ) -> Response {
     if !is_valid_queue_sid(&sid) || item_id <= 0 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "Geçersiz oturum veya kuyruk öğesi kimliği." })),
-        )
-            .into_response();
+        return crate::server::api_error(StatusCode::BAD_REQUEST, "Geçersiz oturum veya kuyruk öğesi kimliği.");
     }
     let data_dir = state.paths.data_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
@@ -377,7 +327,7 @@ pub async fn api_queue_delete(
     match res {
         Ok(true) => Json(json!({ "ok": true, "id": item_id, "cancelled": true })).into_response(),
         Ok(false) => Json(json!({ "ok": false, "id": item_id, "cancelled": false, "error": "Kuyruk öğesi bu oturumda bulunamadı." })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+        Err(e) => crate::server::api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 

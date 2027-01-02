@@ -1,6 +1,7 @@
 //! Yerel GGUF Embedding Sunucusu (`llama-server.exe --embedding --port 18084 -ngl 0`).
 //! CPU'da çalışarak GPU VRAM'inden 0 MB harcar; `ProcessSupervisor` (Job Object) altında yönetilir.
 
+use minus_core::Locked as _;
 use minus_core::{port_open, user_env, AppPaths, ProcessSupervisor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -219,7 +220,7 @@ use std::os::windows::process::CommandExt;
 pub const DEFAULT_EMBED_PORT: u16 = 18084;
 
 pub fn embed_base_url() -> String {
-    format!("http://127.0.0.1:{DEFAULT_EMBED_PORT}")
+    minus_core::local_url(DEFAULT_EMBED_PORT)
 }
 
 /// Hugging Face önbelleğinde yerel embedding GGUF modelini otomatik bulur
@@ -248,8 +249,7 @@ pub fn find_local_embedding_gguf() -> Option<PathBuf> {
                 .filter(|p| p.is_dir())
         })
         .or_else(|| {
-            env::var("USERPROFILE")
-                .or_else(|_| env::var("HOME"))
+            minus_core::home_var()
                 .ok()
                 .map(|u| PathBuf::from(u).join(".cache").join("huggingface").join("hub"))
                 .filter(|p| p.is_dir())
@@ -335,17 +335,16 @@ pub fn start_embedding_server(paths: &AppPaths, supervisor: &Arc<ProcessSupervis
     static EMBED_START_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     let _guard = EMBED_START_LOCK
         .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .locked();
 
     if port_open(DEFAULT_EMBED_PORT) {
         return json!({ "ok": true, "already_running": true, "port": DEFAULT_EMBED_PORT });
     }
     if !paths.llama_server_exe.is_file() {
-        return json!({ "ok": false, "error": "llama-server.exe bulunamadı" });
+        return minus_core::fail("llama-server.exe bulunamadı");
     }
     let Some(gguf) = find_local_embedding_gguf() else {
-        return json!({ "ok": false, "error": "Yerel embedding GGUF modeli bulunamadı" });
+        return minus_core::fail("Yerel embedding GGUF modeli bulunamadı");
     };
 
     let _ = fs::create_dir_all(&paths.logs_dir);
@@ -377,7 +376,7 @@ pub fn start_embedding_server(paths: &AppPaths, supervisor: &Arc<ProcessSupervis
     .stdout(Stdio::null())
     .stderr(err_log);
     #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
+    cmd.creation_flags(minus_core::CREATE_NO_WINDOW);
 
     let mut path_parts: Vec<String> = Vec::new();
     if let Some(d) = paths.llama_server_exe.parent() {
@@ -420,7 +419,7 @@ pub fn start_embedding_server(paths: &AppPaths, supervisor: &Arc<ProcessSupervis
                 "error": "embed-server portu zaman aşımına uğradı; süreç sonlandırıldı."
             })
         }
-        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+        Err(e) => minus_core::fail(e.to_string()),
     }
 }
 

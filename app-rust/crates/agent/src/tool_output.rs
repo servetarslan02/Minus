@@ -1,6 +1,7 @@
 //! Araç çıktısının modele giden kısmını bağlam bütçesine göre sığdırır.
 //! Kaynağı zaten diskte olan okumalar satır sınırında sayfalanır; diğer büyük çıktılar dosyaya taşınır.
 
+use minus_core::tool_names as tool;
 use crate::context::offload_large_tool_output_with;
 use std::path::PathBuf;
 
@@ -15,7 +16,7 @@ const MAX_READ_CHARS: usize = 32_000;
 const MAX_OTHER_CHARS: usize = 16_000;
 
 fn is_source_read(tool: &str) -> bool {
-    matches!(tool, "read_file" | "read_skill" | "note_read")
+    matches!(tool, tool::READ_FILE | tool::READ_SKILL | "note_read")
 }
 
 /// Tek araç çağrısının bağlama yazabileceği azami karakter.
@@ -41,7 +42,7 @@ pub fn fit_tool_output(tool: &str, call_id: &str, raw: &str, budget: usize) -> (
         return (paginate(raw, budget), None);
     }
     // Derleme/test çıktısında sonuç ve hatalar sonda olur; arama/liste çıktısında baş daha değerlidir.
-    let tail_heavy = matches!(tool, "powershell" | "shell" | "view_background_job");
+    let tail_heavy = matches!(tool, tool::POWERSHELL | "shell" | tool::VIEW_BACKGROUND_JOB);
     offload_large_tool_output_with(tool, call_id, raw, budget, |safe| head_tail_lines(safe, budget, tail_heavy))
 }
 

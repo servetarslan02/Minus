@@ -1,0 +1,126 @@
+/* PDF ve Word */
+.pdf-scroll,
+.doc-scroll {
+  position: relative;
+  overflow: auto;
+  background: var(--bg-elevated);
+}
+.media-card[data-full] .pdf-scroll,
+.media-card[data-full] .doc-scroll,
+.media-card[data-full] .table-scroll,
+.media-card[data-full] .json-tree,
+.media-card[data-full] .slide-list,
+.media-expanded :is(.pdf-scroll, .doc-scroll, .table-scroll, .json-tree, .slide-list) {
+  flex: 1;
+  min-height: 0;
+}
+.pdf-scroll:focus-visible,
+.doc-scroll:focus-visible,
+.table-scroll:focus-visible,
+.json-tree:focus-visible,
+.slide-list:focus-visible {
+  outline-offset: -2px;
+}
+.pdf-page {
+  position: relative;
+  margin: 12px auto;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+}
+.pdf-page canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.pdf-page-error {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: #63636e;
+}
+/* Seçilebilir metin katmanı; ölçüler pdf.js'in TextLayer'ına aittir. */
+.pdf-text {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  line-height: 1;
+  text-align: initial;
+  transform-origin: 0 0;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+.pdf-text :is(span, br) {
+  position: absolute;
+  white-space: pre;
+  color: transparent;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+.pdf-text > :not(.markedContent),
+.pdf-text .markedContent span:not(.markedContent) {
+  --font-height: 0;
+  --scale-x: 1;
+  --rotate: 0deg;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+.pdf-text .markedContent {
+  display: contents;
+}
+.pdf-text ::selection {
+  background: rgba(59, 118, 246, 0.3);
+  color: transparent;
+}
+.media-pages {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+.media-pages input {
+  height: 24px;
+  margin: 0 4px 0 2px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-field);
+  text-align: center;
+  color: var(--text-primary);
+}
+.media-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 5px;
+  background: var(--border);
+}
+.sheet-tabs {
+  padding: 5px 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+.slide-list {
+  overflow: auto;
+}
+.slide-list li {
+  display: flex;
+  gap: 14px;
+  padding: 11px 14px;
+}
+.slide-list li + li {
+  border-top: 1px solid var(--border-subtle);
+}
+.slide-no {
+  width: 2ch;
+  flex-shrink: 0;
+  text-align: right;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.slide-list h4 {
+  font-weight: 600;
+}
+.slide-list p {
+  color: var(--text-secondary);
+}

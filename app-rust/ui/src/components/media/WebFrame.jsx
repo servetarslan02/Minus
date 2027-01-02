@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { MediaState } from "./MediaCard.jsx";
 import { api } from "../../api.js";
-import { injectSrcDocCsp } from "../../utils/safeHtml.js";
+import { injectSrcDocCsp } from "../../utils/chat/safeHtml.js";
 
 const TELL = `<script>(()=>{const tell=()=>parent.postMessage({minusHeight:Math.ceil(Math.max(document.body?document.body.scrollHeight:0,document.documentElement.getBoundingClientRect().height))},"*");new ResizeObserver(tell).observe(document.documentElement);addEventListener("load",tell);tell()})()</script>`;
 

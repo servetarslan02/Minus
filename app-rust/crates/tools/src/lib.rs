@@ -11,7 +11,6 @@ pub mod mcp_client;
 pub mod project_check;
 pub mod project_intel;
 pub mod sandbox;
-pub mod screen_capture;
 pub mod search;
 pub mod shell_watch;
 pub mod symbols;
@@ -170,50 +169,6 @@ pub fn write_text_file_safe(root: &Path, rel: &str, content: &str) -> Result<(),
     minus_core::write_atomic(&p, content.as_bytes()).map_err(|e| e.to_string())
 }
 
-/// `ekran_mcp.py` sabit politikası: tam boyut görüntü (2560x1600), kullanıcı kilidi kapalı.
-pub mod screen_policy {
-    pub const MAX_IMAGE_WIDTH: u32 = 2560;
-    pub const MAX_IMAGE_HEIGHT: u32 = 1600;
-    pub const USER_CONTROL_LOCK_ENABLED: bool = false;
-}
-
-/// `arac_sistemi/kopru.py` çekirdek eşleşme ve semantik önbellek kuralları.
-pub mod bridge {
-    use std::collections::BTreeSet;
-
-    /// `kopru.py`: `_SEMANTIK_ESIK = 0.40`
-    pub const SEMANTIC_CACHE_THRESHOLD: f64 = 0.40;
-
-    /// Token tabanlı Jaccard benzerliği (`kopru.py` semantik önbellek L2 katmanı).
-    /// Türkçe `İ/ı` normalizasyonu uygular ve Türkçe/İngilizce stopword'leri eler.
-    pub fn semantic_token_similarity(a: &str, b: &str) -> f64 {
-        const STOPWORDS: &[&str] = &[
-            "bir", "ve", "veya", "bu", "su", "şu", "için", "icin", "ile", "olan", "var", "yok",
-            "nasil", "nedir", "neden", "ama", "her", "daha", "cok", "gibi", "kadar", "de", "da",
-            "mi", "mu", "ne", "the", "and", "for", "with", "that", "this", "from", "are", "was",
-            "were", "you", "your", "what", "how", "why", "who", "can", "not", "is", "in", "on",
-            "to", "of", "at", "by", "or", "an", "as", "it", "be",
-        ];
-        let tokenize = |s: &str| -> BTreeSet<String> {
-            minus_memory::normalize_tr_lower(s)
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| w.chars().count() >= 2 && !STOPWORDS.contains(w))
-                .map(|w| w.to_string())
-                .collect()
-        };
-        let ta = tokenize(a);
-        let tb = tokenize(b);
-        if ta.is_empty() && tb.is_empty() {
-            return 1.0;
-        }
-        if ta.is_empty() || tb.is_empty() {
-            return 0.0;
-        }
-        let inter = ta.intersection(&tb).count() as f64;
-        let union = ta.union(&tb).count() as f64;
-        inter / union
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -244,22 +199,6 @@ mod tests {
     }
 
     #[test]
-    fn hooks_clean_screen_params_rules() {
-        let inp = json!({
-            "use_annotation": true,
-            "use_dom": true,
-            "use_ui_tree": false,
-            "mode": "None",
-            "text": "None"
-        });
-        let out = hooks::clean_screen_params("ekran.Snapshot", &inp);
-        assert_eq!(out["use_annotation"], json!(false));
-        assert_eq!(out["use_ui_tree"], json!(true));
-        assert_eq!(out["mode"], Value::Null);
-        assert_eq!(out["text"], json!("None"));
-    }
-
-    #[test]
     fn hooks_strip_ps_noise() {
         let raw = "Boom\nBoom\nAt line:1 char:1\n+ foo\n+ ~~~\n+ CategoryInfo : ObjectNotFound\n+ FullyQualifiedErrorId : CmdNotFound\n";
         let clean = hooks::strip_ps_error_noise(raw);
@@ -283,21 +222,6 @@ mod tests {
         assert_eq!(u, "https://example.com/foo/bar?a=1");
         assert_eq!(hooks::unwrap_redirect_param("/l/?uddg=foo%2Fbar%3Fa%3D1&rut=1"), "");
         assert_eq!(hooks::unwrap_redirect_param("/l/?uddg=javascript%3Aalert(1)"), "");
-    }
-
-    #[test]
-    fn bridge_semantic_and_alias_rules() {
-        let sim = bridge::semantic_token_similarity("ekran goruntusu al", "ekran goruntusu cek");
-        assert!(sim >= bridge::SEMANTIC_CACHE_THRESHOLD);
-    }
-
-    #[test]
-    fn screen_policy_constants() {
-        const {
-            assert!(screen_policy::MAX_IMAGE_WIDTH == 2560);
-            assert!(screen_policy::MAX_IMAGE_HEIGHT == 1600);
-            assert!(!screen_policy::USER_CONTROL_LOCK_ENABLED);
-        }
     }
 
     #[test]
@@ -345,8 +269,6 @@ mod tests {
         assert!(guard::check_command("vssadmin delete shadows /all /quiet").is_err());
         assert!(guard::check_command("Stop-Computer -Force").is_err());
         assert!(guard::check_command("Get-ChildItem -Path .").is_ok());
-        assert!(!tool_cache::is_readonly_shell_command("git status\nRemove-Item foo.txt"));
-        assert!(!tool_cache::is_readonly_shell_command("dir\r\ndel secret.txt"));
 
         let tmp = std::env::temp_dir().join(format!("minus_tools_p3_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -375,7 +297,7 @@ mod tests {
                         let k = format!("k_{i}_{j}");
                         tool_cache::put_cached(&db_c, &k, "web_search", "agent_web", &format!("rust sorgu {i} {j}"), "ok")
                             .expect("paralel put_cached SQLITE_BUSY vermemeli");
-                        let got = tool_cache::lookup_cached(&db_c, &k, "web_search", Some("agent_web"), None, 60.0);
+                        let got = tool_cache::get_cached(&db_c, &k, "web_search", 60.0);
                         assert_eq!(got.as_deref(), Some("ok"));
                     }
                 })
@@ -397,31 +319,14 @@ mod tests {
         assert_eq!(st_after["entries"], json!(0));
         assert_eq!(st_after["stat_rows"], json!(0), "clear_all istatistik satırlarını da sıfırlamalı");
 
-        // P0-3: ns-kapsamlı semantik L2 + tek istatistik kaydı (çift miss sayımı yok) + hassas dosya engeli
-        tool_cache::put_cached(&db, "k_ns_a", "memory_graph_query", "ns_a", "vulkan shader derleme", "SONUC_A").unwrap();
-        // Farklı namespace'ten semantik hit GELMEMELİ
-        assert!(tool_cache::lookup_cached(&db, "k_miss_b", "memory_graph_query", Some("ns_b"), Some("vulkan shader derleme"), 60.0).is_none());
-        // Aynı namespace'ten semantik hit GELMELİ ve tek istatistik yazmalı
-        let hit_a = tool_cache::lookup_cached(&db, "k_miss_a", "memory_graph_query", Some("ns_a"), Some("vulkan shader"), 60.0);
-        assert_eq!(hit_a.as_deref(), Some("SONUC_A"));
-        let st_ns = tool_cache::stats(&db);
-        assert_eq!(st_ns["semantic_hits"], json!(1));
-        assert_eq!(st_ns["misses"], json!(1), "L1 miss + L2 hit çift miss saymamalı");
-        assert!(!tool_cache::is_readonly_shell_command("get-content .env"));
-        assert!(!tool_cache::is_readonly_shell_command("cat ~/.ssh/id_rsa"));
-        assert!(!tool_cache::is_readonly_shell_command("type cloud-providers.json"));
-        assert!(tool_cache::is_readonly_shell_command("git status"));
 
         // P2-1: NaN / negatif TTL koruması (lookup reddeder, NaN/Inf prune hiçbir şeyi silmez)
-        assert!(tool_cache::lookup_cached(&db, "k_ns_a", "memory_graph_query", None, None, f64::NAN).is_none());
-        assert!(tool_cache::lookup_cached(&db, "k_ns_a", "memory_graph_query", None, None, -5.0).is_none());
+        tool_cache::put_cached(&db, "k_ns_a", "memory_graph_query", "ns_a", "vulkan shader derleme", "SONUC_A").unwrap();
+        assert!(tool_cache::get_cached(&db, "k_ns_a", "memory_graph_query", f64::NAN).is_none());
+        assert!(tool_cache::get_cached(&db, "k_ns_a", "memory_graph_query", -5.0).is_none());
         assert_eq!(tool_cache::prune_expired(&db, f64::NAN).unwrap(), 0);
         assert_eq!(tool_cache::prune_expired(&db, f64::INFINITY).unwrap(), 0);
         assert!(tool_cache::get_cached(&db, "k_ns_a", "memory_graph_query", 60.0).is_some(), "NaN/Inf prune taze kaydı silmemeli");
-
-        // P2-2: Stopword filtreli semantic_token_similarity
-        let unrelated_sim = bridge::semantic_token_similarity("bir dosya için ve", "bir resim için ve");
-        assert!(unrelated_sim < bridge::SEMANTIC_CACHE_THRESHOLD, "stopword'ler sahte semantik hit üretmemeli: {unrelated_sim}");
 
         // P1-2: Türkçe İ/ı eş anlamlı genişletme + kısa anahtar (len < 3) alt-string gürültü koruması
         let syn_path = tmp.join("data").join("veri").join("esanlam_sozcu.json");
@@ -689,66 +594,6 @@ mod tests {
     }
 
     #[test]
-    fn p2_13_screen_capture_case_insensitive_non_object_and_min_dim_cap() {
-        // 1. Nesne olmayan argümanlar (Null, Array, String) politikayı aşamamalı
-        for bad_arg in [Value::Null, json!([1, 2]), json!("null")] {
-            let out = screen_capture::enforce_screen_args("ekran.Snapshot", &bad_arg);
-            assert_eq!(out["max_width"], json!(2560));
-            assert_eq!(out["max_height"], json!(1600));
-            assert_eq!(out["user_control_lock"], json!(false));
-        }
-
-        // 2. Büyük/küçük harf duyarsız (ekran.snapshot / SCREENSHOT) hem clean_screen_params hem enforce_screen_args çalışmalı
-        let lower = screen_capture::enforce_screen_args(
-            "ekran.snapshot",
-            &json!({ "use_annotation": true, "use_dom": true, "use_ui_tree": false }),
-        );
-        assert_eq!(lower["use_annotation"], json!(false));
-        assert_eq!(lower["use_ui_tree"], json!(true));
-        assert_eq!(lower["max_width"], json!(2560));
-        assert_eq!(lower["user_control_lock"], json!(false));
-
-        let upper = screen_capture::enforce_screen_args("SCREENSHOT", &Value::Null);
-        assert_eq!(upper["max_width"], json!(2560));
-        assert_eq!(upper["max_height"], json!(1600));
-
-        // 3. Küçük istenen boyut zorla büyütülmemeli; tavan üstü boyut kırpılmalı; 0/negatif/string tavana düşmeli
-        let small = screen_capture::enforce_screen_args(
-            "ekran.Snapshot",
-            &json!({ "max_width": 800, "max_height": 600 }),
-        );
-        assert_eq!(small["max_width"], json!(800));
-        assert_eq!(small["max_height"], json!(600));
-
-        let float_small = screen_capture::enforce_screen_args(
-            "ekran.Snapshot",
-            &json!({ "max_width": 800.0, "max_height": 600.0 }),
-        );
-        assert_eq!(float_small["max_width"], json!(800));
-        assert_eq!(float_small["max_height"], json!(600));
-
-        let huge = screen_capture::enforce_screen_args(
-            "ekran.Screenshot",
-            &json!({ "max_width": 7680, "max_height": 4320 }),
-        );
-        assert_eq!(huge["max_width"], json!(2560));
-        assert_eq!(huge["max_height"], json!(1600));
-
-        let invalid = screen_capture::enforce_screen_args(
-            "ekran.Snapshot",
-            &json!({ "max_width": 0, "max_height": -5 }),
-        );
-        assert_eq!(invalid["max_width"], json!(2560));
-        assert_eq!(invalid["max_height"], json!(1600));
-
-        // 4. Ekran yakalama dışındaki araçlar nesne olmayan girdiyi bozmamalı
-        assert_eq!(
-            screen_capture::enforce_screen_args("ekran.Click", &Value::Null),
-            Value::Null
-        );
-    }
-
-    #[test]
     fn p2_14_cache_store_buffered_stats_flush_and_index_friendly_pruning() {
         let tmp = std::env::temp_dir().join(format!("minus_p2_14_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -761,7 +606,7 @@ mod tests {
         // 10 okuma -> bellek içi tamponda birikmeli (her okumada RW bağlantı açmamalı!)
         for _ in 0..10 {
             assert_eq!(
-                tool_cache::lookup_cached(&db, "k1", "web_search", Some("web"), None, 3600.0)
+                tool_cache::get_cached(&db, "k1", "web_search", 3600.0)
                     .as_deref(),
                 Some("sonuc1")
             );
@@ -781,7 +626,7 @@ mod tests {
         // STAT_FLUSH_BATCH_SIZE (32) okuma -> eşiğe ulaşınca otomatik tek batch flush
         for _ in 0..tool_cache::STAT_FLUSH_BATCH_SIZE {
             assert!(
-                tool_cache::lookup_cached(&db, "k1", "web_search", Some("web"), None, 3600.0)
+                tool_cache::get_cached(&db, "k1", "web_search", 3600.0)
                     .is_some()
             );
         }
@@ -797,7 +642,7 @@ mod tests {
         );
 
         // clear_all tamponda bekleyen istatistikleri de düşürmeli
-        let _ = tool_cache::lookup_cached(&db, "k1", "web_search", Some("web"), None, 3600.0);
+        let _ = tool_cache::get_cached(&db, "k1", "web_search", 3600.0);
         assert_eq!(tool_cache::pending_stat_count(&db), 1);
         tool_cache::clear_all(&db).unwrap();
         assert_eq!(tool_cache::pending_stat_count(&db), 0);
@@ -833,7 +678,7 @@ mod tests {
         }
         // 32 okuma ile batch flush + prune_stat_rows_locked tetikle
         for _ in 0..tool_cache::STAT_FLUSH_BATCH_SIZE {
-            let _ = tool_cache::lookup_cached(&db, "bulk_1034", "read_file", Some("fs"), None, 3600.0);
+            let _ = tool_cache::get_cached(&db, "bulk_1034", "read_file", 3600.0);
         }
         let st_stat_pruned = tool_cache::stats(&db);
         assert_eq!(

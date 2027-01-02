@@ -54,7 +54,7 @@ fn build_project_walker(root: &Path) -> WalkBuilder {
 /// Çalışma klasörünü tarayıp teknoloji yığını, dosya dağılımı ve manifest özetini çıkarır (0 ek VRAM).
 pub fn analyze_project(root: &Path) -> Value {
     if !root.is_dir() {
-        return json!({ "ok": false, "error": format!("Klasör bulunamadı: {}", root.display()) });
+        return minus_core::fail(format!("Klasör bulunamadı: {}", root.display()));
     }
     let mut ext_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut top_dirs: Vec<String> = Vec::new();
@@ -179,6 +179,47 @@ fn run_ast_grep_once(root: &Path, pattern: &str, lang: &str, target: &Path, max_
     }
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("Çalışma alanı kökü çözülemedi ({}): {e}", root.display()))?;
+    let canon_sg = find_ast_grep(root, &canon_root)?;
+    let search_path = fs::canonicalize(target)
+        .map_err(|e| format!("Arama yolu çözülemedi ({}): {e}", target.display()))?;
+    let mut cmd = Command::new(&canon_sg);
+    cmd.args(["run", "--pattern", pat, "--json=compact"]);
+    if !lang.trim().is_empty() {
+        cmd.args(["--lang", lang.trim()]);
+    }
+    cmd.arg("--").arg(&search_path);
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(minus_core::CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("sg.exe çalıştırma hatası: {e}"))?;
+    const MAX_AST_GREP_BYTES: usize = 8 * 1024 * 1024;
+    let stdout_thread = minus_core::drain_limited(child.stdout.take(), MAX_AST_GREP_BYTES);
+    let stderr_thread = minus_core::drain_limited(child.stderr.take(), MAX_AST_GREP_BYTES);
+    let status = minus_core::wait_with_deadline(&mut child, std::time::Duration::from_secs(20))
+        .map_err(|e| e.map_or_else(|| "ast-grep 20 sn zaman aşımına uğradı.".to_string(), |e| format!("sg.exe bekleme hatası: {e}")))?;
+    let (stdout_bytes, stdout_truncated) = stdout_thread.join().unwrap_or_default();
+    let (stderr_bytes, _) = stderr_thread.join().unwrap_or_default();
+    if !status.success() && status.code() != Some(1) {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        let detail = if stderr.is_empty() { "bilinmeyen hata" } else { &stderr };
+        return Err(format!("sg.exe hata kodu {:?}: {detail}", status.code()));
+    }
+    ast_grep_result(&stdout_bytes, stdout_truncated, &stderr_bytes, pat, max_matches, blocked)
+}
+
+/// Güvenilen dizinlerdeki ast-grep ikilisi; bağ ya da dizin dışı kabul edilmez.
+fn find_ast_grep(root: &Path, canon_root: &Path) -> Result<PathBuf, String> {
     let candidates: &[&str] = if cfg!(windows) {
         &["ast-grep.exe", "sg.exe"]
     } else {
@@ -196,7 +237,7 @@ fn run_ast_grep_once(root: &Path, pattern: &str, lang: &str, target: &Path, max_
     {
         trusted_roots.push(canon_exe_dir);
     }
-    trusted_roots.push(canon_root.clone());
+    trusted_roots.push(canon_root.to_path_buf());
 
     let mut found: Option<(PathBuf, PathBuf)> = None;
     'outer: for tr in &trusted_roots {
@@ -211,7 +252,7 @@ fn run_ast_grep_once(root: &Path, pattern: &str, lang: &str, target: &Path, max_
     }
     let Some((sg_exe, sg_trust_root)) = found else {
         let fallback = root.join("tools").join("ast-grep").join(candidates[candidates.len() - 1]);
-        return Err(format!("ast-grep kurulu değil ({}). Bunun yerine search_files kullan.", fallback.display()));
+        return Err(format!("ast-grep kurulu değil ({}). Bunun yerine search_files kullan; kendin kurmaya çalışma.", fallback.display()));
     };
     let sg_meta = fs::symlink_metadata(&sg_exe)
         .map_err(|e| format!("ast-grep meta verisi okunamadı: {e}"))?;
@@ -223,81 +264,15 @@ fn run_ast_grep_once(root: &Path, pattern: &str, lang: &str, target: &Path, max_
     if !canon_sg.starts_with(&sg_trust_root) {
         return Err("Güvenlik engeli: ast-grep ikilisi güvenilir dizin dışında.".into());
     }
-    let search_path = fs::canonicalize(target)
-        .map_err(|e| format!("Arama yolu çözülemedi ({}): {e}", target.display()))?;
-    let mut cmd = Command::new(&canon_sg);
-    cmd.args(["run", "--pattern", pat, "--json=compact"]);
-    if !lang.trim().is_empty() {
-        cmd.args(["--lang", lang.trim()]);
-    }
-    cmd.arg("--").arg(&search_path);
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("sg.exe çalıştırma hatası: {e}"))?;
-    const MAX_AST_GREP_BYTES: usize = 8 * 1024 * 1024;
-    fn spawn_limited_reader<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut buf = Vec::new();
-            let mut truncated = false;
-            if let Some(mut r) = pipe {
-                let _ = r.by_ref().take((MAX_AST_GREP_BYTES + 1) as u64).read_to_end(&mut buf);
-                if buf.len() > MAX_AST_GREP_BYTES {
-                    buf.truncate(MAX_AST_GREP_BYTES);
-                    truncated = true;
-                }
-                let _ = std::io::copy(&mut r, &mut std::io::sink());
-            }
-            (buf, truncated)
-        })
-    }
-    let stdout_thread = spawn_limited_reader(child.stdout.take());
-    let stderr_thread = spawn_limited_reader(child.stderr.take());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    minus_core::kill_process_tree(&mut child);
-                    let _ = stdout_thread.join();
-                    let _ = stderr_thread.join();
-                    return Err("ast-grep 20 sn zaman aşımına uğradı.".into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            Err(e) => {
-                minus_core::kill_process_tree(&mut child);
-                let _ = stdout_thread.join();
-                let _ = stderr_thread.join();
-                return Err(format!("sg.exe bekleme hatası: {e}"));
-            }
-        }
-    };
-    let (stdout_bytes, stdout_truncated) = stdout_thread.join().unwrap_or_default();
-    let (stderr_bytes, _) = stderr_thread.join().unwrap_or_default();
-    if !status.success() && status.code() != Some(1) {
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-        let detail = if stderr.is_empty() { "bilinmeyen hata" } else { &stderr };
-        return Err(format!("sg.exe hata kodu {:?}: {detail}", status.code()));
-    }
-    let mut parsed = parse_ast_grep_stdout(&stdout_bytes, stdout_truncated)?;
+    Ok(canon_sg)
+}
+
+fn ast_grep_result(stdout: &[u8], truncated: bool, stderr: &[u8], pat: &str, max_matches: usize, blocked: &dyn Fn(&Path) -> bool) -> Result<Value, String> {
+    let mut parsed = parse_ast_grep_stdout(stdout, truncated)?;
     parsed.retain(|m| m.get("file").and_then(|v| v.as_str()).is_some_and(|f| !blocked(Path::new(f))));
     let total = parsed.len();
     // Bozuk desen hiçbir şeyle eşleşmez; "sonuç yok" demek kodda bulunmadığını söylemek olurdu.
-    if total == 0 && String::from_utf8_lossy(&stderr_bytes).contains("ERROR node") {
+    if total == 0 && String::from_utf8_lossy(stderr).contains("ERROR node") {
         return Err(format!("pattern bu dilde geçerli bir kod parçası değil: {pat}. Tam bir yapı yaz (ör. 'fn $NAME($$$) {{ $$$ }}', '$A.unwrap()') ya da search_files kullan."));
     }
     let compact: Vec<Value> = parsed

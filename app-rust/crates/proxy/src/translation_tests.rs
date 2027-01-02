@@ -1,6 +1,6 @@
 //! İki protokolün çevirisi uçtan uca: istek gövdesi ve motor parçalarından üretilen olaylar.
 
-use crate::{engine_stream::MAX_TOOL_ARGS_BYTES, images::MAX_PROXY_DATA_IMAGE_BYTES, *};
+use crate::{images::MAX_PROXY_DATA_IMAGE_BYTES, *};
 use serde_json::{json, Value};
 
 fn no_documents(_: &str, _: &str) -> Option<String> {
@@ -35,7 +35,7 @@ impl<W: ReplyWriter> Session<W> {
     }
 
     fn push(&mut self, chunk: &Value) -> String {
-        let deltas = self.engine.push(format!("data: {chunk}\n\n").as_bytes(), &mut |_| {}).unwrap();
+        let deltas = self.engine.push(minus_core::sse_data(chunk).as_bytes(), &mut |_| {}).unwrap();
         deltas.into_iter().map(|d| self.writer.delta(d)).collect()
     }
 
@@ -294,7 +294,7 @@ fn p11_anthropic_preserves_thinking_document_tool_images_stream_options_and_caps
 
     // P11-3: bir çağrının argümanları 512 KiB ile sınırlı; sınırı aşan çağrı yarım hâliyle istemciye verilmez
     let big_chunk = "a".repeat(300 * 1024);
-    const { assert!(MAX_TOOL_ARGS_BYTES <= 512 * 1024) };
+    const { assert!(minus_core::limits::MAX_STREAM_TOOL_ARGS_BYTES <= 512 * 1024) };
     let big = json!({
         "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "t0", "function": { "name": "f", "arguments": big_chunk } }] } }]
     });

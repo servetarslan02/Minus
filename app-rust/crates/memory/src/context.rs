@@ -39,126 +39,20 @@ fn sanitize_memory_text(s: &str) -> String {
         let rest = &s[i..];
 
         // 1. Case-insensitive, whitespace-tolerant <sistem_arka_plan_baglami> / </sistem_arka_plan_baglami>
-        if bytes[i] == b'<' {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            let is_close = if j < bytes.len() && bytes[j] == b'/' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                true
-            } else {
-                false
-            };
-            const TAG: &[u8] = b"sistem_arka_plan_baglami";
-            if j + TAG.len() <= bytes.len()
-                && bytes[j..j + TAG.len()].eq_ignore_ascii_case(TAG)
-            {
-                let after_tag = j + TAG.len();
-                // Ensure tag name ends at whitespace or '>'
-                if after_tag < bytes.len()
-                    && (bytes[after_tag] == b'>' || bytes[after_tag].is_ascii_whitespace())
-                    && let Some(gt_rel) = bytes[after_tag..].iter().position(|&b| b == b'>')
-                {
-                    let gt = after_tag + gt_rel;
-                    if !bytes[after_tag..gt].contains(&b'\n') && gt - i <= 96 {
-                        if is_close {
-                            out.push_str("[/sistem_arka_plan_baglami]");
-                        } else {
-                            out.push_str("[sistem_arka_plan_baglami]");
-                        }
-                        i = gt + 1;
-                        continue;
-                    }
-                }
-            }
-
-            // 2a. Model control tokens: <|...|> (e.g. <|im_start|>, <|im_end|>, <|endoftext|>)
-            if i + 1 < bytes.len()
-                && bytes[i + 1] == b'|'
-                && let Some(end_rel) = bytes[i + 2..].windows(2).position(|w| w == b"|>")
-            {
-                let end = i + 2 + end_rel + 2;
-                if end - i <= 64 && !bytes[i..end].contains(&b'\n') {
-                    i = end;
-                    continue;
-                }
-            }
-
-            // 2b. Llama/chat control tokens: <<SYS>>, <</SYS>>
-            if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"<<SYS>>") {
-                i += 7;
-                continue;
-            }
-            if i + 8 <= bytes.len() && bytes[i..i + 8].eq_ignore_ascii_case(b"<</SYS>>") {
-                i += 8;
-                continue;
-            }
+        if let Some(next) = angle_marker(bytes, i, &mut out) {
+            i = next;
+            continue;
         }
 
-        // 2c. [INST] / [/INST]
-        if bytes[i] == b'[' {
-            if i + 6 <= bytes.len() && bytes[i..i + 6].eq_ignore_ascii_case(b"[INST]") {
-                i += 6;
-                continue;
-            }
-            if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"[/INST]") {
-                i += 7;
-                continue;
-            }
+        if let Some(next) = skip_inst_marker(bytes, i) {
+            i = next;
+            continue;
         }
 
         // 3. PII / Secret redaction: Bearer <token>, sk-, AIza, ghp_, jvs_, AKIA
-        if is_token_boundary_before(s, i) {
-            if i + 7 < bytes.len()
-                && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
-                && bytes[i + 6].is_ascii_whitespace()
-            {
-                let mut k = i + 6;
-                while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
-                    k += 1;
-                }
-                let tok_start = k;
-                while k < bytes.len() && is_bearer_char(bytes[k]) {
-                    k += 1;
-                }
-                if k - tok_start >= 6 {
-                    out.push_str("Bearer [REDACTED]");
-                    i = k;
-                    continue;
-                }
-            }
-
-            let matched_prefix_min: Option<SecretPrefix> = if rest.starts_with("sk-") {
-                Some(("sk-", 8, is_secret_char))
-            } else if rest.starts_with("AIza") {
-                Some(("AIza", 10, is_secret_char))
-            } else if rest.starts_with("ghp_") {
-                Some(("ghp_", 10, |b: u8| b.is_ascii_alphanumeric()))
-            } else if rest.starts_with("mns_") {
-                Some(("mns_", 8, is_secret_char))
-            } else if rest.starts_with("jvs_") {
-                Some(("jvs_", 8, is_secret_char))
-            } else if rest.starts_with("AKIA") {
-                Some(("AKIA", 12, |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit()))
-            } else {
-                None
-            };
-
-            if let Some((prefix, min_tail, pred)) = matched_prefix_min {
-                let mut k = i + prefix.len();
-                while k < bytes.len() && pred(bytes[k]) {
-                    k += 1;
-                }
-                if k - (i + prefix.len()) >= min_tail {
-                    out.push_str("[REDACTED]");
-                    i = k;
-                    continue;
-                }
-            }
+        if let Some(next) = redact_secret(s, i, &mut out) {
+            i = next;
+            continue;
         }
 
         let Some(ch) = rest.chars().next() else { break };
@@ -167,6 +61,133 @@ fn sanitize_memory_text(s: &str) -> String {
     }
 
     out
+}
+
+/// Arka plan bağlamı etiketi köşeli ayraca çevrilir; model denetim belirteçleri atlanır.
+fn angle_marker(bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
+    if bytes[i] == b'<' {
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let is_close = if j < bytes.len() && bytes[j] == b'/' {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            true
+        } else {
+            false
+        };
+        const TAG: &[u8] = b"sistem_arka_plan_baglami";
+        if j + TAG.len() <= bytes.len()
+            && bytes[j..j + TAG.len()].eq_ignore_ascii_case(TAG)
+        {
+            let after_tag = j + TAG.len();
+            // Ensure tag name ends at whitespace or '>'
+            if after_tag < bytes.len()
+                && (bytes[after_tag] == b'>' || bytes[after_tag].is_ascii_whitespace())
+                && let Some(gt_rel) = bytes[after_tag..].iter().position(|&b| b == b'>')
+            {
+                let gt = after_tag + gt_rel;
+                if !bytes[after_tag..gt].contains(&b'\n') && gt - i <= 96 {
+                    if is_close {
+                        out.push_str("[/sistem_arka_plan_baglami]");
+                    } else {
+                        out.push_str("[sistem_arka_plan_baglami]");
+                    }
+                    return Some(gt + 1);
+                }
+            }
+        }
+
+        // 2a. Model control tokens: <|...|> (e.g. <|im_start|>, <|im_end|>, <|endoftext|>)
+        if i + 1 < bytes.len()
+            && bytes[i + 1] == b'|'
+            && let Some(end_rel) = bytes[i + 2..].windows(2).position(|w| w == b"|>")
+        {
+            let end = i + 2 + end_rel + 2;
+            if end - i <= 64 && !bytes[i..end].contains(&b'\n') {
+                return Some(end);
+            }
+        }
+
+        // 2b. Llama/chat control tokens: <<SYS>>, <</SYS>>
+        if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"<<SYS>>") {
+            return Some(i + 7);
+        }
+        if i + 8 <= bytes.len() && bytes[i..i + 8].eq_ignore_ascii_case(b"<</SYS>>") {
+            return Some(i + 8);
+        }
+    }
+    None
+}
+
+/// `[INST]` / `[/INST]` atlanır.
+fn skip_inst_marker(bytes: &[u8], i: usize) -> Option<usize> {
+    // 2c. [INST] / [/INST]
+    if bytes[i] == b'[' {
+        if i + 6 <= bytes.len() && bytes[i..i + 6].eq_ignore_ascii_case(b"[INST]") {
+            return Some(i + 6);
+        }
+        if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"[/INST]") {
+            return Some(i + 7);
+        }
+    }
+    None
+}
+
+/// Bearer belirteci ve bilinen anahtar ön ekleri gizlenir.
+fn redact_secret(s: &str, i: usize, out: &mut String) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let rest = &s[i..];
+    if is_token_boundary_before(s, i) {
+        if i + 7 < bytes.len()
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+            && bytes[i + 6].is_ascii_whitespace()
+        {
+            let mut k = i + 6;
+            while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                k += 1;
+            }
+            let tok_start = k;
+            while k < bytes.len() && is_bearer_char(bytes[k]) {
+                k += 1;
+            }
+            if k - tok_start >= 6 {
+                out.push_str("Bearer [REDACTED]");
+                return Some(k);
+            }
+        }
+
+        let matched_prefix_min: Option<SecretPrefix> = if rest.starts_with("sk-") {
+            Some(("sk-", 8, is_secret_char))
+        } else if rest.starts_with("AIza") {
+            Some(("AIza", 10, is_secret_char))
+        } else if rest.starts_with("ghp_") {
+            Some(("ghp_", 10, |b: u8| b.is_ascii_alphanumeric()))
+        } else if rest.starts_with("mns_") {
+            Some(("mns_", 8, is_secret_char))
+        } else if rest.starts_with("jvs_") {
+            Some(("jvs_", 8, is_secret_char))
+        } else if rest.starts_with("AKIA") {
+            Some(("AKIA", 12, |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit()))
+        } else {
+            None
+        };
+
+        if let Some((prefix, min_tail, pred)) = matched_prefix_min {
+            let mut k = i + prefix.len();
+            while k < bytes.len() && pred(bytes[k]) {
+                k += 1;
+            }
+            if k - (i + prefix.len()) >= min_tail {
+                out.push_str("[REDACTED]");
+                return Some(k);
+            }
+        }
+    }
+    None
 }
 
 /// Çalışma alanı (proje) yolunu işletim sisteminden bağımsız tekil anahtara normalize eder
@@ -252,10 +273,7 @@ pub(crate) fn age_days_from_sqlite_ts(ts: &str) -> f64 {
         era * 146_097 + doe - 719_468
     };
     let item_days = days_from_civil(y, m, d);
-    let now_days = (std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|dur| dur.as_secs() as i64)
-        .unwrap_or(0))
+    let now_days = (minus_core::since_epoch(std::time::SystemTime::now()).as_secs() as i64)
         / 86_400;
     (now_days - item_days).max(0) as f64
 }

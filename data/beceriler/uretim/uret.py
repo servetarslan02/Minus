@@ -38,7 +38,7 @@ import wave
 from datetime import date
 
 KLASOR = os.path.dirname(os.path.abspath(__file__))
-# Kaggle'a gonderilip ciktisi henuz inmemis isler; OyunStudyo\ajan\yonet\yeniden.py okur
+# Kaggle'a gonderilip ciktisi henuz inmemis isler; Minus acilista ve arayuzde okur
 BEKLEYEN = os.path.join(os.path.dirname(os.path.dirname(KLASOR)), "veri", "uretim-bekleyen")
 _MINUS_KAGGLE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(KLASOR))), "tools", "kaggle-venv", "Scripts", "kaggle.cmd")
 KAGGLE = _MINUS_KAGGLE if os.path.isfile(_MINUS_KAGGLE) else (shutil.which("kaggle") or "kaggle")
@@ -249,15 +249,19 @@ def bekle_indir(kimlik, tur, hedef):
     t0 = time.time()
     time.sleep(30)
     while True:
-        _, d = kaggle("kernels", "status", kimlik)
-        if any(s in d for s in ("COMPLETE", "ERROR", "CANCEL")):
+        k, d = kaggle("kernels", "status", kimlik)
+        # Sorgunun kendisi basarisizsa (ag, kimlik) is bitmis sayilmaz; kaydi silinmemeli.
+        if k == 0 and any(s in d for s in ("COMPLETE", "ERROR", "CANCEL")):
             break
         if time.time() - t0 > 3 * 3600:
             hata("3 saatte bitmedi: " + d)
         time.sleep(30)
     print("bitti:", d.split("status")[-1].strip(), int(time.time() - t0), "sn", flush=True)
     cikis = tempfile.mkdtemp(prefix="kg-cikti-")
-    kaggle("kernels", "output", kimlik, "-p", cikis)
+    # Video ciktilari yavas baglantida dakikalarca iner.
+    k, c = kaggle("kernels", "output", kimlik, "-p", cikis, timeout=1700)
+    if k and "COMPLETE" in d:
+        hata(f"cikti indirilemedi ({c[-300:]}); `uret.py devam {tur}` ile yeniden dene")
     rapor_yol = os.path.join(cikis, "cikti", "rapor.json")
     if "COMPLETE" not in d or not os.path.exists(rapor_yol):
         if "COMPLETE" not in d:
@@ -556,6 +560,8 @@ def main():
     if a[0] == "devam":
         if len(a) < 2 or a[1] not in TURLER:
             hata("devam TUR [--hedef DIZIN] (TUR: %s)" % ", ".join(TURLER))
+        # Once kilit: ayni isi indiren surec varsa bitmesi beklenir, sonra kayda bakilir (iki kez inmesin).
+        kilit = sira_kilidi(a[1])  # noqa: F841
         try:
             with open(os.path.join(BEKLEYEN, a[1] + ".json"), encoding="utf-8") as kf:
                 kayit = json.load(kf)
@@ -564,7 +570,6 @@ def main():
         hedef = secenek(a, "--hedef") or kayit.get("hedef")
         if not hedef:
             hata(f"bekleyen {a[1]} isi kaydi yok (cikti zaten indi ya da is hic gonderilmedi); --hedef ile zorla")
-        kilit = sira_kilidi(a[1])  # noqa: F841
         bekle_indir(kayit.get("kimlik") or f"{kullanici()}/minus-{a[1]}", a[1], hedef)
         return
     hedef = secenek(a, "--hedef") or hata("--hedef DIZIN gerekli")

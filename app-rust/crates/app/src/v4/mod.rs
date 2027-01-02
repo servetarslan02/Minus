@@ -58,9 +58,7 @@ pub fn attach_v4_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> 
         .route("/api/remote/tunnel/start", post(system::api_remote_tunnel_start))
         .route("/api/remote/tunnel/stop", post(system::api_remote_tunnel_stop))
         .route("/api/remote/config", get(auth_mw::api_remote_config_get).post(auth_mw::api_remote_config_post))
-        .route("/api/eval/run", post(system::api_eval_run))
         .route("/api/file-history", get(system::api_file_history_list))
-        .route("/api/file-history/undo", post(system::api_file_history_undo))
         .route("/api/maintenance/backup-all", post(backup::api_maintenance_backup_all))
         .route("/api/maintenance/backups", get(backup::api_maintenance_backups))
         .route("/api/maintenance/restore", post(backup::api_maintenance_restore))
@@ -93,5 +91,24 @@ pub fn attach_v4_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> 
         .route("/api/memory/auto-extract/config", get(extras::api_memory_auto_extract_config_get).post(extras::api_memory_auto_extract_config_post))
         .route("/api/youtube/transcript", post(extras::api_youtube_transcript))
         .route("/api/mcp/import", post(extras::api_mcp_import))
-        .route("/api/battle/compare", post(extras::api_battle_compare))
+}
+
+/// `path` ile `stop_at` arasındaki klasörlerden biri sembolik bağlantıysa `true`.
+pub(crate) fn has_symlink_ancestor(path: &std::path::Path, stop_at: &std::path::Path) -> bool {
+    let mut cur = path;
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(cur)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+        if cur == stop_at {
+            break;
+        }
+        match cur.parent() {
+            Some(p) if p != cur => cur = p,
+            _ => break,
+        }
+    }
+    false
 }

@@ -13,7 +13,6 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
 };
 
 const MAX_TEXT_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -56,7 +55,7 @@ fn walk(root: &Path) -> Vec<Found> {
             // `~$rapor.xlsx`, Office'in açık dosya için bıraktığı kilit dosyasıdır.
             } else if kind.is_file() && size_limit(&path).is_some() && !is_sensitive_filename(&name) && !name.starts_with("~$") {
                 let Ok(meta) = entry.metadata() else { continue };
-                let mtime_ms = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
+                let mtime_ms = meta.modified().ok().map_or(0, |t| minus_core::since_epoch(t).as_millis() as i64);
                 found.push(Found { name: plain_path(&path), path, size: meta.len(), mtime_ms });
             }
         }
@@ -163,7 +162,7 @@ impl RagStore {
             Ok(Err(e)) => Err(e),
             Err(e) => Err(e.to_string()),
         };
-        done.unwrap_or_else(|e| json!({ "ok": false, "error": e }))
+        done.unwrap_or_else(minus_core::fail)
     }
 
     fn archive_conversations_text(&self, session_db: &Path, limit: usize) -> Result<Value, String> {

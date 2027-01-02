@@ -76,6 +76,29 @@ pub fn search_sessions_history(session_db: &Path, query: &str, limit: usize) -> 
     if !table_exists(&conn, "sessions") || !table_exists(&conn, "session_items") {
         return Vec::new();
     }
+    let session_meta = session_titles(&conn);
+
+    let mut best_by_session: std::collections::HashMap<String, (f64, Value)> = std::collections::HashMap::new();
+
+    score_titles(&session_meta, &q_norm, &tokens, &mut best_by_session);
+
+    score_items(&conn, &session_meta, &q_norm, &tokens, &mut best_by_session);
+
+    let mut scored: Vec<(f64, Value)> = best_by_session.into_values().collect();
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored
+        .into_iter()
+        .take(limit.clamp(1, 50))
+        .map(|(_, v)| v)
+        .collect()
+}
+
+/// Oturum kimliğine göre (başlık, oluşturulma zamanı).
+type SessionTitles = std::collections::HashMap<String, (String, String)>;
+/// Oturum başına en yüksek puanlı eşleşme.
+type BestMatches = std::collections::HashMap<String, (f64, Value)>;
+
+fn session_titles(conn: &rusqlite::Connection) -> SessionTitles {
     let mut session_meta: std::collections::HashMap<String, (String, String)> = std::collections::HashMap::new();
     if let Ok(mut st) = conn.prepare("SELECT id, COALESCE(title, ''), COALESCE(created_at, '') FROM sessions")
         && let Ok(rows) = st.query_map([], |r| {
@@ -85,17 +108,18 @@ pub fn search_sessions_history(session_db: &Path, query: &str, limit: usize) -> 
                 session_meta.insert(id, (title, created_at));
             }
         }
+    session_meta
+}
 
-    let mut best_by_session: std::collections::HashMap<String, (f64, Value)> = std::collections::HashMap::new();
-
-    // 1) Başlık eşleşmeleri
-    for (sid, (title, created_at)) in &session_meta {
+/// 1) Başlık eşleşmeleri.
+fn score_titles(session_meta: &SessionTitles, q_norm: &str, tokens: &[String], best_by_session: &mut BestMatches) {
+    for (sid, (title, created_at)) in session_meta {
         let t_norm = normalize_tr_lower(title);
         let mut score = 0.0f64;
-        if t_norm.contains(&q_norm) {
+        if t_norm.contains(q_norm) {
             score += 4.0;
         }
-        for tok in &tokens {
+        for tok in tokens {
             if t_norm.contains(tok.as_str()) {
                 score += 2.0;
             }
@@ -117,9 +141,36 @@ pub fn search_sessions_history(session_db: &Path, query: &str, limit: usize) -> 
             );
         }
     }
+}
 
-    // 2) Mesaj ve özet içerikleri (silinmiş oturumların yetim satırlarını SQL JOIN ile ele,
-    // 4000 erken kesme sınırını aşan eski oturumların da bulunabilmesi için yüksek tavan kullan).
+/// Mesajın düz metni: `content` dizgesi, parça listesi ya da `multi_content`.
+fn message_text(v: &Value) -> Option<String> {
+    let joined = |arr: &Vec<Value>| arr.iter().filter_map(|p| p.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join(" ");
+    match v.get("content") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Array(arr)) => Some(joined(arr)),
+        _ => v.get("multi_content").and_then(|a| a.as_array()).map(joined),
+    }
+}
+
+fn item_text(item_type: &str, sum_text: String, msg_json: &str) -> String {
+    if item_type == "summary" && !sum_text.trim().is_empty() {
+        sum_text
+    } else if !msg_json.trim().is_empty() {
+        serde_json::from_str::<Value>(msg_json)
+            .ok()
+            .and_then(|v| {
+                message_text(&v)
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+/// İkinci adım, mesaj ve özet içerikleri. Silinmiş oturumların yetim satırları JOIN ile elenir; eski oturumlar da
+/// bulunabilsin diye tavan yüksektir.
+fn score_items(conn: &rusqlite::Connection, session_meta: &SessionTitles, q_norm: &str, tokens: &[String], best_by_session: &mut BestMatches) {
     if let Ok(mut st) = conn.prepare(
         "SELECT i.session_id, i.item_type, COALESCE(i.summary_text, ''), COALESCE(i.message_json, '')
          FROM session_items i
@@ -138,44 +189,17 @@ pub fn search_sessions_history(session_db: &Path, query: &str, limit: usize) -> 
                 if !session_meta.contains_key(&sid) {
                     continue;
                 }
-                let text = if item_type == "summary" && !sum_text.trim().is_empty() {
-                    sum_text
-                } else if !msg_json.trim().is_empty() {
-                    serde_json::from_str::<Value>(&msg_json)
-                        .ok()
-                        .and_then(|v| {
-                            if let Some(s) = v.get("content").and_then(|c| c.as_str()) {
-                                Some(s.to_string())
-                            } else if let Some(arr) = v.get("content").and_then(|c| c.as_array()) {
-                                Some(
-                                    arr.iter()
-                                        .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                                        .collect::<Vec<_>>()
-                                        .join(" "),
-                                )
-                            } else {
-                                v.get("multi_content").and_then(|a| a.as_array()).map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                                        .collect::<Vec<_>>()
-                                        .join(" ")
-                                })
-                            }
-                        })
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
+                let text = item_text(&item_type, sum_text, &msg_json);
                 if text.trim().is_empty() {
                     continue;
                 }
                 let norm = normalize_tr_lower(&text);
                 let mut score = 0.0f64;
                 let mut matched_tokens = 0usize;
-                if norm.contains(&q_norm) {
+                if norm.contains(q_norm) {
                     score += 5.0;
                 }
-                for tok in &tokens {
+                for tok in tokens {
                     if norm.contains(tok.as_str()) {
                         matched_tokens += 1;
                         score += 2.0;
@@ -195,7 +219,7 @@ pub fn search_sessions_history(session_db: &Path, query: &str, limit: usize) -> 
                     .lines()
                     .find(|l| {
                         let ln = normalize_tr_lower(l);
-                        ln.contains(&q_norm) || tokens.iter().any(|t| ln.contains(t.as_str()))
+                        ln.contains(q_norm) || tokens.iter().any(|t| ln.contains(t.as_str()))
                     })
                     .map(|l| l.trim())
                     .unwrap_or_else(|| text.trim());
@@ -222,14 +246,6 @@ pub fn search_sessions_history(session_db: &Path, query: &str, limit: usize) -> 
                 }
             }
         }
-
-    let mut scored: Vec<(f64, Value)> = best_by_session.into_values().collect();
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    scored
-        .into_iter()
-        .take(limit.clamp(1, 50))
-        .map(|(_, v)| v)
-        .collect()
 }
 
 /// Çok sinyalli hafıza kalite skoru:

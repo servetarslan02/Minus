@@ -2,6 +2,7 @@
 //! dosyaları arayüz için listeler. Klasör ikisi için bir kez gezilir.
 //! Komuttan önce klasörün içeriği hatırlanır; sonraki komutlarda yalnız değişen dosya yeniden okunur.
 
+use minus_core::Locked as _;
 use crate::sandbox::{content_fingerprint, FileHistory};
 use crate::file_watch::{folder_changes, folder_state, FileChange, FolderState};
 use crate::search::{list_once, text_files, Listing, PathFilter, FOLDER_STATE_BUDGET};
@@ -60,11 +61,11 @@ impl ShellWatch {
     /// Komuttan önce çağrılır: klasörün şimdiki içeriğini hatırlar.
     pub fn before(&self, root: &Path, blocked: PathFilter) -> Before {
         let old = self.remembered(root);
-        let want_all = !self.crowded.lock().unwrap_or_else(|e| e.into_inner()).contains(root);
+        let want_all = !self.crowded.locked().contains(root);
         let started = Instant::now();
         let Listing { text, all } = list(root, old.is_some(), want_all, self.patience, blocked);
         if want_all && all.is_none() {
-            self.crowded.lock().unwrap_or_else(|e| e.into_inner()).insert(root.to_path_buf());
+            self.crowded.locked().insert(root.to_path_buf());
         }
         let Some(old) = old else { return Before { texts: None, all } };
         let texts = text.and_then(|listed| load(listed, &old, started + self.patience)).map(Arc::new);
@@ -72,7 +73,7 @@ impl ShellWatch {
             Some(files) => Folder::Files(files.clone()),
             None => Folder::TooBig { looked: Instant::now(), cost: started.elapsed(), modified: modified_time(root) },
         };
-        let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
+        let mut folders = self.folders.locked();
         folders.retain(|(r, _)| r != root);
         if folders.len() >= MAX_ROOTS {
             folders.remove(0);
@@ -83,7 +84,7 @@ impl ShellWatch {
 
     /// Klasörün bilinen içeriği. Büyük olduğu bilinen klasöre henüz yeniden bakılmayacaksa `None`.
     fn remembered(&self, root: &Path) -> Option<Arc<Files>> {
-        match self.folders.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(r, _)| r == root) {
+        match self.folders.locked().iter().find(|(r, _)| r == root) {
             Some((_, Folder::TooBig { looked, cost, modified: then })) => {
                 let changed = *then != modified_time(root) && *cost < FIRST_SCAN / 2;
                 (changed || looked.elapsed() >= *cost * RETRY_COST).then(Arc::default)

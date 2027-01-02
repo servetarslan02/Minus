@@ -116,7 +116,7 @@ async fn world(status: u16, steps: Vec<Step>) -> World {
         live_metrics: Mutex::new(LiveMetrics::default()),
     });
     let (port, app_task) = serve(attach_v4_routes(Router::new()).with_state(state)).await;
-    World { base: format!("http://127.0.0.1:{port}"), script, dir, servers: vec![engine_task, app_task] }
+    World { base: minus_core::local_url(port), script, dir, servers: vec![engine_task, app_task] }
 }
 
 impl World {
@@ -137,7 +137,7 @@ impl World {
 }
 
 fn chunk(delta: Value, finish: Option<&str>) -> Step {
-    Step::Send(format!("data: {}\n\n", json!({ "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }] })).into())
+    Step::Send(minus_core::sse_data(json!({ "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }] })).into())
 }
 
 fn messages(stream: bool) -> Value {

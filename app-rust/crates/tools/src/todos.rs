@@ -1,3 +1,4 @@
+use minus_core::Locked as _;
     use serde_json::{json, Value};
     use std::fs;
     use std::path::Path;
@@ -48,7 +49,7 @@
     }
 
     pub fn add_todo(path: &Path, aciklama: &str) -> Result<Value, String> {
-        let _guard = TODO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TODO_LOCK.locked();
         let mut items = load_todos_checked(path)?;
         let max_num = items
             .iter()
@@ -148,7 +149,7 @@
         aciklama: &str,
         depends_on: &[String],
     ) -> Result<Value, String> {
-        let _guard = TODO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TODO_LOCK.locked();
         let mut items = load_todos_checked(path)?;
         let max_num = items
             .iter()
@@ -202,7 +203,7 @@
         durum: &str,
         error_msg: Option<&str>,
     ) -> Result<bool, String> {
-        let _guard = TODO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TODO_LOCK.locked();
         let mut items = load_todos_checked(path)?;
         let norm = normalize_status(durum);
         let mut found = false;
@@ -235,7 +236,7 @@
     }
 
     pub fn delete_todo(path: &Path, id: &str) -> Result<bool, String> {
-        let _guard = TODO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TODO_LOCK.locked();
         let mut items = load_todos_checked(path)?;
         let before = items.len();
         items.retain(|it| it.get("id").and_then(|v| v.as_str()) != Some(id));
@@ -248,7 +249,7 @@
     }
 
     pub fn clear_todos(path: &Path, only_completed: bool) -> Result<usize, String> {
-        let _guard = TODO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TODO_LOCK.locked();
         let mut items = load_todos_checked(path)?;
         let before = items.len();
         if only_completed {
@@ -278,7 +279,7 @@
     }
 
     pub fn create_todos_batch(path: &Path, entries: &[(String, String)], replace: bool) -> Result<Vec<Value>, String> {
-        let _guard = TODO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TODO_LOCK.locked();
         let mut items = if replace { Vec::new() } else { load_todos_checked(path)? };
         let mut next_num = items
             .iter()

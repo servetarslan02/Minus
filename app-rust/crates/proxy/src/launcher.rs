@@ -26,6 +26,37 @@ pub fn build_agent_launch_profile(
     if minus_port == 0 {
         return Err("Geçersiz proxy portu: 0".into());
     }
+    let model = validate_model(model)?;
+    let base = minus_core::local_url(minus_port);
+    let base_http = if lean { format!("{base}/lean") } else { base };
+    let base_v1 = format!("{base_http}/v1");
+    let context = context.filter(|c| *c > 0);
+    let Setup { binary, args, env, notes } = match agent.to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" => claude_setup(base_http, model, lean, context),
+        "codex" => codex_setup(base_v1, model, lean, context),
+        "opencode" => opencode_setup(base_v1, model, lean, context),
+        "aider" => aider_setup(base_v1, model, lean),
+        other => {
+            return Err(format!(
+                "Desteklenmeyen ajan: '{other}'. Desteklenenler: claude, codex, opencode, aider"
+            ));
+        }
+    };
+    let powershell_command = powershell_command(&env, &binary, &args)?;
+
+    Ok(AgentLaunchProfile { agent: agent.to_ascii_lowercase(), binary, args, env, powershell_command, notes: notes.into() })
+}
+
+/// Bir ajanı başlatmak için gerekenler.
+struct Setup {
+    binary: String,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    notes: &'static str,
+}
+
+/// Model adı komut satırına ve ortama yazılır; yalnız güvenli karakterler geçer.
+fn validate_model(model: &str) -> Result<&str, String> {
     let model = model.trim();
     if model.is_empty() {
         return Err("Model adı boş olamaz.".into());
@@ -43,158 +74,128 @@ pub fn build_agent_launch_profile(
     }) {
         return Err("Güvenlik engeli: model adı geçersiz karakter içeriyor.".into());
     }
-    let base_http = format!("http://127.0.0.1:{minus_port}");
-    let base_http = if lean {
-        format!("{base_http}/lean")
-    } else {
-        base_http
-    };
-    let base_v1 = format!("{base_http}/v1");
+    Ok(model)
+}
+
+/// Claude Code: adresi ve model adlarını ortam değişkeninden alır.
+fn claude_setup(base_http: String, model: &str, lean: bool, context: Option<u64>) -> Setup {
     let mut env = BTreeMap::new();
-    let (binary, args, notes) = match agent.to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" => {
-            env.insert("ANTHROPIC_BASE_URL".into(), base_http);
-            env.insert("ANTHROPIC_AUTH_TOKEN".into(), "minus-local".into());
-            // Claude Code yan işleri (başlık, özet, alt ajan) kendi model adlarıyla gönderir; hepsi yerel modele yönlenir.
-            for name in [
-                "ANTHROPIC_MODEL",
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-                "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                "ANTHROPIC_DEFAULT_OPUS_MODEL",
-                "ANTHROPIC_DEFAULT_FABLE_MODEL",
-                "CLAUDE_CODE_SUBAGENT_MODEL",
-            ] {
-                env.insert(name.into(), model.into());
-            }
-            if let Some(context) = context.filter(|c| *c > 0) {
-                env.insert("CLAUDE_CODE_MAX_CONTEXT_TOKENS".into(), context.to_string());
-            }
-            env.insert("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into());
-            let mut a = Vec::new();
-            if lean {
-                env.insert("CLAUDE_CODE_MAX_OUTPUT_TOKENS".into(), "4096".into());
-                a.extend(["--max-turns".into(), "25".into()]);
-            }
-            (
-                "claude".into(),
-                a,
-                if lean {
-                    "Anthropic /lean/v1/messages üzerinden düşük bağlam (max 4096 çıktı + eski araç budama) ile bağlanır.".into()
-                } else {
-                    "Anthropic /v1/messages üzerinden yerel Minus proxy'ye bağlanır.".into()
-                },
-            )
-        }
-        "codex" => {
-            // Codex sağlayıcıyı ortam değişkeninden değil ayarından okur; `-c` yalnızca bu oturumu etkiler.
-            let mut args = vec!["--model".into(), model.into()];
-            for (name, value) in [("name", "Minus"), ("base_url", base_v1.as_str()), ("wire_api", "responses"), ("env_key", "OPENAI_API_KEY")] {
-                args.extend(["-c".into(), format!("model_providers.minus.{name}={value}")]);
-            }
-            args.extend(["-c".into(), "model_provider=minus".into()]);
-            if let Some(context) = context.filter(|c| *c > 0) {
-                args.extend(["-c".into(), format!("model_context_window={context}")]);
-            }
-            env.insert("OPENAI_BASE_URL".into(), base_v1);
-            env.insert("OPENAI_API_KEY".into(), "minus-local".into());
-            (
-                "codex".into(),
-                args,
-                if lean {
-                    "OpenAI /lean/v1/responses üzerinden düşük bağlam (max 4096 çıktı + eski araç budama) ile bağlanır.".into()
-                } else {
-                    "OpenAI /v1/responses + /v1/chat/completions üzerinden bağlanır.".into()
-                },
-            )
-        }
-        "opencode" => {
-            // OpenCode adresi ortam değişkeninden okumaz; sağlayıcı bu oturumluk ayarla tanıtılır.
-            let mut about = json!({ "name": model });
-            if let Some(context) = context.filter(|c| *c > 0) {
-                about["limit"] = json!({ "context": context, "output": (context / 4).min(8192) });
-            }
-            let settings = json!({ "provider": { "minus": {
-                "npm": "@ai-sdk/openai-compatible",
-                "name": "Minus",
-                "options": { "baseURL": base_v1, "apiKey": "minus-local" },
-                "models": { model: about },
-            }}});
-            env.insert("OPENCODE_CONFIG_CONTENT".into(), settings.to_string());
-            (
-                "opencode".into(),
-                vec!["--model".into(), format!("minus/{model}")],
-                if lean {
-                    "OpenCode /lean/v1 profiliyle düşük bağlam modunda başlar.".into()
-                } else {
-                    "OpenCode yerel OpenAI profiliyle başlar.".into()
-                },
-            )
-        }
-        "aider" => {
-            env.insert("OPENAI_API_BASE".into(), base_v1);
-            env.insert("OPENAI_API_KEY".into(), "minus-local".into());
-            let mut a = vec!["--model".into(), format!("openai/{model}")];
-            if lean {
-                a.extend([
-                    "--map-tokens".into(),
-                    "512".into(),
-                    "--max-chat-history-tokens".into(),
-                    "4096".into(),
-                ]);
-            }
-            (
-                "aider".into(),
-                a,
-                if lean {
-                    "Aider /lean/v1 üzerinden düşük harita/geçmiş bütçesiyle bağlanır.".into()
-                } else {
-                    "Aider doğrudan yerel /v1 ucuna bağlanır.".into()
-                },
-            )
-        }
-        other => {
-            return Err(format!(
-                "Desteklenmeyen ajan: '{other}'. Desteklenenler: claude, codex, opencode, aider"
-            ));
-        }
-    };
-
-    let ps_quote = |s: &str| -> Result<String, String> {
-        if s.chars().any(|c| {
-            c.is_control()
-                || matches!(c, '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{FF07}' | '\u{FF02}' | '`')
-        }) {
-            return Err("PowerShell komut değerinde kontrol karakteri, backtick veya akıllı tırnak engellendi.".into());
-        }
-        Ok(format!("'{}'", s.replace('\'', "''")))
-    };
-    let mut ps_parts: Vec<String> = Vec::with_capacity(env.len() + 1);
-    for (k, v) in &env {
-        ps_parts.push(format!("$env:{k}={}", ps_quote(v)?));
+    env.insert("ANTHROPIC_BASE_URL".into(), base_http);
+    env.insert("ANTHROPIC_AUTH_TOKEN".into(), "minus-local".into());
+    // Claude Code yan işleri (başlık, özet, alt ajan) kendi model adlarıyla gönderir; hepsi yerel modele yönlenir.
+    for name in [
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_FABLE_MODEL",
+        "CLAUDE_CODE_SUBAGENT_MODEL",
+    ] {
+        env.insert(name.into(), model.into());
     }
-    let arg_str = if args.is_empty() {
-        String::new()
+    if let Some(context) = context {
+        env.insert("CLAUDE_CODE_MAX_CONTEXT_TOKENS".into(), context.to_string());
+    }
+    env.insert("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into());
+    let mut args = Vec::new();
+    if lean {
+        env.insert("CLAUDE_CODE_MAX_OUTPUT_TOKENS".into(), "4096".into());
+        args.extend(["--max-turns".into(), "25".into()]);
+    }
+    let notes = if lean {
+        "Anthropic /lean/v1/messages üzerinden düşük bağlam (max 4096 çıktı + eski araç budama) ile bağlanır."
     } else {
-        let mut quoted: Vec<String> = Vec::with_capacity(args.len());
-        for a in &args {
-            if a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@')) {
-                quoted.push(a.clone());
-            } else {
-                quoted.push(ps_quote(a)?);
-            }
-        }
-        format!(" {}", quoted.join(" "))
+        "Anthropic /v1/messages üzerinden yerel Minus proxy'ye bağlanır."
     };
-    ps_parts.push(format!("{binary}{arg_str}"));
+    Setup { binary: "claude".into(), args, env, notes }
+}
 
-    Ok(AgentLaunchProfile {
-        agent: agent.to_ascii_lowercase(),
-        binary,
-        args,
-        env,
-        powershell_command: ps_parts.join("; "),
-        notes,
-    })
+/// Codex sağlayıcıyı ortam değişkeninden değil ayarından okur; `-c` yalnızca bu oturumu etkiler.
+fn codex_setup(base_v1: String, model: &str, lean: bool, context: Option<u64>) -> Setup {
+    let mut args = vec!["--model".into(), model.into()];
+    for (name, value) in [("name", "Minus"), ("base_url", base_v1.as_str()), ("wire_api", "responses"), ("env_key", "OPENAI_API_KEY")] {
+        args.extend(["-c".into(), format!("model_providers.minus.{name}={value}")]);
+    }
+    args.extend(["-c".into(), "model_provider=minus".into()]);
+    if let Some(context) = context {
+        args.extend(["-c".into(), format!("model_context_window={context}")]);
+    }
+    let mut env = BTreeMap::new();
+    env.insert("OPENAI_BASE_URL".into(), base_v1);
+    env.insert("OPENAI_API_KEY".into(), "minus-local".into());
+    let notes = if lean {
+        "OpenAI /lean/v1/responses üzerinden düşük bağlam (max 4096 çıktı + eski araç budama) ile bağlanır."
+    } else {
+        "OpenAI /v1/responses + /v1/chat/completions üzerinden bağlanır."
+    };
+    Setup { binary: "codex".into(), args, env, notes }
+}
+
+/// OpenCode adresi ortam değişkeninden okumaz; sağlayıcı bu oturumluk ayarla tanıtılır.
+fn opencode_setup(base_v1: String, model: &str, lean: bool, context: Option<u64>) -> Setup {
+    let mut about = json!({ "name": model });
+    if let Some(context) = context {
+        about["limit"] = json!({ "context": context, "output": (context / 4).min(8192) });
+    }
+    let settings = json!({ "provider": { "minus": {
+        "npm": "@ai-sdk/openai-compatible",
+        "name": "Minus",
+        "options": { "baseURL": base_v1, "apiKey": "minus-local" },
+        "models": { model: about },
+    }}});
+    let env = BTreeMap::from([("OPENCODE_CONFIG_CONTENT".to_string(), settings.to_string())]);
+    let notes = if lean {
+        "OpenCode /lean/v1 profiliyle düşük bağlam modunda başlar."
+    } else {
+        "OpenCode yerel OpenAI profiliyle başlar."
+    };
+    Setup { binary: "opencode".into(), args: vec!["--model".into(), format!("minus/{model}")], env, notes }
+}
+
+/// Aider doğrudan OpenAI uyumlu uca bağlanır.
+fn aider_setup(base_v1: String, model: &str, lean: bool) -> Setup {
+    let mut env = BTreeMap::new();
+    env.insert("OPENAI_API_BASE".into(), base_v1);
+    env.insert("OPENAI_API_KEY".into(), "minus-local".into());
+    let mut args = vec!["--model".into(), format!("openai/{model}")];
+    if lean {
+        args.extend(["--map-tokens".into(), "512".into(), "--max-chat-history-tokens".into(), "4096".into()]);
+    }
+    let notes = if lean {
+        "Aider /lean/v1 üzerinden düşük harita/geçmiş bütçesiyle bağlanır."
+    } else {
+        "Aider doğrudan yerel /v1 ucuna bağlanır."
+    };
+    Setup { binary: "aider".into(), args, env, notes }
+}
+
+/// PowerShell tek tırnaklı değeri; kaçışı bozabilecek karakterler reddedilir.
+fn ps_quote(s: &str) -> Result<String, String> {
+    if s.chars().any(|c| {
+        c.is_control() || matches!(c, '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{FF07}' | '\u{FF02}' | '`')
+    }) {
+        return Err("PowerShell komut değerinde kontrol karakteri, backtick veya akıllı tırnak engellendi.".into());
+    }
+    Ok(format!("'{}'", s.replace('\'', "''")))
+}
+
+/// Ortam değişkenleri ve komut, elle yapıştırılabilen tek satır olarak.
+fn powershell_command(env: &BTreeMap<String, String>, binary: &str, args: &[String]) -> Result<String, String> {
+    let mut parts: Vec<String> = Vec::with_capacity(env.len() + 1);
+    for (k, v) in env {
+        parts.push(format!("$env:{k}={}", ps_quote(v)?));
+    }
+    let mut command = binary.to_string();
+    for a in args {
+        command.push(' ');
+        if a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@')) {
+            command.push_str(a);
+        } else {
+            command.push_str(&ps_quote(a)?);
+        }
+    }
+    parts.push(command);
+    Ok(parts.join("; "))
 }
 
 #[cfg(test)]

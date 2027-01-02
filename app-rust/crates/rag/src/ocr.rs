@@ -5,7 +5,7 @@ use minus_core::assign_child_to_global_job;
 use std::{
     path::Path,
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[cfg(windows)]
@@ -55,30 +55,7 @@ pub fn extract_image_ocr_windows(image_path: &Path) -> Result<String, String> {
     if !image_path.is_file() {
         return Err(format!("Görsel bulunamadı: {}", image_path.display()));
     }
-    let meta = std::fs::metadata(image_path).map_err(|e| e.to_string())?;
-    if meta.len() == 0 {
-        return Err(format!("Görsel boş (0 bayt): {}", image_path.display()));
-    }
-    if meta.len() > MAX_OCR_IMAGE_BYTES {
-        return Err(format!(
-            "Görsel boyutu 32 MB sınırını aşıyor ({} bayt): {}",
-            meta.len(),
-            image_path.display()
-        ));
-    }
-    // Geçersiz/metin dosyaları için gereksiz PowerShell WinRT süreci başlatma
-    {
-        use std::io::Read;
-        let mut f = std::fs::File::open(image_path).map_err(|e| e.to_string())?;
-        let mut header = [0u8; 16];
-        let n = f.read(&mut header).map_err(|e| e.to_string())?;
-        if !is_supported_image_magic(&header[..n]) {
-            return Err(format!(
-                "Desteklenmeyen görsel biçimi (PNG/JPG/BMP/WEBP/GIF/TIFF bekleniyor): {}",
-                image_path.display()
-            ));
-        }
-    }
+    check_ocr_image(image_path)?;
     // WinRT StorageFile::GetFileFromPathAsync mutlak yol gerektirir; \\?\ önekini temizle.
     let canon = std::fs::canonicalize(image_path).map_err(|e| e.to_string())?;
     let canon_str = canon.to_string_lossy();
@@ -110,52 +87,16 @@ pub fn extract_image_ocr_windows(image_path: &Path) -> Result<String, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
+    cmd.creation_flags(minus_core::CREATE_NO_WINDOW);
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let _ = assign_child_to_global_job(&child);
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let out_t = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        if let Some(r) = stdout_pipe {
-            let _ = r.take(MAX_OCR_STDIO_BYTES).read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-    let err_t = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        if let Some(r) = stderr_pipe {
-            let _ = r.take(MAX_OCR_STDIO_BYTES).read_to_end(&mut buf);
-        }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-    let deadline = Instant::now() + Duration::from_secs(OCR_TIMEOUT_SECS);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_t.join();
-                    let _ = err_t.join();
-                    return Err(format!("Windows OCR {OCR_TIMEOUT_SECS} sn zaman aşımına uğradı"));
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_t.join();
-                let _ = err_t.join();
-                return Err(e.to_string());
-            }
-        }
-    };
-    let stdout = out_t.join().unwrap_or_default();
-    let stderr = err_t.join().unwrap_or_default();
+    let max = MAX_OCR_STDIO_BYTES as usize;
+    let out_t = minus_core::drain_limited(child.stdout.take(), max);
+    let err_t = minus_core::drain_limited(child.stderr.take(), max);
+    let status = minus_core::wait_with_deadline(&mut child, Duration::from_secs(OCR_TIMEOUT_SECS))
+        .map_err(|e| e.map_or_else(|| format!("Windows OCR {OCR_TIMEOUT_SECS} sn zaman aşımına uğradı"), |e| e.to_string()))?;
+    let stdout = String::from_utf8_lossy(&out_t.join().unwrap_or_default().0).into_owned();
+    let stderr = String::from_utf8_lossy(&err_t.join().unwrap_or_default().0).into_owned();
     if !status.success() {
         return Err(format!(
             "Windows OCR hatası ({}): {}",
@@ -168,6 +109,35 @@ pub fn extract_image_ocr_windows(image_path: &Path) -> Result<String, String> {
         return Err(format!("OCR metin bulamadı: {}", image_path.display()));
     }
     Ok(text)
+}
+
+/// PowerShell başlatılmadan önce boyut ve dosya imzası denetlenir.
+fn check_ocr_image(image_path: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(image_path).map_err(|e| e.to_string())?;
+    if meta.len() == 0 {
+        return Err(format!("Görsel boş (0 bayt): {}", image_path.display()));
+    }
+    if meta.len() > MAX_OCR_IMAGE_BYTES {
+        return Err(format!(
+            "Görsel boyutu 32 MB sınırını aşıyor ({} bayt): {}",
+            meta.len(),
+            image_path.display()
+        ));
+    }
+    // Geçersiz/metin dosyaları için gereksiz PowerShell WinRT süreci başlatma
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open(image_path).map_err(|e| e.to_string())?;
+        let mut header = [0u8; 16];
+        let n = f.read(&mut header).map_err(|e| e.to_string())?;
+        if !is_supported_image_magic(&header[..n]) {
+            return Err(format!(
+                "Desteklenmeyen görsel biçimi (PNG/JPG/BMP/WEBP/GIF/TIFF bekleniyor): {}",
+                image_path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

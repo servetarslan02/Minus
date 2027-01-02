@@ -1,3 +1,4 @@
+use crate::v4::has_symlink_ancestor;
 use axum::{extract::{Query, State}, Json};
 use minus_agent::AppState;
 use minus_core::now_ms;
@@ -13,25 +14,6 @@ use std::{
 };
 
 static ATTACH_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn has_symlink_to_root(path: &std::path::Path, stop_at: &std::path::Path) -> bool {
-    let mut cur = path;
-    loop {
-        if let Ok(meta) = std::fs::symlink_metadata(cur)
-            && meta.file_type().is_symlink()
-        {
-            return true;
-        }
-        if cur == stop_at {
-            break;
-        }
-        match cur.parent() {
-            Some(p) if p != cur => cur = p,
-            _ => break,
-        }
-    }
-    false
-}
 
 fn is_sensitive_workspace_file(path: &std::path::Path) -> bool {
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -72,103 +54,28 @@ pub async fn api_workspace_files(
 
     if let Some(ref r) = req_root
         && crate::server::is_protected_windows_path(r) {
-            return Json(json!({ "ok": false, "error": "Korumalı sistem dizini listelenemez." }));
+            return Json(minus_core::fail("Korumalı sistem dizini listelenemez."));
         }
     let res = tokio::task::spawn_blocking(move || {
         let Ok(canon_default) = std::fs::canonicalize(&default_root) else {
-            return json!({ "ok": false, "error": "Çalışma alanı kökü çözülemedi." });
+            return minus_core::fail("Çalışma alanı kökü çözülemedi.");
         };
         let root = if let Some(req_r) = req_root {
             let cand = if req_r.is_absolute() { req_r } else { default_root.join(req_r) };
-            if crate::server::is_protected_windows_path(&cand) || has_symlink_to_root(&cand, &default_root) {
-                return json!({ "ok": false, "error": "Korumalı veya sembolik bağ içeren dizin listelenemez." });
+            if crate::server::is_protected_windows_path(&cand) || has_symlink_ancestor(&cand, &default_root) {
+                return minus_core::fail("Korumalı veya sembolik bağ içeren dizin listelenemez.");
             }
             let Ok(canon_req) = std::fs::canonicalize(&cand) else {
-                return json!({ "ok": false, "error": "İstenen kök dizin bulunamadı." });
+                return minus_core::fail("İstenen kök dizin bulunamadı.");
             };
             if !canon_req.starts_with(&canon_default) || !canon_req.is_dir() {
-                return json!({ "ok": false, "error": "Güvenlik engeli: yalnızca çalışma alanı kökü içindeki dizinler listelenebilir." });
+                return minus_core::fail("Güvenlik engeli: yalnızca çalışma alanı kökü içindeki dizinler listelenebilir.");
             }
             canon_req
         } else {
             canon_default
         };
-        let ignored: HashSet<&str> = [
-            ".git",
-            "node_modules",
-            "target",
-            "dist",
-            "build",
-            "__pycache__",
-            ".venv",
-            "araclar",
-            "yedekler",
-            "cdp-profile",
-            "Minus.exe.WebView2",
-            "ui-dist",
-            "_arsiv",
-            "logs",
-            "sohbet",
-        ]
-        .into_iter()
-        .collect();
-
-        let scan_cap = limit.saturating_mul(4).max(40);
-        let mut candidates: Vec<(bool, usize, String, Value)> = Vec::new();
-        let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
-        while let Some((dir, depth)) = stack.pop() {
-            if candidates.len() >= scan_cap {
-                break;
-            }
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten() {
-                if candidates.len() >= scan_cap {
-                    break;
-                }
-                let p = entry.path();
-                if crate::server::is_protected_windows_path(&p) || is_sensitive_workspace_file(&p) {
-                    continue;
-                }
-                let Ok(ft) = entry.file_type() else { continue };
-                if ft.is_symlink() {
-                    continue;
-                }
-                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if ft.is_dir() {
-                    if depth < 6 && !ignored.contains(name) && !name.starts_with('.') {
-                        stack.push((p, depth + 1));
-                    }
-                    continue;
-                }
-                if !ft.is_file() {
-                    continue;
-                }
-                let rel = p
-                    .strip_prefix(&root)
-                    .unwrap_or(&p)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if !needle.is_empty() && !minus_core::fold_tr_lower(&rel).contains(&needle) {
-                    continue;
-                }
-                let fname_match =
-                    !needle.is_empty() && minus_core::fold_tr_lower(name).contains(&needle);
-                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                let rel_len = rel.len();
-                candidates.push((
-                    !fname_match,
-                    rel_len,
-                    rel.clone(),
-                    json!({
-                        "path": p.to_string_lossy(),
-                        "rel": rel,
-                        "size": size
-                    }),
-                ));
-            }
-        }
-        candidates.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
-        let files: Vec<Value> = candidates.into_iter().take(limit).map(|(_, _, _, v)| v).collect();
+        let files = list_files(&root, &needle, limit);
         json!({
             "ok": true,
             "root": root.to_string_lossy(),
@@ -176,8 +83,89 @@ pub async fn api_workspace_files(
         })
     })
     .await
-    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    .unwrap_or_else(|e| minus_core::fail(e.to_string()));
     Json(res)
+}
+
+/// Kökün altındaki dosyalar; adı eşleşenler ve kısa yollar önde.
+fn list_files(root: &std::path::Path, needle: &str, limit: usize) -> Vec<Value> {
+    let ignored: HashSet<&str> = [
+        ".git",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        "__pycache__",
+        ".venv",
+        "araclar",
+        "yedekler",
+        "cdp-profile",
+        "Minus.exe.WebView2",
+        "ui-dist",
+        "_arsiv",
+        "logs",
+        "sohbet",
+    ]
+    .into_iter()
+    .collect();
+
+    let scan_cap = limit.saturating_mul(4).max(40);
+    let mut candidates: Vec<(bool, usize, String, Value)> = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if candidates.len() >= scan_cap {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            if candidates.len() >= scan_cap {
+                break;
+            }
+            let p = entry.path();
+            if crate::server::is_protected_windows_path(&p) || is_sensitive_workspace_file(&p) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if ft.is_dir() {
+                if depth < 6 && !ignored.contains(name) && !name.starts_with('.') {
+                    stack.push((p, depth + 1));
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let rel = p
+                .strip_prefix(root)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !needle.is_empty() && !minus_core::fold_tr_lower(&rel).contains(needle) {
+                continue;
+            }
+            let fname_match =
+                !needle.is_empty() && minus_core::fold_tr_lower(name).contains(needle);
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let rel_len = rel.len();
+            candidates.push((
+                !fname_match,
+                rel_len,
+                rel.clone(),
+                json!({
+                    "path": p.to_string_lossy(),
+                    "rel": rel,
+                    "size": size
+                }),
+            ));
+        }
+    }
+    candidates.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+    let files: Vec<Value> = candidates.into_iter().take(limit).map(|(_, _, _, v)| v).collect();
+    files
 }
 
 pub async fn api_workspace_file_read(
@@ -186,12 +174,12 @@ pub async fn api_workspace_file_read(
 ) -> Json<Value> {
     let path_str = q.get("path").map(|s| s.as_str()).unwrap_or("").trim().to_string();
     if path_str.is_empty() {
-        return Json(json!({ "ok": false, "error": "Dosya yolu gerekli." }));
+        return Json(minus_core::fail("Dosya yolu gerekli."));
     }
     let root = state.paths.root.clone();
     let res = tokio::task::spawn_blocking(move || {
         let Ok(canon_root) = std::fs::canonicalize(&root) else {
-            return json!({ "ok": false, "error": "Çalışma alanı kökü çözülemedi." });
+            return minus_core::fail("Çalışma alanı kökü çözülemedi.");
         };
         let raw_p = PathBuf::from(&path_str);
         let p = if raw_p.is_absolute() {
@@ -200,28 +188,28 @@ pub async fn api_workspace_file_read(
             root.join(&path_str)
         };
         if crate::server::is_protected_windows_path(&p) || is_sensitive_workspace_file(&p) {
-            return json!({ "ok": false, "error": "Korumalı veya hassas dosya okunamaz." });
+            return minus_core::fail("Korumalı veya hassas dosya okunamaz.");
         }
-        if has_symlink_to_root(&p, &root) {
-            return json!({ "ok": false, "error": "Sembolik bağ (symlink) dosyası okunamaz." });
+        if has_symlink_ancestor(&p, &root) {
+            return minus_core::fail("Sembolik bağ (symlink) dosyası okunamaz.");
         }
         let Ok(canon) = std::fs::canonicalize(&p) else {
-            return json!({ "ok": false, "error": format!("Dosya bulunamadı: {path_str}") });
+            return minus_core::fail(format!("Dosya bulunamadı: {path_str}"));
         };
         if !canon.starts_with(&canon_root)
             || crate::server::is_protected_windows_path(&canon)
             || is_sensitive_workspace_file(&canon)
         {
-            return json!({ "ok": false, "error": "Güvenlik engeli: çalışma alanı dışındaki veya korumalı dosya okunamaz." });
+            return minus_core::fail("Güvenlik engeli: çalışma alanı dışındaki veya korumalı dosya okunamaz.");
         }
         let p = canon;
         if !p.is_file() {
-            return json!({ "ok": false, "error": format!("Dosya bulunamadı: {path_str}") });
+            return minus_core::fail(format!("Dosya bulunamadı: {path_str}"));
         }
         if let Ok(meta) = std::fs::metadata(&p) {
             const MAX_WORKSPACE_READ_BYTES: u64 = 10 * 1024 * 1024;
             if meta.len() > MAX_WORKSPACE_READ_BYTES {
-                return json!({ "ok": false, "error": "Dosya 10 MB önizleme sınırını aşıyor." });
+                return minus_core::fail("Dosya 10 MB önizleme sınırını aşıyor.");
             }
         }
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -247,11 +235,11 @@ pub async fn api_workspace_file_read(
                     "text": text
                 })
             }
-            Err(e) => json!({ "ok": false, "error": e }),
+            Err(e) => minus_core::fail(e),
         }
     })
     .await
-    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    .unwrap_or_else(|e| minus_core::fail(e.to_string()));
     Json(res)
 }
 
@@ -357,24 +345,24 @@ pub async fn api_chat_extract_attachment(
         .trim()
         .to_string();
     if raw_b64.is_empty() {
-        return Json(json!({ "ok": false, "error": "Dosya içeriği boş." }));
+        return Json(minus_core::fail("Dosya içeriği boş."));
     }
     let res = tokio::task::spawn_blocking(move || {
         let b64_body = raw_b64.split_once(',').map(|(_, r)| r).unwrap_or(&raw_b64);
         if b64_body.is_empty() {
-            return json!({ "ok": false, "error": "Dosya içeriği boş." });
+            return minus_core::fail("Dosya içeriği boş.");
         }
         const MAX_ATTACH_B64_BYTES: usize = 32 * 1024 * 1024;
         if b64_body.len() > MAX_ATTACH_B64_BYTES {
-            return json!({ "ok": false, "error": "Ek dosya boyutu 24 MB sınırını aşıyor." });
+            return minus_core::fail("Ek dosya boyutu 24 MB sınırını aşıyor.");
         }
         let bytes = match decode_base64_simple(b64_body) {
             Ok(b) => b,
-            Err(e) => return json!({ "ok": false, "error": e }),
+            Err(e) => return minus_core::fail(e),
         };
         let tmp_dir = minus_core::minus_temp_dir().join("attach");
         if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
-            return json!({ "ok": false, "error": format!("Geçici ek klasörü oluşturulamadı: {e}") });
+            return minus_core::fail(format!("Geçici ek klasörü oluşturulamadı: {e}"));
         }
         use std::io::Write as _;
         let seq = ATTACH_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -385,11 +373,11 @@ pub async fn api_chat_extract_attachment(
             .open(&tmp_path)
         {
             Ok(f) => f,
-            Err(e) => return json!({ "ok": false, "error": e.to_string() }),
+            Err(e) => return minus_core::fail(e.to_string()),
         };
         let _tmp_guard = TempAttachGuard(tmp_path.clone());
         if let Err(e) = tmp_file.write_all(&bytes).and_then(|_| tmp_file.flush()) {
-            return json!({ "ok": false, "error": e.to_string() });
+            return minus_core::fail(e.to_string());
         }
         drop(tmp_file);
         let ext = tmp_path
@@ -413,11 +401,11 @@ pub async fn api_chat_extract_attachment(
                     "text": text
                 })
             }
-            Err(e) => json!({ "ok": false, "error": e }),
+            Err(e) => minus_core::fail(e),
         }
     })
     .await
-    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    .unwrap_or_else(|e| minus_core::fail(e.to_string()));
     Json(res)
 }
 

@@ -1,10 +1,12 @@
 //! Notların bellekteki ters dizini. Her aramada klasör listelenir, yalnızca değişen dosyalar yeniden okunur.
 
+use minus_core::Locked as _;
+pub use minus_core::text::fold;
 use super::{note_files, read_text};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock, PoisonError},
+    sync::{Mutex, OnceLock},
     time::SystemTime,
 };
 
@@ -23,25 +25,6 @@ pub struct Hit {
     /// Eşleşmenin 1'den başlayan satırı; yalnızca adı eşleşen notta 1.
     pub line: usize,
     pub snippet: String,
-}
-
-/// Küçük harf, aksansız: `Iğdır`, `IĞDIR` ve `igdir` aynı yazılır.
-pub fn fold(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars().flat_map(char::to_lowercase) {
-        match c {
-            '\u{300}'..='\u{36f}' => {}
-            'ı' | 'î' => out.push('i'),
-            'ş' => out.push('s'),
-            'ğ' => out.push('g'),
-            'ç' => out.push('c'),
-            'ö' => out.push('o'),
-            'ü' | 'û' => out.push('u'),
-            'â' => out.push('a'),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 fn words(folded: &str) -> impl Iterator<Item = &str> {
@@ -296,7 +279,7 @@ pub fn search(dir: &Path, query: &str, limit: usize) -> Vec<Hit> {
         wanted.retain(|w| !matches!(w.as_str(), "ve" | "de" | "da" | "ki" | "mi" | "mu" | "bu" | "su" | "ne" | "ya" | "in" | "of" | "to" | "is"));
     }
     let candidates: Vec<(String, PathBuf, f32)> = {
-        let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner);
+        let mut cache = CACHE.get_or_init(Default::default).locked();
         if cache.len() >= MAX_DIRS && !cache.contains_key(dir) {
             cache.clear();
         }

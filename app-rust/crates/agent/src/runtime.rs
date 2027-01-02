@@ -1,3 +1,4 @@
+use minus_core::Locked as _;
 use crate::{AppState, StreamJob};
 use axum::{
     body::Body,
@@ -56,8 +57,7 @@ fn is_sse_stream_stopped_event(chunk: &[u8]) -> bool {
 pub fn start_llama_server(state: &AppState) -> Value {
     let _lifecycle_guard = LLAMA_LIFECYCLE_LOCK
         .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .locked();
     if port_open(state.paths.llama_port) {
         return json!({ "ok": true, "already_running": true, "running": true });
     }
@@ -97,7 +97,7 @@ pub fn start_llama_server(state: &AppState) -> Value {
     .stdout(out_log)
     .stderr(err_log);
     #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
+    cmd.creation_flags(minus_core::CREATE_NO_WINDOW);
 
     let mut path_parts: Vec<String> = Vec::new();
     if let Some(llama_dir) = state.paths.llama_server_exe.parent()
@@ -146,8 +146,7 @@ pub fn start_llama_server(state: &AppState) -> Value {
 pub fn stop_llama_server(state: &AppState) -> Value {
     let _lifecycle_guard = LLAMA_LIFECYCLE_LOCK
         .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .locked();
     let _ = state.supervisor.stop_child("llama-server");
     let running = port_open(state.paths.llama_port);
     json!({ "ok": !running, "running": running })
@@ -166,7 +165,7 @@ pub fn pipe_job_response(job: Arc<StreamJob>) -> Response {
             tokio::pin!(notified);
             notified.as_mut().enable();
             let (chunk, is_done, is_cancelled) = {
-                let g = job.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let g = job.inner.locked();
                 let c = if idx < g.events.len() {
                     g.events[idx..].to_vec()
                 } else {
@@ -336,7 +335,7 @@ mod tests {
                     tokio::pin!(notified);
                     notified.as_mut().enable();
                     let (chunk, is_done) = {
-                        let g = job.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let g = job.inner.locked();
                         let c = if idx < g.events.len() {
                             g.events[idx..].to_vec()
                         } else {
@@ -362,7 +361,7 @@ mod tests {
                     }
                 } else {
                     let (chunk, is_done) = {
-                        let g = job.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let g = job.inner.locked();
                         let c = if idx < g.events.len() {
                             g.events[idx..].to_vec()
                         } else {

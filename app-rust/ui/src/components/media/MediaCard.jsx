@@ -1,10 +1,10 @@
 import React, { Fragment, createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Check, ChevronRight, Copy, Download, ExternalLink, FolderOpen, Maximize2, Minimize2, MoreHorizontal, PanelRight, RotateCw, TriangleAlert } from "lucide-react";
-import { MenuHome, PanelButton, PanelMenu } from "../SidePanel.jsx";
+import { MenuHome, PanelButton, PanelMenu } from "../drawers/SidePanel.jsx";
 import { ChatSession, ChatTurn, downloadFile, onThisPc, openInPanel, openOutside, revealFile, useFlash } from "./files.js";
-import { copyText } from "../../utils/clipboard.js";
-import { foldId, isClosed, setClosed } from "../../utils/folds.js";
-import { opensOutside } from "../../utils/media.js";
+import { copyText } from "../../utils/files/clipboard.js";
+import { foldId, isClosed, setClosed } from "../../utils/chat/folds.js";
+import { opensOutside } from "../../utils/files/media.js";
 
 const FoldSwitch = createContext(null); // içinde bulunulan gösterimi kapatıp açan işlev
 const Tell = createContext(null); // bir işlem başaramayınca nedenini kart başlığında gösterir

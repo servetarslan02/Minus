@@ -93,7 +93,7 @@ async fn active_model_entry(state: &Arc<AppState>) -> Value {
     let yaml = state.paths.qwen_yaml.clone();
     tokio::task::spawn_blocking(move || {
         // Ayar dosyasının tarihi: her istekte değişen bir tarih istemcinin model önbelleğini boşa düşürür.
-        let created = std::fs::metadata(&yaml).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        let created = std::fs::metadata(&yaml).and_then(|m| m.modified()).ok().map_or(0, |t| minus_core::since_epoch(t).as_secs());
         model_entry(&model, context, created)
     })
     .await
@@ -243,7 +243,7 @@ pub async fn api_agent_launch_profile(
     let active_port = crate::server::actual_web_port().unwrap_or(state.paths.web_port);
     match build_agent_launch_profile(agent, active_port, model, lean, Some(context)) {
         Ok(p) => Json(json!({ "ok": true, "profile": p })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
+        Err(e) => Json(minus_core::fail(e)),
     }
 }
 

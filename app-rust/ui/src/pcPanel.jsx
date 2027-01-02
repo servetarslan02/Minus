@@ -1,9 +1,10 @@
+import { sessionUrl } from "./utils/app/sessionUrl.js";
 import { useEffect, useReducer, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { MousePointer2 } from "lucide-react";
 import "./index.css";
-import { readSseStream } from "./utils/sseReader.js";
-import { actionLine, EMPTY, panelReducer, plain } from "./utils/pcPanelState.js";
+import { readSseStream } from "./utils/stream/sseReader.js";
+import { actionLine, EMPTY, panelReducer, plain } from "./utils/app/pcPanelState.js";
 
 const ask = (what) => window.ipc?.postMessage(`pc:${what}`);
 const LINGER_MS = 20000;
@@ -34,7 +35,7 @@ function PcPanel({ first }) {
     feed("reset");
     (async () => {
       try {
-        const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/stream`, { signal: gone.signal });
+        const res = await fetch(sessionUrl(sid, "/stream"), { signal: gone.signal });
         if (res.ok && res.body && res.status !== 204) await readSseStream(res.body.getReader(), feed);
       } catch (e) {
         if (!gone.signal.aborted) console.error("canlı akış koptu", e);
@@ -62,7 +63,7 @@ function PcPanel({ first }) {
     stopped.current = true;
     setStopping(true);
     try {
-      await fetch(`/api/sessions/${encodeURIComponent(sid)}/stop`, { method: "POST" });
+      await fetch(sessionUrl(sid, "/stop"), { method: "POST" });
     } catch {
       stopped.current = false;
       setStopping(false);

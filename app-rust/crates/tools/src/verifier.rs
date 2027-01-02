@@ -3,6 +3,7 @@
 //! Tur boyunca değiştirilen/yazılan dosyalar üzerinde 0 LLM çağrısı ve 0 ek VRAM ile
 //! deterministik disk varlığı, boş olmama ve uzantıya göre hızlı sözdizimi doğrulaması yapar.
 
+use minus_core::tool_names as tool;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -260,6 +261,11 @@ fn verify_single_file(path: &Path, cancelled: &dyn Fn() -> bool) -> Verification
     };
     let clean = raw_text.strip_prefix('\u{FEFF}').unwrap_or(&raw_text);
 
+    check_content(display, clean, &ext)
+}
+
+/// Uzantıya göre sözdizimi denetimi.
+fn check_content(display: String, clean: &str, ext: &str) -> VerificationItem {
     // 1) Mevcut hooks sözdizimi doğrulayıcısı (.json/.asmdef/.cs)
     if let Some(err) = crate::hooks::validate_file_syntax(&display, clean) {
         return VerificationItem {
@@ -271,7 +277,7 @@ fn verify_single_file(path: &Path, cancelled: &dyn Fn() -> bool) -> Verification
     }
 
     // 2) Ek uzantı doğrulamaları
-    match ext.as_str() {
+    match ext {
         "yaml" | "yml" => {
             if let Some(err) = check_basic_yaml(clean) {
                 return VerificationItem {
@@ -370,7 +376,7 @@ pub fn extract_mutated_paths_from_tool_calls(calls: &[Value], workspace_root: &P
             .to_ascii_lowercase();
         if !matches!(
             name.as_str(),
-            "write_file" | "edit_file" | "patch_file"
+            tool::WRITE_FILE | tool::EDIT_FILE | "patch_file"
         ) {
             continue;
         }

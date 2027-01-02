@@ -25,6 +25,12 @@ foreach ($t in $templates) {
 
 & "$Root\araclar-indir.ps1"
 
+# Tarayıcı (Playwright) ve 3B (Sculta) araçları
+Push-Location (Join-Path $Root "araclar\npm")
+npm ci
+if ($LASTEXITCODE -ne 0) { throw "araç paketleri kurulamadı (kod: $LASTEXITCODE)" }
+Pop-Location
+
 Write-Host "==> 2/4 Arayüz bağımlılıkları yükleniyor ve derleniyor (React + Vite)..." -ForegroundColor Cyan
 Push-Location (Join-Path $Root "app-rust\ui")
 if (Test-Path "package-lock.json") {

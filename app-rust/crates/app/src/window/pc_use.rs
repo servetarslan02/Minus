@@ -98,7 +98,7 @@ impl PcPanel {
             .ok()?;
         let hwnd = HWND(window.hwnd() as *mut _);
         let nav_origin = origin.to_string();
-        let webview = wry::WebViewBuilder::new_with_web_context(web_context)
+        let webview = super::view_builder(web_context)
             .with_url(format!("{origin}/pc.html?sid={sid}"))
             .with_background_color(background)
             .with_devtools(is_devtools_enabled())

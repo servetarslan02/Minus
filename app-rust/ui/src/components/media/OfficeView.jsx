@@ -1,13 +1,13 @@
 import React, { useEffect, useRef, useState } from "react";
 import { FileSpreadsheet, FileText, Presentation } from "lucide-react";
 import { Tabs } from "radix-ui";
-import { DataGrid } from "../DataTableCard.jsx";
+import { DataGrid } from "../markdown/DataTableCard.jsx";
 import { fetchLocal, useFile, useNear } from "./files.js";
 import MediaCard, { BigButton, FileMenu, MediaError, MediaState, OutsideButton, useBig } from "./MediaCard.jsx";
-import { basenameOf, detectMediaKind, formatBytes } from "../../utils/media.js";
-import { readSlides, readWorkbook } from "../../utils/office.js";
-import { checkZip } from "../../utils/unzip.js";
-import { plainBulletCss, plainSymbolsIn } from "../../utils/wordSymbols.js";
+import { basenameOf, detectMediaKind, formatBytes } from "../../utils/files/media.js";
+import { readSlides, readWorkbook } from "../../utils/files/office.js";
+import { checkZip } from "../../utils/files/unzip.js";
+import { plainBulletCss, plainSymbolsIn } from "../../utils/chat/wordSymbols.js";
 
 const MAX_BYTES = 40 * 1024 * 1024;
 const MAX_PARAGRAPHS = 60_000;
