@@ -4,6 +4,7 @@ pub(super) mod compaction;
 pub(super) mod context_prep;
 mod display_check;
 mod open_files;
+mod project_rules;
 pub(super) mod prefix_pin;
 mod code_read;
 mod command_read;
@@ -1141,6 +1142,19 @@ pub(super) async fn start_turn(state: &Arc<AppState>, sid: &str, body: &Value, s
                         }
                     }
                     review_changed.extend(changed);
+                }
+            }
+            // Model yeni bir projeye girdiyse oranın kuralları ve projeye ait hafıza araç sonucuna eklenir.
+            let rules = {
+                let (st, calls) = (state_bg.clone(), round_call_snapshot.clone());
+                let said = context_prep::headings_in(&messages);
+                tokio::task::spawn_blocking(move || project_rules::for_calls(&st, &calls, &|line| said.contains(line))).await.unwrap_or_default()
+            };
+            if !rules.is_empty() {
+                for list in [&mut messages, &mut db_tool_history] {
+                    if let Some(Value::String(c)) = list.iter_mut().rev().find(|m| m["role"] == "tool").and_then(|m| m.get_mut("content")) {
+                        c.push_str(&format!("\n\n{rules}"));
+                    }
                 }
             }
             // İş, isteğin sözünden anlaşılmayan gerçek bir kod işine dönüştüyse deneme notu bir kez burada verilir.

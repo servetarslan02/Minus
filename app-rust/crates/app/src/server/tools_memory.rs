@@ -114,7 +114,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
         }
         "memory_add" => {
             let icerik = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let cat = args.get("category").and_then(|v| v.as_str()).unwrap_or("genel");
+            let cat = args.get("category").and_then(|v| v.as_str()).map_or("genel", crate::memory::stored_category);
             let kw = args.get("keywords").and_then(|v| v.as_str()).unwrap_or("");
             let ws = args.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
             let raw_imp = args.get("importance").and_then(|v| v.as_f64()).unwrap_or(0.7);
@@ -131,7 +131,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 Err(e) => Err(e),
             };
             crate::memory::index_in_background(memory.clone());
-            crate::memory::refresh_summary_in_background(memory, Vec::new());
+            crate::memory::refresh_summary_in_background(memory, false);
             match done {
                 Ok(report) => report,
                 Err(e) => format!("Error: {e}"),
@@ -184,7 +184,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 Ok(new_id) => {
                     let memory = crate::memory::Memory::new(&state.paths);
                     crate::memory::index_in_background(memory.clone());
-                    crate::memory::refresh_summary_in_background(memory, Vec::new());
+                    crate::memory::refresh_summary_in_background(memory, false);
                     format!("Memory updated non-destructively: old id={old_id} (superseded) -> new id={new_id}.")
                 }
                 Err(e) => format!("Error: {e}"),
@@ -198,7 +198,7 @@ pub(super) fn try_exec_memory_tool(state: &AppState, name: &str, args: &Value) -
                 Ok(removed) if removed.is_empty() => format!("Error: no memory with id={id}. Find the right id with memory_search."),
                 Ok(removed) => {
                     let report = format!("Deleted permanently (id={id}): {}", removed[0]);
-                    crate::memory::refresh_summary_in_background(crate::memory::Memory::new(&state.paths), removed);
+                    crate::memory::refresh_summary_in_background(crate::memory::Memory::new(&state.paths), true);
                     report
                 }
                 Err(e) => format!("Error: {e}"),

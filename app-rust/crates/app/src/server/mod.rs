@@ -25,7 +25,7 @@ use minus_agent::{
     hard_clamp_context, heal_tool_arguments,
     is_compaction_summary_text, is_context_overflow_error, is_read_only_tool,
     is_strata_managed_by_minus, is_strata_url,
-    list_strata_native_configs, load_instruction_files,
+    list_strata_native_configs, read_instruction_file,
     pipe_job_response,
     scan_strata_model_path, send_llama_chat_stream, start_llama_server,
     start_strata_server, stop_llama_server, stop_strata_server, trim_head_tail,

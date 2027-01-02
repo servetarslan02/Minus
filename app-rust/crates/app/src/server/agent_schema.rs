@@ -816,7 +816,8 @@ pub(super) fn builtin_agent_tools_schema() -> Value {
                     "type": "object",
                     "properties": {
                         "content": { "type": "string" },
-                        "category": { "type": "string" }
+                        "category": { "type": "string", "enum": ["preference", "decision", "project", "system"] },
+                        "workspace": { "type": "string", "description": "Project folder, only for a fact about that project." }
                     },
                     "required": ["content"]
                 }

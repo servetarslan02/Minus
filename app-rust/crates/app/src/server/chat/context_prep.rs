@@ -100,14 +100,14 @@ pub(in crate::server) async fn load_history(state: &Arc<AppState>, sid: &str, mo
     tokio::task::spawn_blocking(move || super::compaction::load_compacted_history(&session_db, &sid)).await.unwrap_or_default()
 }
 
-/// Her sohbette aynı olan sistem istemi: kurallar, AGENTS.md, beceri kataloğu ve araç kullanım bilgisi.
+/// Her sohbette aynı olan sistem istemi: kurallar, genel AGENTS.md, beceri kataloğu ve araç kullanım bilgisi.
 pub(super) async fn load_system_prompt(state: &Arc<AppState>) -> String {
     let paths = state.paths.clone();
     tokio::task::spawn_blocking(move || {
         let rules = fs::read_to_string(&paths.kurallar_md)
             .map(|r| truncate_utf8_chars(r.trim(), RULES_MAX_CHARS))
             .unwrap_or_default();
-        let agents = load_instruction_files(&paths.data_dir, Some(&paths.root));
+        let agents = read_instruction_file(&paths.data_dir.join("AGENTS.md"), 4000).unwrap_or_default();
         let skills = build_skill_catalog(&paths.skills_dir, SKILL_CATALOG_MAX_CHARS);
         let place = format!("Minus itself, the app you run in, lives in `{}`.", paths.root.display());
         system_prompt(&[&rules, &agents, &skills, TOOL_GUIDE, &place])
@@ -127,6 +127,28 @@ fn history_mentions(messages: &[Value], needle: &str) -> bool {
     })
 }
 
+/// Modele verilmiş hafıza satırları ve bölüm başlıkları; aynısı sohbette dururken yeniden eklenmez.
+pub(super) fn headings_in(messages: &[Value]) -> std::collections::HashSet<String> {
+    let mut found = std::collections::HashSet::new();
+    let mut read = |text: &str| {
+        for line in text.lines() {
+            if line.starts_with("- ") {
+                found.insert(line.to_string());
+            } else if line.starts_with("[PROJECT ") && let Some(end) = line.find(']') {
+                found.insert(line[..=end].to_string());
+            }
+        }
+    };
+    for m in messages.iter().filter(|m| m["role"] != "assistant") {
+        match &m["content"] {
+            Value::String(text) => read(text),
+            Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).for_each(&mut read),
+            _ => {}
+        }
+    }
+    found
+}
+
 fn rag_context(rag: &RagStore, query: &str, vectors: &[minus_memory::QueryVector]) -> String {
     let hits = rag.search(query, vectors, 2, minus_memory::Relevance::Strict).unwrap_or_else(|e| {
         eprintln!("[minus-chat] belge araması başarısız: {e}");
@@ -139,42 +161,78 @@ fn rag_context(rag: &RagStore, query: &str, vectors: &[minus_memory::QueryVector
 /// Belge aramasının vektör için bekleyeceği en uzun süre. Hafıza aynı soruyu az önce sorduysa yanıt zaten bellektedir.
 const RAG_VECTOR_PATIENCE: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Mesaja göre değişen bağlam: çağrılan beceriler, açık görev listesi ve (`recall` ise) hafıza, belge ve benzer iş kayıtları.
-async fn turn_context(state: &Arc<AppState>, sid: &str, content: &str, recall: bool) -> String {
+/// Mesaja göre değişen bağlam. `direct`: uyulacak bilgi (çağrılan beceri, proje kuralları, yarım iş, açık plan);
+/// `background`: yalnız bilgi olarak kullanılacak hafıza, belge ve benzer iş kayıtları.
+#[derive(Default)]
+struct TurnContext {
+    direct: String,
+    background: String,
+}
+
+/// Kullanıcının kararı ya da tercihi olan hafıza satırı.
+fn is_wish(line: &str) -> bool {
+    line.starts_with("- [karar,") || line.starts_with("- [tercih,")
+}
+
+/// Mesajla ilgili hafızayı, uyulması gereken karar ve tercihlerle öteki bilgilere ayırır.
+fn split_wishes(memories: &str) -> (String, String) {
+    let (wishes, rest): (Vec<&str>, Vec<&str>) = memories.lines().partition(|l| is_wish(l));
+    let wishes = match wishes.is_empty() {
+        true => String::new(),
+        false => format!("[THE USER DECIDED THIS EARLIER, and it bears on this message. Keep to it; if the request goes against it, say so first and do not offer a way around it.]\n{}", wishes.join("\n")),
+    };
+    let facts = if rest.iter().any(|l| l.starts_with("- ")) { rest.join("\n") } else { String::new() };
+    (wishes, facts)
+}
+
+/// `said`: sohbette zaten duran hafıza satırları ve başlıklar.
+async fn turn_context(state: &Arc<AppState>, sid: &str, content: &str, recall: bool, said: std::collections::HashSet<String>) -> TurnContext {
     let safe_query = minus_browser::redact_sensitive_text(content);
     let vector = if recall { crate::memory::query_vector(&crate::memory::Memory::new(&state.paths), &safe_query).await } else { None };
     let rag = RagStore::new(&state.paths.data_dir);
     let rag_vectors = if recall { tokio::time::timeout(RAG_VECTOR_PATIENCE, rag.query_vectors(&safe_query)).await.unwrap_or_default() } else { Vec::new() };
     let todos_path = session_todos_path(state, Some(sid));
-    let paths = state.paths.clone();
+    let (paths, st) = (state.paths.clone(), state.clone());
     let (content, chat) = (content.to_string(), sid.to_string());
     tokio::task::spawn_blocking(move || {
         let workspace = paths.root.to_string_lossy();
+        let known = |line: &str| said.contains(line);
         let mut parts: Vec<String> = Vec::new();
+        let mut background: Vec<String> = Vec::new();
+        let mut wish = String::new();
         if recall {
-            let (memories, hit_ids) = build_prompt_context(&paths.memory_db, &safe_query, &workspace, vector.as_ref());
-            parts.push(memories);
+            // Sohbetin seçili bir projesi yoktur; başka projenin kaydı, projesi satırda yazılı olarak gelir.
+            // Mesajla ilgili karar ve tercih, listede dursa da yinelenir; uzun listede model onu gözden kaçırıyor.
+            let (memories, hit_ids) = build_prompt_context(&paths.memory_db, &safe_query, "", vector.as_ref(), &|line| !is_wish(line) && known(line));
+            let (wishes, facts) = split_wishes(&memories);
+            wish = wishes;
+            background.push(facts);
             touch_memory_access(&paths.memory_db, &hit_ids);
         }
+        parts.push(super::project_rules::for_message(&st, &content, &known));
         let mentions = resolve_skill_mentions(&content, &paths.skills_dir);
         if recall && mentions.is_empty() && let Some(skill) = suggest_matching_skill(&paths.skills_dir, &content) {
             parts.push(format!("[ÖNERİLEN BECERİ: {skill} — read_skill ile aç]"));
         }
         parts.extend(mentions.into_iter().map(|(name, text)| format!("[YÜKLENEN @SKILL: {name}]\n{text}")));
         if recall {
-            parts.push(rag_context(&rag, &content, &rag_vectors));
-            parts.push(minus_memory::recall_similar_episodic_run(&paths.memory_db, &workspace, &content).unwrap_or_default());
+            background.push(rag_context(&rag, &content, &rag_vectors));
+            background.push(minus_memory::recall_similar_episodic_run(&paths.memory_db, &workspace, &content).unwrap_or_default());
         }
         let previous = GenerationRunStore::new(&paths.data_dir).load_latest_checkpoint(&chat);
         parts.push(previous.as_ref().and_then(minus_agent::context::unfinished_run_note).unwrap_or_default());
         parts.push(todos::format_plan_context(&todos::load_todos(&todos_path)));
-        parts.retain(|p| !p.is_empty());
-        parts.join("\n\n")
+        parts.push(wish);
+        let joined = |mut list: Vec<String>| {
+            list.retain(|p| !p.is_empty());
+            list.join("\n\n")
+        };
+        TurnContext { direct: joined(parts), background: joined(background) }
     })
     .await
     .unwrap_or_else(|e| {
         eprintln!("[minus-chat] tur bağlamı hazırlanamadı: {e}");
-        String::new()
+        TurnContext::default()
     })
 }
 
@@ -313,7 +371,13 @@ pub(super) async fn prepare_chat_context(
     if let Some(note) = super::self_review::start_note(&state.paths.data_dir, content) {
         info = format!("{info}\n{note}");
     }
-    let llm_user_text = wrap_user_message(content, &info, &turn_context(state, sid, content, recall).await);
+    let mut said = headings_in(&history);
+    said.extend(info.lines().filter(|l| l.starts_with("- ")).map(str::to_string));
+    let turn = turn_context(state, sid, content, recall, said).await;
+    if !turn.direct.is_empty() {
+        info = format!("{info}\n\n{}", turn.direct);
+    }
+    let llm_user_text = wrap_user_message(content, &info, &turn.background);
 
     let mut messages = vec![json!({ "role": "system", "content": system })];
     messages.extend(history);
@@ -357,6 +421,14 @@ mod tests {
         assert!(!second.llm_user_text.contains("character_card"), "{}", second.llm_user_text);
         assert!(second.messages[1]["content"].as_str().unwrap().contains("Korsan gibi konuş."));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_decision_about_the_message_is_set_apart_from_plain_facts() {
+        let (wishes, facts) = split_wishes("[RELATED MEMORIES: x]\n- [karar, 2027-01-01] Model klasörü silinmez.\n- [sistem, 2027-01-01] Ekran kartı RTX 4080.");
+        assert!(wishes.ends_with("Model klasörü silinmez.") && !wishes.contains("RTX"));
+        assert!(facts.contains("RTX") && !facts.contains("silinmez"));
+        assert_eq!(split_wishes("[RELATED MEMORIES: x]\n- [karar, 2027-01-01] Yalnız bu.").1, "");
     }
 
     #[test]

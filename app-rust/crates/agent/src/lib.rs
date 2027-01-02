@@ -26,7 +26,7 @@ pub mod tool_output;
 
 pub use context::{
     estimate_messages_tokens, hard_clamp_context,
-    is_context_overflow_error, is_read_only_tool, load_instruction_files,
+    is_context_overflow_error, is_read_only_tool, read_instruction_file,
     offload_large_tool_output, prepend_notice_to_or_insert_user,
     own_user_text, strip_wrapped_context, system_prompt, wrap_user_message, GenerationRunStore, QueuedPrompt,
 };

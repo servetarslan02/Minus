@@ -285,7 +285,7 @@ pub(super) async fn api_memory_del(
     match res {
         Ok(removed) => {
             let deleted = usize::from(!removed.is_empty());
-            crate::memory::refresh_summary_in_background(crate::memory::Memory::new(&state.paths), removed);
+            crate::memory::refresh_summary_in_background(crate::memory::Memory::new(&state.paths), deleted > 0);
             Json(json!({ "ok": true, "deleted": deleted })).into_response()
         }
         Err(e) if e == "WORKSPACE_MISMATCH" => (
@@ -327,7 +327,7 @@ pub(super) async fn api_memory_archive(
     match result {
         Ok(true) => {
             crate::memory::index_in_background(memory.clone());
-            crate::memory::refresh_summary_in_background(memory, Vec::new());
+            crate::memory::refresh_summary_in_background(memory, false);
             Json(json!({ "ok": true, "id": id, "archived": archived })).into_response()
         }
         Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "Kayıt bulunamadı ya da zaten bu durumda." }))).into_response(),
@@ -443,7 +443,7 @@ pub(super) async fn api_memory_prompt_hook(State(state): State<Arc<AppState>>, J
     let vector = crate::memory::query_vector(&crate::memory::Memory::new(&state.paths), &prompt).await;
     let used_embedding = vector.is_some();
     let db = state.paths.memory_db.clone();
-    match tokio::task::spawn_blocking(move || build_prompt_context(&db, &prompt, "", vector.as_ref()).0).await {
+    match tokio::task::spawn_blocking(move || build_prompt_context(&db, &prompt, "", vector.as_ref(), &|_| false).0).await {
         Ok(context) => Json(json!({ "ok": true, "context": context, "used_embedding": used_embedding })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
     }

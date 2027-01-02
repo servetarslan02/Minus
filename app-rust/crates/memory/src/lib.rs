@@ -21,9 +21,10 @@ use std::{
 pub const MAX_BACKUPS: usize = 4;
 /// `global_ozet.py` / `hooks_bridge.py` kuralı: Büyük Özet bağlam bütçesi (karakter).
 pub const GLOBAL_SUMMARY_MAX_CHARS: usize = 1800;
-/// Oturum başında verilen çekirdek hafıza: en önemli birkaç kayıt, kısaltılmış.
-pub const SESSION_START_MEMORY_LIMIT: usize = 6;
-pub const SESSION_START_MEMORY_MAX_CHARS: usize = 240;
+/// Oturum başında verilen hafızanın en çok kayıt sayısı ve toplam uzunluğu.
+pub const SESSION_START_MEMORY_LIMIT: usize = 40;
+pub const SESSION_START_MAX_CHARS: usize = 3000;
+pub const MEMORY_LINE_MAX_CHARS: usize = 600;
 /// Mesaja kendiliğinden eklenen en fazla kayıt sayısı.
 pub const PROMPT_MEMORY_LIMIT: usize = 4;
 
@@ -368,7 +369,7 @@ pub mod notes_skills;
 mod retention;
 mod snapshot;
 pub mod skills;
-pub use context::{build_prompt_context, build_session_start_context};
+pub use context::{build_project_memory, build_prompt_context, build_session_start_context};
 pub use graph::{
     delete_memory_edge, find_memory_edges, memory_edge_stats, query_memory_edges, record_memory_edge, upsert_memory_edge, EdgeInput,
     EdgeQuery,
@@ -565,10 +566,10 @@ mod workspace_tests {
         set_memory_vector(&db, id_sup, &vector(&[1.0, 0.0, 0.0, 0.0])).unwrap();
         // Bozuk NaN/Inf vektör mevcut geçerli embedding'i ezmemeli ve cosine_sim_f32 0.0 dönmeli
         assert!(set_memory_vector(&db, id_sup, &vector(&[f32::NAN, 1.0, 0.0, 0.0])).is_err());
-        let hybrid = build_prompt_context(&db, "Bu tamamen alakasız bir vektör sorgusu", "", Some(&vector(&[0.99, 0.05, 0.0, 0.0]))).0;
+        let hybrid = build_prompt_context(&db, "Bu tamamen alakasız bir vektör sorgusu", "", Some(&vector(&[0.99, 0.05, 0.0, 0.0])), &|_| false).0;
         assert!(hybrid.contains("Rust derleyici 1.86 kullan"), "Hibrit vektör araması eşleşmeli: {hybrid}");
-        assert!(build_prompt_context(&db, "/compact", "", None).0.is_empty());
-        assert!(build_prompt_context(&db, "kısa", "", None).0.is_empty());
+        assert!(build_prompt_context(&db, "/compact", "", None, &|_| false).0.is_empty());
+        assert!(build_prompt_context(&db, "kısa", "", None, &|_| false).0.is_empty());
         save_global_summary(&db, "Ana proje Minus Rust masaüstü ajanıdır.").unwrap();
         let ss = build_session_start_context(&db, "");
         assert!(ss.contains("Ana proje Minus Rust masaüstü ajanıdır."));
@@ -871,7 +872,7 @@ mod workspace_tests {
         )
         .unwrap();
         set_memory_vector(&hyb_db, sem_id, &vector(&[1.0, 0.0, 0.0, 0.0])).unwrap();
-        let hyb_ctx = build_prompt_context(&hyb_db, "SözlükselAday AlfaBetaSorgu", "", Some(&vector(&[0.99, 0.01, 0.0, 0.0]))).0;
+        let hyb_ctx = build_prompt_context(&hyb_db, "SözlükselAday AlfaBetaSorgu", "", Some(&vector(&[0.99, 0.01, 0.0, 0.0])), &|_| false).0;
         assert!(
             hyb_ctx.contains("AnlamsalZirveKaydi999"),
             "3 sözlüksel kayıt doluyken yüksek benzerlikli vektör kaydı 1 yuva alabilmeli; ctx={hyb_ctx}"
@@ -928,7 +929,7 @@ mod workspace_tests {
             &db,
             "ProjeAlpha kuralları nelerdir detaylı anlat",
             "C:\\ProjAlpha",
-            Some(&vector(&[1.0, 0.0, 0.0, 0.0])),
+            Some(&vector(&[1.0, 0.0, 0.0, 0.0])), &|_| false
         );
         assert!(!hyb_ctx.contains("</sistem_arka_plan_baglami>"));
         assert!(hyb_ctx.contains("ProjeAlpha kuralı"));
@@ -1005,7 +1006,7 @@ mod workspace_tests {
         let stored_obj = dev_res[0]["object"].as_str().unwrap();
         assert!(stored_obj.chars().count() <= 400, "DB object tavanı aşıldı: {}", stored_obj.chars().count());
         assert!(!stored_obj.contains('\0') && !stored_obj.contains('\n'));
-        let (ctx_str, _) = build_prompt_context(&db, "DevDugum icerik bilgisini göster", "", None);
+        let (ctx_str, _) = build_prompt_context(&db, "DevDugum icerik bilgisini göster", "", None, &|_| false);
         assert!(ctx_str.contains("DevDugum") && ctx_str.len() < 1200, "Bağlam kenar kısaltması çalışmalı: {}", ctx_str.len());
 
         // P1-1: Workspace izolasyonu (ProjB, ProjA kenarını superseded yapmamalı ve sızdırmamalı)

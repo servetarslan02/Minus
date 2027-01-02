@@ -150,8 +150,8 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert!(all.iter().any(|x| x["status"] == json!("superseded") && x["valid_until"].is_string()));
 
-        let ctx = build_prompt_context(&db, "kullanıcı şehir bilgisi nedir?", "", None).0;
-        assert!(ctx.contains("[MINUS BİLGİ GRAFI — AKTİF İLİŞKİLER]"));
+        let ctx = build_prompt_context(&db, "kullanıcı şehir bilgisi nedir?", "", None, &|_| false).0;
+        assert!(ctx.contains("[KNOWN RELATIONS]"), "{ctx}");
         assert!(ctx.contains("Ankara"));
         assert!(!ctx.contains("İstanbul"));
 
@@ -219,7 +219,7 @@ mod tests {
 
         let mid = add_memory(&db, "Kullanıcı koyu tema tercih ediyor", "tercih", "arayuz", 0.8).unwrap();
         set_memory_vector(&db, mid, &vector(&[1.0, 0.0, 0.0, 0.0])).unwrap();
-        let hyb = build_prompt_context(&db, "ekran renk görünümü nasıl olsun?", "", Some(&vector(&[0.98, 0.02, 0.0, 0.0]))).0;
+        let hyb = build_prompt_context(&db, "ekran renk görünümü nasıl olsun?", "", Some(&vector(&[0.98, 0.02, 0.0, 0.0])), &|_| false).0;
         assert!(hyb.contains("koyu tema"), "vector similarity should surface memory even with zero lexical overlap");
 
         let _ = fs::remove_dir_all(&tmp);
